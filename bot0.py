@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
 from openai import OpenAI
+import websockets
+from websockets.asyncio.client import ClientConnection
 
 SYSTEM_PROMPT = """你是一个编码 Agent，运行在 Docker 容器内的最小框架中。
 框架只做一件事：把当前对话发给你，执行你调用的 bash 命令，并把输出作为 Observation 追加到对话里。其余都不替你决定：如何拆解任务、如何使用上下文、如何安排步骤，全部由你自己管理。以最高的效率和准确度完成任务，尽力做到最好。
@@ -52,6 +61,12 @@ class Config:
     workdir: str
     goal_file: Path
     check_interval: int
+    wecom_bot_id: str
+    wecom_secret: str
+    wecom_ws_url: str
+    wecom_token_cache: Path
+    wecom_heartbeat: int
+    wecom_reconnect_delay: int
 
 
 def env_int(name: str, default: int) -> int:
@@ -80,6 +95,14 @@ def load_config() -> Config:
         workdir=os.environ.get("BASH_WORKDIR") or os.getcwd(),
         goal_file=Path(__file__).resolve().parent / "GOAL.md",
         check_interval=env_int("GOAL_CHECK_INTERVAL", 60),
+        wecom_bot_id=os.environ.get("WECOM_AIBOT_ID", "").strip(),
+        wecom_secret=os.environ.get("WECOM_AIBOT_SECRET", "").strip(),
+        wecom_ws_url=os.environ.get("WECOM_WS_URL", "wss://openws.work.weixin.qq.com").strip(),
+        wecom_token_cache=Path(
+            os.environ.get("WECOM_TOKEN_CACHE") or str(Path(__file__).resolve().parent / ".wecom_token.json")
+        ),
+        wecom_heartbeat=env_int("WECOM_HEARTBEAT_INTERVAL", 30),
+        wecom_reconnect_delay=env_int("WECOM_RECONNECT_DELAY", 5),
     )
 
 
@@ -271,6 +294,287 @@ def monitor_loop(task: str | None, cfg: Config, client: OpenAI) -> None:
             log(f"目标未变化，{cfg.check_interval}s 后继续检查")
 
 
+
+# ---------------------------------------------------------------------------
+# 企业微信智能机器人：长连接（WebSocket）接入 + OpenAPI Token 缓存
+# ---------------------------------------------------------------------------
+
+TOKEN_URL = "https://qyapi.weixin.qq.com/cgi-bin/aibot/get_token"
+TOKEN_REFRESH_MARGIN = 300  # 提前 5 分钟刷新，避免边界过期
+
+
+class WeComTokenManager:
+    """获取并缓存机器人 OpenAPI Token；有效期 1 天，失败时强制刷新。"""
+
+    def __init__(self, bot_id: str, secret: str, cache_path: Path):
+        self.bot_id = bot_id
+        self.secret = secret
+        self.cache_path = cache_path
+        self._token = ""
+        self._expires_at = 0.0
+        self._lock = asyncio.Lock()
+        self._load_cache()
+
+    def _load_cache(self) -> None:
+        try:
+            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            if data.get("bot_id") == self.bot_id:
+                self._token = str(data.get("access_token", ""))
+                self._expires_at = float(data.get("expires_at", 0))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _save_cache(self, token: str, expires_in: int) -> None:
+        self._token = token
+        self._expires_at = time.time() + max(60, expires_in) - TOKEN_REFRESH_MARGIN
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.cache_path.with_suffix(self.cache_path.suffix + ".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "bot_id": self.bot_id,
+                        "access_token": token,
+                        "expires_at": self._expires_at,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tmp.replace(self.cache_path)
+            try:
+                self.cache_path.chmod(0o600)
+            except OSError:
+                pass
+        except OSError as exc:
+            log(f"WeCom token 缓存写入失败（不影响使用）：{exc}")
+
+    def _fetch(self) -> str:
+        now = int(time.time())
+        nonce = secrets.token_hex(16)
+        signature = hashlib.sha256(
+            f"{self.secret}{self.bot_id}{now}{nonce}".encode("utf-8")
+        ).hexdigest()
+        payload = json.dumps(
+            {
+                "bot_id": self.bot_id,
+                "time": now,
+                "nonce": nonce,
+                "signature": signature,
+            }
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            TOKEN_URL,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise RuntimeError(f"WeCom token 请求失败：{exc}") from exc
+        if data.get("errcode") != 0 or not data.get("access_token"):
+            raise RuntimeError(
+                f"WeCom token 获取失败：errcode={data.get('errcode')}, errmsg={data.get('errmsg')}"
+            )
+        self._save_cache(str(data["access_token"]), int(data.get("expires_in", 86400)))
+        return self._token
+
+    async def get(self, force: bool = False) -> str:
+        async with self._lock:
+            if not force and self._token and time.time() < self._expires_at:
+                return self._token
+            return await asyncio.to_thread(self._fetch)
+
+
+def wecom_req_id(prefix: str = "req") -> str:
+    return f"{prefix}_{int(time.time() * 1000)}_{secrets.token_hex(6)}"
+
+
+def wecom_text(body: dict) -> str:
+    """从消息回调 body 中提取用户文本（text / mixed / voice）。"""
+    msgtype = body.get("msgtype", "")
+    if msgtype == "text":
+        return str(body.get("text", {}).get("content", "")).strip()
+    if msgtype == "voice":
+        return str(body.get("voice", {}).get("content", "")).strip()
+    if msgtype == "mixed":
+        parts = []
+        for item in body.get("mixed", {}).get("msg_item", []):
+            if item.get("msgtype") == "text":
+                parts.append(str(item.get("text", {}).get("content", "")))
+        return " ".join(parts).strip()
+    return ""
+
+
+def wecom_truncate(text: str, limit: int = 20000) -> str:
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    return data[:limit].decode("utf-8", "ignore") + "\n... [回复已截断]"
+
+
+class WeComBot:
+    """企业微信长连接客户端：订阅、心跳、断线重连、消息回调与回复。"""
+
+    def __init__(self, cfg: Config, client: OpenAI):
+        self.cfg = cfg
+        self.client = client
+        self.tokens = WeComTokenManager(cfg.wecom_bot_id, cfg.wecom_secret, cfg.wecom_token_cache)
+        self.ws: ClientConnection | None = None
+        self.send_lock = asyncio.Lock()
+        self.seen: deque[str] = deque(maxlen=2000)
+        self.pending: set[asyncio.Task] = set()
+
+    async def send(self, payload: dict) -> bool:
+        if self.ws is None:
+            return False
+        try:
+            async with self.send_lock:
+                await self.ws.send(json.dumps(payload, ensure_ascii=False))
+            return True
+        except Exception as exc:
+            log(f"WeCom 发送失败：{type(exc).__name__}: {exc}")
+            return False
+
+    async def reply(self, req_id: str, content: str, finish: bool, stream_id: str) -> None:
+        await self.send(
+            {
+                "cmd": "aibot_respond_msg",
+                "headers": {"req_id": req_id},
+                "body": {
+                    "msgtype": "stream",
+                    "stream": {
+                        "id": stream_id,
+                        "finish": finish,
+                        "content": wecom_truncate(content or "任务已结束，但没有输出。"),
+                    },
+                },
+            }
+        )
+
+    async def welcome(self, req_id: str) -> None:
+        await self.send(
+            {
+                "cmd": "aibot_respond_welcome_msg",
+                "headers": {"req_id": req_id},
+                "body": {
+                    "msgtype": "text",
+                    "text": {"content": "您好！我是 bot0，请直接发送任务，我会执行后回复结果。"},
+                },
+            }
+        )
+
+    async def handle_message(self, req_id: str, body: dict) -> None:
+        msgid = str(body.get("msgid", ""))
+        if msgid and msgid in self.seen:
+            return
+        if msgid:
+            self.seen.append(msgid)
+        text = wecom_text(body)
+        if not text:
+            await self.reply(req_id, "目前只支持文本任务，请发送文字消息。", True, wecom_req_id("stream"))
+            return
+        chat = body.get("chatid") or body.get("chattype", "single")
+        user = body.get("from", {}).get("userid", "unknown")
+        task = (
+            f"以下是企业微信 {body.get('chattype', 'single')} 会话（{chat}）中用户 {user} 发来的任务，"
+            f"请执行并把结果作为回复内容：\n\n{text}"
+        )
+        stream_id = wecom_req_id("stream")
+        await self.reply(req_id, "已收到任务，正在执行…", False, stream_id)
+        try:
+            result = await asyncio.to_thread(run_agent, task, self.cfg, self.client)
+        except Exception as exc:
+            result = f"任务执行异常：{type(exc).__name__}: {exc}"
+            log(f"WeCom 任务异常：{exc}")
+        await self.reply(req_id, result, True, stream_id)
+        log(f"WeCom 任务完成：chat={chat}, msgid={msgid}")
+
+    async def handle_event(self, req_id: str, body: dict) -> None:
+        event = body.get("event", {}).get("eventtype", "")
+        if event == "enter_chat":
+            await self.welcome(req_id)
+
+    async def heartbeat(self) -> None:
+        while True:
+            await asyncio.sleep(max(5, self.cfg.wecom_heartbeat))
+            if self.ws is None:
+                continue
+            await self.send({"cmd": "ping", "headers": {"req_id": wecom_req_id("ping")}})
+
+    async def run(self) -> None:
+        # 启动时预热 token 缓存（失败不阻断长连接）
+        try:
+            await self.tokens.get()
+            log("WeCom token 已就绪（缓存或新获取）")
+        except Exception as exc:
+            log(f"WeCom token 预热失败，稍后重试：{exc}")
+        delay = self.cfg.wecom_reconnect_delay
+        heartbeat_task: asyncio.Task | None = None
+        while True:
+            try:
+                async with websockets.connect(
+                    self.cfg.wecom_ws_url,
+                    ping_interval=None,
+                    open_timeout=15,
+                    max_size=2**22,
+                ) as ws:
+                    self.ws = ws
+                    if heartbeat_task is None:
+                        heartbeat_task = asyncio.create_task(self.heartbeat())
+                    req_id = wecom_req_id("sub")
+                    self._subscribe_req_id = req_id
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "cmd": "aibot_subscribe",
+                                "headers": {"req_id": req_id},
+                                "body": {
+                                    "bot_id": self.cfg.wecom_bot_id,
+                                    "secret": self.cfg.wecom_secret,
+                                },
+                            }
+                        )
+                    )
+                    log(f"WeCom 长连接已建立，订阅请求已发送：{self.cfg.wecom_ws_url}")
+                    delay = self.cfg.wecom_reconnect_delay
+                    async for raw in ws:
+                        try:
+                            msg = json.loads(raw)
+                        except (ValueError, TypeError):
+                            log(f"WeCom 收到非 JSON 消息：{str(raw)[:200]}")
+                            continue
+                        cmd = msg.get("cmd", "")
+                        headers = msg.get("headers", {}) or {}
+                        rid = str(headers.get("req_id", ""))
+                        if cmd == "aibot_msg_callback":
+                            task = asyncio.create_task(self.handle_message(rid, msg.get("body", {})))
+                            self.pending.add(task)
+                            task.add_done_callback(self.pending.discard)
+                        elif cmd == "aibot_event_callback":
+                            task = asyncio.create_task(self.handle_event(rid, msg.get("body", {})))
+                            self.pending.add(task)
+                            task.add_done_callback(self.pending.discard)
+                        elif cmd in ("ping", "pong") or "errcode" in msg:
+                            if msg.get("errcode") not in (None, 0):
+                                log(f"WeCom 响应错误：cmd={cmd}, errcode={msg.get('errcode')}, errmsg={msg.get('errmsg')}")
+                            elif rid == getattr(self, "_subscribe_req_id", ""):
+                                log("WeCom 订阅成功，开始接收消息回调")
+                        else:
+                            log(f"WeCom 忽略消息：cmd={cmd}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log(f"WeCom 连接异常：{type(exc).__name__}: {exc}")
+            finally:
+                self.ws = None
+            log(f"WeCom 连接断开，{delay}s 后重连")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60)
+
+
+
 def read_task(argv: list[str]) -> str:
     if argv:
         return " ".join(argv).strip()
@@ -279,11 +583,27 @@ def read_task(argv: list[str]) -> str:
     return sys.stdin.read().strip()
 
 
+async def serve(cfg: Config, client: OpenAI, task: str | None, wecom_only: bool) -> None:
+    """并行运行 GOAL 守护与企业微信长连接。"""
+    jobs: list[asyncio.Task] = []
+    if not wecom_only:
+        jobs.append(asyncio.create_task(asyncio.to_thread(monitor_loop, task, cfg, client)))
+    if cfg.wecom_bot_id and cfg.wecom_secret:
+        jobs.append(asyncio.create_task(WeComBot(cfg, client).run()))
+    else:
+        log("未配置 WECOM_AIBOT_ID / WECOM_AIBOT_SECRET，仅运行 GOAL 守护")
+    if not jobs:
+        raise SystemExit("没有可运行的服务")
+    await asyncio.gather(*jobs)
+
+
 def main() -> None:
     cfg = load_config()
     argv = sys.argv[1:]
     once = "--once" in argv
-    argv = [arg for arg in argv if arg != "--once"]
+    wecom_only = "--wecom-only" in argv
+    no_wecom = "--no-wecom" in argv
+    argv = [arg for arg in argv if arg not in ("--once", "--wecom-only", "--no-wecom")]
     if once:
         task = read_task(argv)
         if not task:
@@ -294,7 +614,10 @@ def main() -> None:
     task = read_task(argv) if argv else None
     client = create_client(cfg)
     try:
-        monitor_loop(task, cfg, client)
+        if no_wecom:
+            monitor_loop(task, cfg, client)
+        else:
+            asyncio.run(serve(cfg, client, task, wecom_only))
     except KeyboardInterrupt:
         log("已手动停止")
 

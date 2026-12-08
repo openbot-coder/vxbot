@@ -10,6 +10,7 @@ Agent 通过 `Thought / Action / Action Input / Observation` 循环调用大模�
 - [uv](https://docs.astral.sh/uv/) 管理依赖与虚拟环境
 - `openai` SDK：兼容 OpenAI 官方及任何 OpenAI-style 接口（如 vLLM、One API 等）
 - ReAct Agent + `bash` 工具 + 目标守护，全部实现在 `bot0.py` 一个文件中
+- `websockets`：企业微信智能机器人长连接（WebSocket）接入
 - `[tool.uv] python-preference = "system"`：优先使用镜像自带的 Python，避免容器里再下载一份解释器
 
 ## 快速开始
@@ -26,6 +27,12 @@ uv run --env-file .env python bot0.py "列出当前目录的文件"
 
 # 单次模式：跑完就退出，不进入目标守护
 uv run --env-file .env python bot0.py --once "列出当前目录的文件"
+
+# 仅运行企业微信长连接（不启动 GOAL 守护）
+uv run --env-file .env python bot0.py --wecom-only
+
+# 仅运行 GOAL 守护（禁用企业微信）
+uv run --env-file .env python bot0.py --no-wecom
 ```
 
 运行时过程信息（Thought / Action / Observation / 核验结果）输出到 stderr，最终答案输出到 stdout。
@@ -80,8 +87,45 @@ bot0/
 | `AGENT_OUTPUT_LIMIT` | 单次 Observation 截断字符数 | `8000` |
 | `BASH_WORKDIR` | 命令执行工作目录 | 进程当前目录 |
 | `GOAL_CHECK_INTERVAL` | 目标达成后的复查间隔（秒） | `60` |
+| `WECOM_AIBOT_ID` | 企业微信智能机器人 Bot ID；配置后自动启用长连接 | 无 |
+| `WECOM_AIBOT_SECRET` | 长连接专用 Secret | 无 |
+| `WECOM_WS_URL` | 长连接地址 | `wss://openws.work.weixin.qq.com` |
+| `WECOM_HEARTBEAT_INTERVAL` | 心跳间隔（秒） | `30` |
+| `WECOM_RECONNECT_DELAY` | 断线重连初始延迟（秒，指数退避至 60s） | `5` |
+| `WECOM_TOKEN_CACHE` | OpenAPI Token 缓存文件 | `.wecom_token.json` |
 
 API Key 等敏感信息不要写进代码或提交到仓库；本地可用 shell 环境或 `--env-file` 传入。
+
+## 企业微信智能机器人长连接接入
+
+在企业微信管理后台创建智能机器人，开启 **API 模式 → 长连接**，复制 Bot ID 与 Secret 写入 `.env`：
+
+```env
+WECOM_AIBOT_ID=wwxxxxxxxxxxxxxxxx
+WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+默认启动（`uv run --env-file .env python bot0.py`）会**同时**运行 GOAL 守护和企业微信长连接；
+也可用 `--wecom-only` 只跑长连接。启动流程：
+
+1. 连接 `wss://openws.work.weixin.qq.com`，发送 `aibot_subscribe`（`bot_id` + `secret`）完成身份校验。
+2. 每 30 秒发送 `ping` 心跳；断线后按 5s → 10s → … → 60s 指数退避自动重连。
+3. 收到 `aibot_msg_callback`（text / mixed / voice 中的文本）后，把消息连同会话信息交给 ReAct Agent 执行。
+4. 通过同一连接的 `aibot_respond_msg` 以流式消息回复：先推送「已收到任务，正在执行…」（`finish=false`），
+   Agent 完成后用相同 `req_id` 与 `stream.id` 推送最终结果（`finish=true`）。
+5. 收到 `enter_chat` 事件时通过 `aibot_respond_welcome_msg` 回复欢迎语；按 `msgid` 排重避免重复执行。
+
+### Token 缓存与刷新
+
+OpenAPI 调用凭证通过 `POST https://qyapi.weixin.qq.com/cgi-bin/aibot/get_token` 获取，
+签名 `lower_hex(sha256(secret + bot_id + time + nonce))`。`WeComTokenManager` 会：
+
+- 启动时预热 Token，并缓存到 `.wecom_token.json`（权限 0600，已加入 `.gitignore`）；
+- 有效期内直接复用，提前 5 分钟刷新，避免频繁调用触发限频；
+- 请求失败或 `errcode != 0` 时抛错并在下次调用强制重新获取；
+- 日志中不打印 Secret 或完整 Token。
+
+> 每个机器人同一时间只能保持一条有效长连接：新连接订阅成功会踢掉旧连接，请避免重复启动多个实例。
 
 ## Docker 运行
 
@@ -123,4 +167,4 @@ docker run -d --name bot0 --restart unless-stopped \
 
 ## 当前状态
 
-已实现：单文件 ReAct Agent + bash 工具 + `GOAL.md` 目标守护 + 目录映射的 Docker 部署。暂无工具扩展和人工确认机制。
+已实现：单文件 ReAct Agent + bash 工具 + `GOAL.md` 目标守护 + 企业微信智能机器人长连接（消息转任务、流式回复、心跳重连、Token 缓存刷新）+ 目录映射的 Docker 部署。暂无人工确认机制。

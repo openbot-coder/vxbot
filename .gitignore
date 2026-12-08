@@ -5,3 +5,6 @@ __pycache__/
 *.log
 .DS_Store
 .vscode/
+
+# 企业微信 token 缓存（含凭证，禁止提交）
+.wecom_token.json
