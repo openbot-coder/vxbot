@@ -1,0 +1,43 @@
+name: Release to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: builtin:checkout
+
+      - name: Set up Python
+        run: |
+          if ! command -v python3 >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3 python3-venv
+          fi
+          python3 -m venv .ci-venv
+          .ci-venv/bin/python -m pip install --upgrade pip build twine
+
+      - name: Check tag matches package version
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
+          echo "tag=$TAG package version=$VERSION"
+          if [ "$TAG" != "v$VERSION" ] && [ "$TAG" != "$VERSION" ]; then
+            echo "release tag $TAG does not match pyproject version $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Build sdist and wheel
+        run: .ci-venv/bin/python -m build
+
+      - name: Publish to PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: .ci-venv/bin/twine upload --skip-existing dist/*
