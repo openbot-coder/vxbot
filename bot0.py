@@ -35,6 +35,9 @@ VERIFY_PROMPT = """你是目标核验器。根据给定目标和 Agent 的执行
 
 MARKERS = re.compile(r"^\s*(Thought|Action|Action Input|Final Answer):", re.M)
 ACHIEVED_RE = re.compile(r"(?im)^\s*ACHIEVED:\s*(yes|no)\b")
+TOOL_CALL_RE = re.compile(
+    r"<parameter(?:\s+name)?\s*=?\s*[\"']?command[\"']?\s*>(.*?)</parameter\s*>", re.S | re.I
+)
 
 
 @dataclass(frozen=True)
@@ -113,6 +116,9 @@ def parse_react(text: str) -> tuple[str, str | tuple[str, str]]:
     final = section(text, "Final Answer")
     if final is not None:
         return "final", final
+    calls = [clean_command(call) for call in TOOL_CALL_RE.findall(text)]
+    if calls:
+        return "action", ("bash", "\n".join(call for call in calls if call))
     action = section(text, "Action")
     command = section(text, "Action Input")
     if action and command:
