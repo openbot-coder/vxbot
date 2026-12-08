@@ -107,8 +107,13 @@ def clean_command(value: str) -> str:
     if value.startswith("```"):
         value = re.sub(r"^```[a-zA-Z]*\n?", "", value)
         value = re.sub(r"\n?```$", "", value).strip()
-    # 部分模型会把工具调用标签混进 Action Input，例如结尾的 </parameter>
-    value = re.sub(r"(?i)</?(?:parameter|action|command|bash|tool_call|tool)\s*>", "", value)
+    # 部分模型会把工具调用标签混进 Action Input，例如结尾的 </parameter> / </invoke>
+    value = re.sub(
+        r"(?i)</?(?:parameter(?:\s+name)?(?:\s*=?\s*[\"']?command[\"']?)?"
+        r"|function(?:=[^>\s]+)?|tool_call|tool|invoke|action|command|bash)\s*>",
+        "",
+        value,
+    )
     return value.strip()
 
 
