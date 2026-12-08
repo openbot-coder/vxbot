@@ -1,7 +1,7 @@
 [project]
 name = "bot0"
 version = "0.1.0"
-description = "Docker 内运行的全权限 Agent 项目"
+description = "OpenAI 兼容接口 + bash 工具 + 企业微信智能机器人长连接的单文件 Agent"
 readme = "README.md"
 authors = [
     { name = "openbot-coder", email = "openbot@vxquant.com" }
@@ -9,11 +9,34 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "openai>=3.66.0",
-    "websockets>=17.4",
+    "qrcode>=7.4",
+    "questionary>=2.1.1",
+    "rich>=15.0.0",
+    "wecom-aibot-python-sdk>=1.0.2",
 ]
 
+[project.scripts]
+bot0 = "bot0:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [tool.uv]
-# 单文件脚本项目，不作为包安装
-package = false
 # 容器镜像自带 Python；优先使用系统解释器，避免再下载管理版解释器
 python-preference = "system"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+# 只启用可读性/正确性规则，避免 lint 规则集升级时把发布卡在无关的风格告警上
+select = ["E4", "E7", "E9", "F", "I"]

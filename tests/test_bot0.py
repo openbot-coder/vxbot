@@ -1,0 +1,760 @@
+"""bot0 的端到端与单元测试：不需要网络、不需要 Docker，全部用假 WS / 假模型客户端。"""
+
+import asyncio
+import builtins
+import inspect
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from aibot import WSClient
+
+import bot0
+
+
+def make_cfg(state_dir, **overrides):
+    values = {
+        "api_key": "sk-test",
+        "base_url": None,
+        "model": "fast",
+        "temperature": 0,
+        "max_steps": 5,
+        "bash_timeout": 60,
+        "output_limit": 8000,
+        "workdir": str(state_dir),
+        "state_dir": state_dir,
+        "wecom_bot_id": "",
+        "wecom_secret": "",
+        "wecom_ws_url": "wss://example.invalid",
+        "wecom_heartbeat": 30,
+        "wecom_reconnect_delay": 5,
+        "wecom_max_concurrency": 2,
+        "wecom_bot_name": "bot0",
+        "wecom_allow_from": "*",
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+class FakeCompletions:
+    """按脚本回放响应；每次请求都深拷贝 messages，便于断言当时的对话历史。"""
+
+    def __init__(self, script):
+        self.script = script
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append({**kwargs, "messages": json.loads(json.dumps(kwargs["messages"], default=str))})
+        index = min(len(self.calls) - 1, len(self.script) - 1)
+        return SimpleNamespace(choices=[SimpleNamespace(**self.script[index])])
+
+
+class FakeClient:
+    def __init__(self, script):
+        self.completions = FakeCompletions(script)
+        self.chat = SimpleNamespace(completions=self.completions)
+
+
+def reply(content="", tool_calls=None, finish_reason="stop"):
+    return {
+        "message": {"role": "assistant", "content": content, "tool_calls": tool_calls},
+        "finish_reason": finish_reason,
+    }
+
+
+def tool_call(call_id, command, description):
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "arguments": json.dumps({"command": command, "description": description}),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Agent 主循环
+# ---------------------------------------------------------------------------
+
+
+def test_function_calling_flow(tmp_path):
+    progress = []
+    client = FakeClient(
+        [
+            reply("", [tool_call("c1", "echo hello", "打印问候")], "tool_calls"),
+            reply("已完成：打印了 hello"),
+        ]
+    )
+
+    result = bot0.run_agent("测试任务", make_cfg(tmp_path), client, on_progress=progress.append)
+
+    assert result == "已完成：打印了 hello"
+    first = client.completions.calls[0]
+    assert "tools" in first and first["tool_choice"] == "auto"
+    second = client.completions.calls[1]
+    assert "tools" in second
+    assert any(m.get("role") == "assistant" and m.get("tool_calls") for m in second["messages"])
+    assert any(
+        m.get("role") == "tool" and m.get("tool_call_id") == "c1" and "hello" in m["content"]
+        for m in second["messages"]
+    )
+    assert any(
+        m.get("role") == "user" and str(m.get("content", "")).startswith("[harness] turn") for m in second["messages"]
+    )
+    assert progress == ["打印问候"]
+
+
+def test_parse_tool_args():
+    args, error = bot0.parse_tool_args({"function": {"arguments": "{}"}})
+    assert error and not args
+
+    args, error = bot0.parse_tool_args(
+        {"function": {"arguments": json.dumps({"command": "echo hi", "description": "说明"})}}
+    )
+    assert not error and args["command"] == "echo hi"
+
+
+def test_repair_tool_pairs_and_valid_messages():
+    messages = [{"role": "assistant", "content": "", "tool_calls": [{"id": "orphan"}]}]
+    bot0.repair_tool_pairs(messages)
+    assert messages[1]["role"] == "tool" and messages[1]["tool_call_id"] == "orphan"
+
+    assert bot0.valid_messages(
+        [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}]},
+            {"role": "tool", "tool_call_id": "a", "content": "x"},
+        ]
+    )
+
+
+def test_message_content_parts_are_joined():
+    message = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "a"}, {"text": {"content": "b"}}],
+    }
+    assert bot0.message_to_dict(message)["content"] == "ab"
+
+
+def test_transcript_edit_is_adopted_before_save(tmp_path):
+    transcript = bot0.Transcript(tmp_path, "编辑测试")
+    transcript.save(
+        [
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "编辑测试"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "old", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "old", "content": "OLD"},
+            {"role": "user", "content": "[harness] turn 0 | OLD"},
+        ]
+    )
+    helper = tmp_path / "trim.py"
+    helper.write_text(
+        "import json,sys\n"
+        "p=sys.argv[1]\n"
+        "d=json.load(open(p,encoding='utf-8'))\n"
+        "d['items']=d['items'][:2]\n"
+        "json.dump(d,open(p,'w',encoding='utf-8'),ensure_ascii=False)\n",
+        encoding="utf-8",
+    )
+    command = f'"{sys.executable}" "{helper}" "{transcript.path}"'
+    client = FakeClient(
+        [
+            reply("", [tool_call("c1", command, "精简历史")], "tool_calls"),
+            reply("完成"),
+        ]
+    )
+
+    result = bot0.run_agent("编辑测试", make_cfg(tmp_path), client)
+
+    assert result == "完成"
+    second = client.completions.calls[1]["messages"]
+    # 模型把历史裁到 2 条，框架只补回本轮新增的 assistant + tool
+    assert [m["role"] for m in second] == ["system", "user", "assistant", "tool", "user"]
+    assert not any((m.get("content") or "") == "OLD" for m in second)
+
+
+def test_empty_reply_nudges_then_recovers(tmp_path):
+    client = FakeClient([reply("", finish_reason="length"), reply("好的")])
+
+    assert bot0.run_agent("空回复恢复", make_cfg(tmp_path), client) == "好的"
+    assert any("不要留空" in (m.get("content") or "") for m in client.completions.calls[1]["messages"])
+
+
+def test_empty_reply_limit_returns_diagnostic(tmp_path):
+    client = FakeClient([reply("  ", finish_reason="length")])
+
+    result = bot0.run_agent("空回复终止", make_cfg(tmp_path), client)
+
+    assert "3 轮空回复" in result and "finish_reason=length" in result
+    assert len(client.completions.calls) == bot0.EMPTY_LIMIT
+
+
+def test_prune_keeps_tool_pairs():
+    messages = [
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "T"},
+    ]
+    messages += [{"role": "user", "content": f"filler{i}" + "y" * 100} for i in range(20)]
+    messages += [
+        {"role": "assistant", "content": "x" * 100, "tool_calls": [{"id": "a"}, {"id": "b"}, {"id": "c"}]},
+        {"role": "tool", "tool_call_id": "a", "content": "A" * 100},
+        {"role": "tool", "tool_call_id": "b", "content": "B" * 100},
+        {"role": "tool", "tool_call_id": "c", "content": "C" * 100},
+        {"role": "user", "content": "[harness] turn 1"},
+    ]
+
+    bot0.prune_messages(messages, 600)
+
+    seen = set()
+    for message in messages:
+        if message.get("role") == "assistant":
+            seen.update(call.get("id") for call in message.get("tool_calls") or [])
+        elif message.get("role") == "tool":
+            assert message.get("tool_call_id") in seen, "出现孤儿 tool 结果"
+    assert (messages[2].get("content") or "").startswith("[已省略 ")
+    assert messages[-5]["role"] == "assistant"
+
+
+# ---------------------------------------------------------------------------
+# 配置
+# ---------------------------------------------------------------------------
+
+
+def test_load_config_defaults(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    for name in (
+        "OPENAI_MODEL",
+        "OPENAI_TEMPERATURE",
+        "AGENT_MAX_STEPS",
+        "WECOM_WS_URL",
+        "AGENT_STATE_DIR",
+        "BASH_WORKDIR",
+    ):
+        monkeypatch.setenv(name, "")
+
+    cfg = bot0.load_config()
+
+    assert cfg.model == "gpt-4o-mini"
+    assert cfg.temperature == 0
+    assert cfg.max_steps == 20
+    assert cfg.wecom_ws_url == "wss://openws.work.weixin.qq.com"
+    assert cfg.state_dir == Path.cwd() / ".bot0"
+    assert cfg.workdir == os.getcwd()
+
+
+def test_load_config_requires_api_key(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    with pytest.raises(SystemExit, match="OPENAI_API_KEY"):
+        bot0.load_config()
+
+
+def test_config_json_roundtrip(tmp_path):
+    path = tmp_path / "config.json"
+    bot0.write_config_json(path, {"provider": {"provider_name": "p"}})
+
+    assert bot0.read_config_json(path) == {"provider": {"provider_name": "p"}}
+    assert bot0.read_config_json(tmp_path / "nope.json") == {}
+
+
+def test_choose_model():
+    models = ["fast", "gpt-4o-mini", "deepseek-chat"]
+
+    assert bot0.choose_model(models, "2") == "gpt-4o-mini"
+    assert bot0.choose_model(models, "deepseek-chat") == "deepseek-chat"
+    with pytest.raises(ValueError):
+        bot0.choose_model(models, "99")
+
+
+def test_config_from_config_json(tmp_path):
+    workspace = tmp_path / "ws"
+    data = {
+        "provider": {
+            "provider_name": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "sk-x",
+            "model": "fast",
+        },
+        "wecom": {"bot_id": "ww1", "secret": "s1", "bot_name": "小助", "admin_userid": "u1", "allow_from": "u1,u2"},
+        "agent": {"max_steps": 1000, "temperature": 0.2},
+    }
+
+    cfg = bot0.config_from_config_json(data, workspace)
+
+    assert cfg.model == "fast" and cfg.api_key == "sk-x"
+    assert cfg.wecom_bot_id == "ww1" and cfg.wecom_bot_name == "小助"
+    assert cfg.wecom_allow_from == "u1,u2"
+    assert cfg.max_steps == 1000 and cfg.temperature == 0.2
+    assert cfg.workdir == str(workspace) and cfg.state_dir == workspace / ".bot0"
+
+    data["wecom"].pop("allow_from")
+    assert bot0.config_from_config_json(data, workspace).wecom_allow_from == "*"
+
+    with pytest.raises(SystemExit) as excinfo:
+        bot0.config_from_config_json({"provider": {"api_key": "x"}}, workspace)
+    message = str(excinfo.value)
+    assert "provider.model" in message and "wecom.bot_id" in message
+
+
+def test_allow_from_matching():
+    assert bot0.wecom_allow_match("*", "anyone")
+    assert bot0.wecom_allow_match("", "anyone")
+    assert bot0.wecom_allow_match("u1,u2", "u1")
+    assert not bot0.wecom_allow_match("u1,u2", "u3")
+
+
+# ---------------------------------------------------------------------------
+# 企业微信桥接
+# ---------------------------------------------------------------------------
+
+
+def test_bridge_builds_official_sdk_client(tmp_path):
+    bridge = bot0.WeComBridge(make_cfg(tmp_path), None)
+
+    assert isinstance(bridge.sdk, WSClient)
+    options = bridge.sdk._options
+    assert options.heartbeat_interval == 30000
+    assert options.reconnect_interval == 5000
+    assert options.max_reconnect_attempts == -1
+    assert options.ws_url == "wss://example.invalid"
+
+    events = (
+        "message.text",
+        "message.mixed",
+        "message.voice",
+        "event.enter_chat",
+        "event.disconnected_event",
+        "connected",
+        "authenticated",
+        "disconnected",
+        "reconnecting",
+        "error",
+    )
+    assert all(bridge.sdk.listeners(event) for event in events)
+
+
+def test_sdk_reply_signatures():
+    signature = inspect.signature(WSClient.reply_stream)
+    assert list(signature.parameters)[:4] == ["self", "frame", "stream_id", "content"]
+    assert signature.parameters["finish"].default is False
+
+    welcome = inspect.signature(WSClient.reply_welcome)
+    assert list(welcome.parameters)[:3] == ["self", "frame", "body"]
+
+    assert inspect.iscoroutinefunction(WSClient.connect)
+    assert not inspect.iscoroutinefunction(WSClient.disconnect)
+
+
+def test_progress_is_non_blocking_and_skips_pending(tmp_path):
+    bridge = bot0.WeComBridge(make_cfg(tmp_path), None)
+    sent = []
+
+    async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
+        await asyncio.sleep(0.2)
+        sent.append(content)
+
+    async def scenario():
+        bridge.sdk.reply_stream = fake_reply_stream
+        bridge._progress({"headers": {"req_id": "r"}}, "s1", "第一次进度")
+        bridge._progress({"headers": {"req_id": "r"}}, "s1", "第二次进度（应跳过）")
+        await asyncio.sleep(0.5)
+
+    asyncio.run(scenario())
+
+    assert sent == ["第一次进度"]
+
+
+def test_reply_retries_after_reconnect(tmp_path):
+    bridge = bot0.WeComBridge(make_cfg(tmp_path), None)
+    calls = []
+
+    class FakeSdk:
+        def __init__(self):
+            self.fail = True
+
+        @property
+        def is_connected(self):
+            return True
+
+        async def reply_stream(self, frame, stream_id, content, finish=False):
+            calls.append(finish)
+            if self.fail:
+                raise RuntimeError("WebSocket not connected, unable to send data")
+
+    fake = FakeSdk()
+    bridge.sdk = fake
+
+    async def scenario():
+        async def heal():
+            await asyncio.sleep(0.1)
+            fake.fail = False
+
+        asyncio.create_task(heal())
+        ok = await bridge._reply({"headers": {"req_id": "r"}}, "结果", "s", True, retry=1)
+        fake.fail = True
+        single = await bridge._reply({"headers": {"req_id": "r"}}, "x", "s2", True)
+        return ok, single
+
+    ok, single = asyncio.run(scenario())
+
+    assert ok and not single and calls == [True, True, True]
+
+
+def test_wecom_scan_bind(monkeypatch):
+    calls = []
+    poll_responses = [
+        {"data": {"status": "init"}},
+        {"data": {"status": "waiting"}},
+        {"data": {"status": "success", "bot_info": {"botid": "wwBOT", "secret": "sec9"}}},
+    ]
+    state = {"index": 0}
+
+    def fake_http(url):
+        calls.append(url)
+        if "generate" in url:
+            return {"data": {"scode": "SC1", "auth_url": "https://work.weixin.qq.com/ai/qc/c?s=SC1"}}
+        response = poll_responses[min(state["index"], len(poll_responses) - 1)]
+        state["index"] += 1
+        return response
+
+    monkeypatch.setattr(bot0, "http_get_json", fake_http)
+    monkeypatch.setattr(bot0.time, "sleep", lambda seconds: None)
+
+    bot_id, secret = bot0.wecom_scan_bind()
+
+    assert (bot_id, secret) == ("wwBOT", "sec9")
+    assert len(calls) == 4
+
+
+def test_render_qr():
+    qr = bot0.render_qr("https://work.weixin.qq.com/ai/qc/c?s=SC1")
+
+    assert "█" in qr and len(qr) > 100
+
+
+def test_wait_admin_uses_enter_chat_event():
+    async def scenario():
+        queue = asyncio.Queue()
+        queue.put_nowait(("enter", {"from": {"userid": "admin1"}, "chattype": "single"}))
+        return await bot0._wait_admin(queue, 5)
+
+    assert asyncio.run(scenario()) == ("admin1", "admin1")
+
+
+def test_wait_code_rejects_wrong_reply():
+    async def scenario():
+        queue = asyncio.Queue()
+        sent = []
+
+        class FakeWS:
+            async def send_message(self, target, body):
+                sent.append(body["markdown"]["content"])
+
+        queue.put_nowait(
+            ("text", {"from": {"userid": "a"}, "chattype": "single", "msgtype": "text", "text": {"content": "你好"}})
+        )
+        queue.put_nowait(
+            ("text", {"from": {"userid": "a"}, "chattype": "single", "msgtype": "text", "text": {"content": "AB12CD"}})
+        )
+        await bot0._wait_code(FakeWS(), queue, "AB12CD", "a", 5)
+        return sent
+
+    assert asyncio.run(scenario()) == ["验证码不正确，请重新输入。"]
+
+
+def test_safe_send_swallows_errors():
+    class Boom:
+        async def send_message(self, target, body):
+            raise RuntimeError("Reply ack error: errcode=40008, errmsg=invalid message type")
+
+    received = []
+
+    class Fine:
+        async def send_message(self, target, body):
+            received.append(body)
+
+    async def scenario():
+        return await bot0._safe_send(Boom(), "t", "x"), await bot0._safe_send(Fine(), "t", "y")
+
+    failed, ok = asyncio.run(scenario())
+
+    assert failed is False and ok is True
+    assert received[0]["msgtype"] == "markdown"
+    assert received[0]["markdown"]["content"] == "y"
+
+
+def test_setup_session_survives_send_failure(monkeypatch):
+    sent = []
+    instances = []
+
+    class FakeWS:
+        def __init__(self, options):
+            self.handlers = {}
+            instances.append(self)
+
+        def on(self, name, handler):
+            self.handlers[name] = handler
+
+        async def connect(self):
+            self.handlers["event.enter_chat"]({"body": {"from": {"userid": "adminX"}, "chattype": "single"}})
+            return self
+
+        async def send_message(self, target, body):
+            sent.append(body)
+            if len(sent) == 1:
+                self.handlers["message.text"](
+                    {
+                        "body": {
+                            "from": {"userid": "adminX"},
+                            "chattype": "single",
+                            "msgtype": "text",
+                            "text": {"content": "AABBCC"},
+                        }
+                    }
+                )
+            raise RuntimeError("Reply ack error: errcode=40008, errmsg=invalid message type")
+
+        def disconnect(self):
+            pass
+
+        @property
+        def is_connected(self):
+            return True
+
+    asked = []
+
+    async def fake_ask(message, default="", required=False):
+        asked.append((message, default))
+        return default
+
+    monkeypatch.setattr(bot0, "WSClient", FakeWS)
+    monkeypatch.setattr(bot0, "WSClientOptions", lambda **kwargs: kwargs)
+    monkeypatch.setattr(bot0.secrets, "token_hex", lambda n: "aabbcc")
+    monkeypatch.setattr(bot0, "_ask_text_async", fake_ask)
+
+    info = asyncio.run(bot0.wecom_setup_session("wwX", "secX"))
+
+    assert info == {"admin_userid": "adminX", "allow_from": "adminX", "bot_name": "bot0"}
+    assert len(sent) == 2 and sent[0]["msgtype"] == "markdown"
+    assert {"message.text", "event.enter_chat", "error"} <= set(instances[0].handlers)
+    assert [item[1] for item in asked] == ["bot0", "adminX"]
+
+
+def test_ensure_connected_reports_clear_errors():
+    class RaiseWS:
+        async def connect(self):
+            raise TimeoutError("timed out during opening handshake")
+
+        def disconnect(self):
+            pass
+
+    class DownWS:
+        async def connect(self):
+            return self
+
+        def disconnect(self):
+            pass
+
+        @property
+        def is_connected(self):
+            return False
+
+    async def scenario():
+        try:
+            await bot0._ensure_connected(RaiseWS())
+        except RuntimeError as exc:
+            first = "连接企业微信长连接失败" in str(exc) and "timed out" in str(exc)
+        else:
+            first = False
+        try:
+            await bot0._ensure_connected(DownWS())
+        except RuntimeError as exc:
+            second = "多次重试后仍未连上" in str(exc)
+        else:
+            second = False
+        return first, second
+
+    assert asyncio.run(scenario()) == (True, True)
+
+
+# ---------------------------------------------------------------------------
+# CLI 交互
+# ---------------------------------------------------------------------------
+
+
+def test_select_model_retries_after_auth_error(monkeypatch):
+    class FakeAuthError(Exception):
+        status_code = 401
+
+    calls = []
+
+    def fake_list(api_key, base_url):
+        calls.append(api_key)
+        if api_key != "good-key":
+            raise FakeAuthError("Error code: 401 - invalid API key")
+        return ["m1", "m2"]
+
+    keys = ["good-key"]
+    monkeypatch.setattr(bot0, "list_provider_models", fake_list)
+    monkeypatch.setattr(bot0, "_ask_text", lambda message, default="", secret=False, required=False: keys.pop(0))
+    monkeypatch.setattr(bot0, "_ask_select", lambda message, choices: "1")
+
+    api_key, model = bot0.select_model_interactive("bad-key", "https://api.x/v1")
+
+    assert (api_key, model) == ("good-key", "m1")
+    assert calls == ["bad-key", "good-key"]
+
+
+def test_select_model_falls_back_to_manual_input(monkeypatch):
+    def fake_list(api_key, base_url):
+        raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(bot0, "list_provider_models", fake_list)
+    monkeypatch.setattr(bot0, "_ask_text", lambda message, default="", secret=False, required=False: "fast")
+
+    assert bot0.select_model_interactive("k", None) == ("k", "fast")
+
+
+def test_ask_text_repeats_on_empty_input(monkeypatch):
+    class Boom:
+        def text(self, *args, **kwargs):
+            raise RuntimeError("no interactive prompt")
+
+        def password(self, *args, **kwargs):
+            raise RuntimeError("no interactive prompt")
+
+    answers = ["", "fast"]
+    monkeypatch.setattr(bot0, "questionary", Boom())
+    monkeypatch.setattr(builtins, "input", lambda prompt="": answers.pop(0))
+
+    assert bot0._ask_text("模型名：", required=True) == "fast"
+    assert answers == []
+
+
+def test_help_does_not_require_env(monkeypatch, capsys):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(sys, "argv", ["bot0", "--help"])
+
+    bot0.main()
+
+    output = capsys.readouterr().out
+    assert "用法" in output and "bot0 serve" in output
+
+
+def test_run_service_exits_on_first_sigint(monkeypatch):
+    events = []
+    monkeypatch.setattr(bot0.os, "_exit", lambda code: events.append(("exit", code)))
+
+    def trigger():
+        threading.Event().wait(0.2)
+        signal.raise_signal(signal.SIGINT)
+
+    threading.Thread(target=trigger, daemon=True).start()
+
+    async def fake_serve():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("finally")
+
+    try:
+        bot0._run_service(fake_serve())
+    except KeyboardInterrupt:
+        pass
+
+    assert events[-1] == ("exit", 0)
+    assert events.count("finally") == 1
+
+
+# ---------------------------------------------------------------------------
+# OpenAPI Token 缓存与刷新
+# ---------------------------------------------------------------------------
+
+
+class FakeHttpResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return json.dumps(self.payload).encode("utf-8")
+
+
+def test_token_cache_roundtrip(tmp_path):
+    cache = tmp_path / "wecom_token.json"
+    first = bot0.WeComTokenManager("bot1", "sec", cache)
+    first._save_cache("tk", 3600)
+
+    assert json.loads(cache.read_text(encoding="utf-8"))["access_token"] == "tk"
+    assert first._expires_at > time.time()
+    assert bot0.WeComTokenManager("bot1", "sec", cache)._token == "tk"
+
+
+def test_token_cache_is_ignored_for_other_bot(tmp_path):
+    cache = tmp_path / "wecom_token.json"
+    bot0.WeComTokenManager("bot1", "sec", cache)._save_cache("tk", 3600)
+
+    assert bot0.WeComTokenManager("bot2", "sec", cache)._token == ""
+
+
+def test_token_get_reuses_cached_value(tmp_path):
+    manager = bot0.WeComTokenManager("bot1", "sec", tmp_path / "wecom_token.json")
+    manager._token = "cached"
+    manager._expires_at = time.time() + 600
+    fetched = []
+    manager._fetch = lambda: fetched.append(True) or "fresh"
+
+    assert asyncio.run(manager.get()) == "cached"
+    assert fetched == []
+
+
+def test_token_get_refreshes_expired_value(tmp_path, monkeypatch):
+    cache = tmp_path / "wecom_token.json"
+    manager = bot0.WeComTokenManager("bot1", "sec", cache)
+    monkeypatch.setattr(
+        bot0.urllib.request,
+        "urlopen",
+        lambda request, timeout=15: FakeHttpResponse({"errcode": 0, "access_token": "tk2", "expires_in": 7200}),
+    )
+
+    assert asyncio.run(manager.get(force=True)) == "tk2"
+    assert json.loads(cache.read_text(encoding="utf-8"))["access_token"] == "tk2"
+
+
+def test_token_fetch_rejects_error_payload(tmp_path, monkeypatch):
+    manager = bot0.WeComTokenManager("bot1", "sec", tmp_path / "wecom_token.json")
+    monkeypatch.setattr(
+        bot0.urllib.request,
+        "urlopen",
+        lambda request, timeout=15: FakeHttpResponse({"errcode": 40001, "errmsg": "invalid secret"}),
+    )
+
+    with pytest.raises(RuntimeError, match="errcode=40001"):
+        manager._fetch()
+
+
+def test_token_fetch_wraps_network_error(tmp_path, monkeypatch):
+    manager = bot0.WeComTokenManager("bot1", "sec", tmp_path / "wecom_token.json")
+
+    def boom(request, timeout=15):
+        raise OSError("network unreachable")
+
+    monkeypatch.setattr(bot0.urllib.request, "urlopen", boom)
+
+    with pytest.raises(RuntimeError, match="请求失败"):
+        manager._fetch()

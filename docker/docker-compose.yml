@@ -1,0 +1,17 @@
+# 从仓库根目录运行：docker compose -f docker/docker-compose.yml up -d --build
+# 相对路径均以本文件所在目录（docker/）为基准解析
+name: bot0
+services:
+  bot0:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: bot0:dev
+    container_name: bot0
+    restart: unless-stopped
+    volumes:
+      - ..:/app
+    # 环境变量从仓库根目录 .env 注入（模板见 .env.example）；
+    # 变量留空时按 bot0.py 中的默认值处理
+    env_file:
+      - ../.env

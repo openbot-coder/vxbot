@@ -19,16 +19,17 @@ RUN apt-get update \
         procps \
     && rm -rf /var/lib/apt/lists/*
 
-# 按锁文件安装依赖，单文件脚本无需安装包本身
+# 按锁文件安装依赖；不安装包本身，源码在 /app 直接运行（挂载后可热更新）
 COPY pyproject.toml uv.lock .python-version ./
-RUN uv sync --frozen --no-dev
+RUN uv sync --frozen --no-dev --no-install-project
 
 # 虚拟环境放在 /opt，宿主目录挂载到 /app 时不会被覆盖
 ENV PATH="/opt/venv/bin:$PATH"
 
-COPY bot0.py start.sh ./
-RUN chmod +x /app/start.sh
+COPY bot0.py ./
+COPY docker/start.sh docker/start.sh
+RUN chmod +x /app/docker/start.sh
 
 USER root
 
-ENTRYPOINT ["/app/start.sh"]
+ENTRYPOINT ["/app/docker/start.sh"]
