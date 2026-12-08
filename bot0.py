@@ -174,6 +174,17 @@ def call_llm(client: OpenAI, cfg: Config, messages: list[dict[str, str]]) -> str
     return response.choices[0].message.content or ""
 
 
+def normalize_assistant(content: str, kind: str, payload) -> str:
+    """写回对话的内容统一成 ReAct 格式，避免模型被自己夹带的工具标签带偏。"""
+    if kind == "final":
+        return f"Thought: 任务完成。\nFinal Answer: {payload}"
+    if kind == "action":
+        tool, command = payload  # type: ignore[misc]
+        thought = section(content, "Thought") or "继续执行下一步。"
+        return f"Thought: {thought}\nAction: {tool}\nAction Input: {command}"
+    return content
+
+
 def run_agent(task: str, cfg: Config, client: OpenAI | None = None) -> str:
     client = client or create_client(cfg)
     messages = [
@@ -183,9 +194,11 @@ def run_agent(task: str, cfg: Config, client: OpenAI | None = None) -> str:
     for step in range(1, cfg.max_steps + 1):
         content = call_llm(client, cfg, messages)
         log(f"\n=== Step {step} ===\n{content}")
-        messages.append({"role": "assistant", "content": content})
-
         kind, payload = parse_react(content)
+        messages.append(
+            {"role": "assistant", "content": normalize_assistant(content, kind, payload)}
+        )
+
         if kind == "final":
             return str(payload)
         if kind == "action":
