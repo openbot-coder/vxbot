@@ -9,8 +9,18 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
+      # 不用 actions/checkout（runner 访问不了 github.com），直接用 job token 拉本仓库
       - name: Checkout
-        uses: actions/checkout@v4
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          git init .
+          git remote add origin "https://x-access-token:${TOKEN}@${SERVER_URL#https://}/${REPOSITORY}.git"
+          git fetch --depth 1 origin "$REF"
+          git checkout FETCH_HEAD
 
       - name: Set up Python
         run: |
@@ -19,7 +29,8 @@ jobs:
             apt-get install -y --no-install-recommends python3 python3-venv
           fi
           python3 -m venv .ci-venv
-          .ci-venv/bin/python -m pip install --upgrade pip build twine
+          .ci-venv/bin/python -m pip install --upgrade pip build twine \
+            || .ci-venv/bin/python -m pip install --upgrade pip build twine -i https://pypi.tuna.tsinghua.edu.cn/simple
 
       - name: Check tag matches package version
         if: github.event_name == 'release'
