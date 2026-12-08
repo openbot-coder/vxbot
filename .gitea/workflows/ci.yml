@@ -45,5 +45,7 @@ jobs:
           .ci-venv/bin/ruff check .
           .ci-venv/bin/ruff format --check .
 
-      - name: Test with 100% coverage gate
-        run: .ci-venv/bin/pytest
+      - name: Test with coverage gate
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: .ci-venv/bin/pytest -vv -p no:cacheprovider
