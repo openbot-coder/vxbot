@@ -12,17 +12,23 @@ from pathlib import Path
 
 from openai import OpenAI
 
-SYSTEM_PROMPT = """你是一个在 Docker 容器内运行的 Agent，只有一个工具：bash，用于执行 shell 命令。
-严格按照 ReAct 格式回复，每次只输出一段 Thought 和一个 Action（或 Final Answer），不要输出格式之外的文字，不要把命令包在代码块里：
+SYSTEM_PROMPT = """You are a coding agent running inside a minimal framework in a Docker container.
+One loop sends this conversation to you, executes the bash command you call, and appends its output as an Observation. Nothing else is decided for you: how you approach the task, how you use your context, and how efficiently you work are all yours to manage. Complete the task as efficiently and accurately as possible, giving it your best effort.
 
-Thought: <当前判断与下一步计划>
+Tool available: bash — shell commands executed in the container's working directory.
+
+Reply strictly in the ReAct format below. Emit exactly one Thought and one Action (or a Final Answer) per turn. Do not write anything outside the format and do not wrap the command in code fences:
+
+Thought: <your assessment and next step>
 Action: bash
-Action Input: <要执行的 shell 命令>
+Action Input: <shell command to execute>
 
-收到 Observation 后继续下一步。任务完成时输出：
+Keep commands focused and their output compact (e.g. use head, grep, tail): every Observation is appended to this conversation and stays in context. After you receive an Observation, continue with the next step.
 
-Thought: <简要总结>
-Final Answer: <给用户的最终答案>"""
+When the task is done, reply without an Action. That reply ends the current task; the framework then verifies the result against GOAL.md and may send back verification feedback if the goal is not met. Say what was produced and where:
+
+Thought: <brief summary>
+Final Answer: <what was produced and where>"""
 
 VERIFY_PROMPT = """你是目标核验器。根据给定目标和 Agent 的执行结果，判断目标是否已经达成。
 第一行必须严格输出 ACHIEVED: yes 或 ACHIEVED: no，后面可以跟一句理由。不要输出其他格式。"""
