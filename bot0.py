@@ -17,7 +17,7 @@ SYSTEM_PROMPT = """你是一个编码 Agent，运行在 Docker 容器内的最�
 
 可用工具：bash —— 在容器当前工作目录执行 shell 命令。
 
-严格按下面的 ReAct 格式回复：每轮只输出一段 Thought 和一个 Action（或 Final Answer），格式之外不要写任何文字，命令不要包在代码块里：
+严格按下面的 ReAct 格式回复：每轮只输出一段 Thought 和一个 Action（或 Final Answer），格式之外不要写任何文字，命令不要包在代码块里，也不要输出 `</parameter>` 之类的标签：
 
 Thought: <当前判断与下一步计划>
 Action: bash
@@ -104,7 +104,9 @@ def clean_command(value: str) -> str:
     if value.startswith("```"):
         value = re.sub(r"^```[a-zA-Z]*\n?", "", value)
         value = re.sub(r"\n?```$", "", value).strip()
-    return value
+    # 部分模型会把工具调用标签混进 Action Input，例如结尾的 </parameter>
+    value = re.sub(r"(?i)</?(?:parameter|action|command|bash|tool_call|tool)\s*>", "", value)
+    return value.strip()
 
 
 def parse_react(text: str) -> tuple[str, str | tuple[str, str]]:
