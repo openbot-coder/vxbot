@@ -16,18 +16,16 @@ Agent 通过 `Thought / Action / Action Input / Observation` 循环调用大模�
 
 ```bash
 uv sync
-export OPENAI_API_KEY="sk-..."
-export OPENAI_BASE_URL="https://api.openai.com/v1"
-export OPENAI_MODEL="gpt-4o-mini"
+cp .env.example .env   # 然后编辑 .env，填入真实 Key 和接口地址
 
 # 守护模式：从 GOAL.md 读取目标并持续检查（默认）
-uv run python bot0.py
+uv run --env-file .env python bot0.py
 
 # 守护模式，但先执行一个指定任务
-uv run python bot0.py "列出当前目录的文件"
+uv run --env-file .env python bot0.py "列出当前目录的文件"
 
 # 单次模式：跑完就退出，不进入目标守护
-uv run python bot0.py --once "列出当前目录的文件"
+uv run --env-file .env python bot0.py --once "列出当前目录的文件"
 ```
 
 运行时过程信息（Thought / Action / Observation / 核验结果）输出到 stderr，最终答案输出到 stdout。
@@ -61,13 +59,15 @@ bot0/
 ├── uv.lock               # 依赖锁文件
 ├── Dockerfile            # 镜像定义（venv 在 /opt/venv，避免被 /app 挂载覆盖）
 ├── docker-compose.yml    # 目录映射 + 环境变量的启动配置
+├── .env.example          # 环境变量模板（提交到 git）
+├── .env                  # 实际取值，已 gitignore
 ├── .gitignore
 └── README.md
 ```
 
 ## 配置
 
-全部通过环境变量传入：
+全部通过环境变量传入；本地可写进 `.env`（用 `uv run --env-file .env` 加载），Docker Compose 会自动读取项目目录下的 `.env`：
 
 | 变量 | 说明 | 默认值 |
 | --- | --- | --- |
@@ -87,23 +87,21 @@ API Key 等敏感信息不要写进代码或提交到仓库；本地可用 shell
 
 项目目录会**绑定挂载**到容器 `/app`，修改宿主机文件会立即在容器内生效；依赖装在 `/opt/venv`，不会被挂载覆盖。
 
-```bash
-export OPENAI_API_KEY="sk-..."
-export OPENAI_BASE_URL="https://api.openai.com/v1"
-export OPENAI_MODEL="gpt-4o-mini"
+先在项目目录编辑 `.env`（模板见 `.env.example`），然后 Compose 会自动读取它：
 
+```bash
 docker compose up -d --build
 docker compose logs -f
 docker compose down
 ```
 
-等价的原生命令：
+等价的原生命令（用 `--env-file` 传入）：
 
 ```bash
 docker build -t bot0:dev .
 docker run -d --name bot0 --restart unless-stopped \
   -v "$PWD":/app \
-  -e OPENAI_API_KEY -e OPENAI_BASE_URL -e OPENAI_MODEL \
+  --env-file .env \
   bot0:dev
 ```
 
