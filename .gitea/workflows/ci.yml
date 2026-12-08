@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      # 同 release workflow：runner 访问不了 github.com，server_url 是 loopback，
+      # 直接用 job token 从公网地址拉本仓库
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.head_ref || github.ref }}
+        run: |
+          git init .
+          git remote add origin "https://x-access-token:${TOKEN}@git.vxquant.com/${REPOSITORY}.git"
+          git fetch --depth 1 origin "$REF"
+          git checkout FETCH_HEAD
+
+      - name: Set up Python
+        run: |
+          for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do
+            if [ -f "$f" ]; then
+              sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' "$f"
+            fi
+          done
+          apt-get update
+          apt-get install -y --no-install-recommends python3 python3-venv
+          python3 -m venv .ci-venv
+          .ci-venv/bin/python -m pip install --upgrade pip \
+            -i https://pypi.tuna.tsinghua.edu.cn/simple || .ci-venv/bin/python -m pip install --upgrade pip
+          # 项目代码依赖（兼容当前已提交版与 hatchling 新版），保证测试可 import bot0
+          .ci-venv/bin/python -m pip install ruff pytest pytest-cov \
+            openai websockets qrcode questionary rich wecom-aibot-python-sdk \
+            -i https://pypi.tuna.tsinghua.edu.cn/simple \
+            || .ci-venv/bin/python -m pip install ruff pytest pytest-cov \
+              openai websockets qrcode questionary rich wecom-aibot-python-sdk
+
+      - name: Lint
+        run: |
+          .ci-venv/bin/ruff check .
+          .ci-venv/bin/ruff format --check .
+
+      - name: Test with 100% coverage gate
+        run: .ci-venv/bin/pytest
