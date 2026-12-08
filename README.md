@@ -42,23 +42,23 @@ uv publish                # 发布到 PyPI（需 API token）
 
 项目以单模块包（只有 `bot0.py` + hatchling）构建，wheel 内含 `bot0` 命令入口（`bot0 --help` / `bot0 --once "任务"`），`uv build` 产物可直接发布到 PyPI。
 
-### 发布 v0.1.0
+### 发布 v0.2.0
 
 发布由 Gitea Actions 自动完成，不需要本地 token：
 
 ```bash
-git tag -a v0.1.0 -m "v0.1.0"
-git push origin v0.1.0
+git tag -a v0.2.0 -m "v0.2.0"
+git push origin v0.2.0
 ```
 
-随后在 Gitea 上基于该 tag **发布 Release**（`release: published`）即触发 `.gitea/workflows/release-publish-pypi.yml`：先校验 `tag` 与 `pyproject.toml` 的 `version` 一致（`v0.1.0` 或 `0.1.0` 均可），再 `python -m build` 并 `twine upload`（需仓库 secret `PYPI_API_TOKEN`）。也可以在 Actions 页面手动 `workflow_dispatch` 触发。
+随后在 Gitea 上基于该 tag **发布 Release**（`release: published`）即触发 `.gitea/workflows/release-publish-pypi.yml`：先校验 `tag` 与 `pyproject.toml` 的 `version` 一致（`v0.2.0` 或 `0.2.0` 均可），再 `python -m build` 并 `twine upload`（需仓库 secret `PYPI_API_TOKEN`）。也可以在 Actions 页面手动 `workflow_dispatch` 触发。
 
 `push` / `pull_request` 会触发 `.gitea/workflows/ci.yml`：`ruff check` + `ruff format --check` + `pytest`。
 
 ### 测试与检查
 
 ```bash
-uv run pytest                 # tests/ 下 36 个用例；覆盖率门槛 60%（pytest.ini）
+uv run pytest                 # tests/ 下 41 个用例；覆盖率门槛 60%（pytest.ini）
 uv run ruff check .           # lint，规则集见 pyproject.toml [tool.ruff.lint]
 uv run ruff format --check .  # 格式检查（ruff format . 自动修正）
 ```
@@ -119,7 +119,7 @@ bot0 serve --workspace /app --config /app/config.json
 }
 ```
 
-`provider` 与 `wecom`（`bot_id` / `secret`）为必填，缺失时 `serve` 拒绝启动并提示先 `bot0 init`；`agent` 段可选，缺省回落到对应环境变量 / 默认值。`wecom` 段还支持 `ws_url`、`heartbeat`、`reconnect_delay`、`max_concurrency` 覆盖默认连接参数。
+`provider` 与 `wecom`（`bot_id` / `secret`）为必填，缺失时 `serve` 拒绝启动并提示先 `bot0 init`；`agent` 段可选，缺省回落到对应环境变量 / 默认值。`wecom` 段还支持 `ws_url`、`heartbeat`、`reconnect_delay`、`max_concurrency`、`task_timeout`（单任务最长秒数，0 = 不限）覆盖默认参数。
 
 `allow_from` 控制谁可以命令机器人：`*` 表示所有人（缺省默认 `*`），否则为逗号分隔的 userid 白名单；白名单外的用户会收到「没有使用权限」回复，不执行任务。`admin_userid` 仅记录 init 验证通过的管理员。
 
@@ -168,6 +168,7 @@ bot0/
 | `WECOM_MAX_CONCURRENCY` | 企业微信并发任务上限 | `2` |
 | `WECOM_BOT_NAME` | 机器人名称（欢迎语等处使用；`init` 写入 config.json 的 `wecom.bot_name`） | `bot0` |
 | `WECOM_ALLOW_FROM` | 允许使用机器人的 userid，逗号分隔；`*` 表示所有人（config.json 的 `wecom.allow_from` 优先） | `*` |
+| `WECOM_TASK_TIMEOUT` | 单任务最长执行秒数；`0` 表示不限制（config.json 的 `wecom.task_timeout` 优先） | `0` |
 
 以上变量由 `docker/docker-compose.yml` 的 `env_file` 注入容器；在 `.env` 改完必须 `docker compose -f docker/docker-compose.yml up -d --force-recreate` 重建容器才会生效，`docker compose restart` 只会重启旧容器、沿用旧配置。
 
@@ -186,8 +187,10 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 1. 官方 `wecom-aibot-python-sdk` 的 `WSClient(WSClientOptions(bot_id=..., secret=...))` 负责建立长连接、发送订阅认证、ping/pong 心跳与断线指数退避重连；`WECOM_HEARTBEAT_INTERVAL` / `WECOM_RECONNECT_DELAY` 以秒配置，内部换算为 SDK 的毫秒参数。
 2. bot0 只注册 `message.text` / `message.mixed` / `message.voice` / `event.enter_chat` 等事件，把文本交给 function calling Agent；消息先按 `wecom.allow_from` 校验（`*` 放行所有人，否则逗号分隔白名单），未授权用户收到「没有使用权限」回复、不执行任务；按会话串行、全局并发不超过 `WECOM_MAX_CONCURRENCY`，并按 `msgid` 排重。
-3. 通过 `reply_stream` 推送「已收到任务，正在执行…」，执行期间每分钟刷新一次进度（带上模型工具调用里的 `description`；上一条回执未完成时自动跳过，不阻塞执行）；任务最长 9 分钟后终止，最后用 `finish=True` 推送结果。发送失败记日志，不会误报为完成。
-4. 收到 `enter_chat` 用 `reply_welcome` 回欢迎语；收到 `disconnected_event`（被新连接顶替）只记日志并停止重连，避免两个实例互踢。
+3. 通过 `reply_stream` 推送「已收到任务，正在执行…」，执行期间每 8 秒刷新一次进度：内容包含当前轮次、动作（等待模型 / 执行命令 / 命令完成）、工具说明、命令摘要（脱敏并截断）、已耗时和最近输出摘要；等待模型那一条会写明“刚回报了哪条命令、回报内容是什么”，而不是只说“等待响应”；上一条回执未完成时只保留最新文案，回执一到立刻补发，不丢更新。
+4. **stream id 到期前自动换新流**：单个 stream 有效期约 10 分钟，框架在 8.5 分钟时用一条 `finish=True` 的短消息收口旧 id，随后 `generate_req_id("stream")` 生成新 id 继续推送，最终结果落在当时活跃的 id 上，因此任务时长不再受单个 stream 限制。
+5. 任务默认不设总时长上限（`WECOM_TASK_TIMEOUT=0` 或 `wecom.task_timeout` 可显式限制）；发送失败记日志并重试，不会误报为完成。
+6. 收到 `enter_chat` 用 `reply_welcome` 回欢迎语；收到 `disconnected_event`（被新连接顶替）只记日志并停止重连，避免两个实例互踢。
 
 > 每个机器人同一时间只能保持一条有效长连接；新版在被顶替后不会自动重连，请只运行一个实例，确认另一个实例退出后再重启本服务。
 

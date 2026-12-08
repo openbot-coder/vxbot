@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -102,6 +103,7 @@ class Config:
     wecom_max_concurrency: int
     wecom_bot_name: str
     wecom_allow_from: str
+    wecom_task_timeout: int
 
 
 def env_int(name: str, default: int) -> int:
@@ -137,6 +139,7 @@ def load_config() -> Config:
         wecom_max_concurrency=env_int("WECOM_MAX_CONCURRENCY", 2),
         wecom_bot_name=os.environ.get("WECOM_BOT_NAME") or "bot0",
         wecom_allow_from=os.environ.get("WECOM_ALLOW_FROM") or "*",
+        wecom_task_timeout=env_int("WECOM_TASK_TIMEOUT", 0),
     )
 
 
@@ -418,6 +421,16 @@ def status_line(step: int, messages: list[dict[str, Any]], started: float) -> st
     return f"[harness] turn {step} | context {chars:,} chars | {(time.monotonic() - started) / 60:.1f} min elapsed"
 
 
+def notify_progress(callback, **event: Any) -> None:
+    """把进度事件交给回调；回调出错不能影响 Agent 主循环。"""
+    if callback is None:
+        return
+    try:
+        callback(event)
+    except Exception as exc:
+        log(f"进度回调异常：{type(exc).__name__}: {exc}")
+
+
 def run_agent(
     task: str,
     cfg: Config,
@@ -435,6 +448,7 @@ def run_agent(
     context_limit = max(4000, cfg.output_limit * 3)
     started = time.monotonic()
     empty_replies = 0
+    last_tool: dict[str, str] = {}
 
     for step in range(1, cfg.max_steps + 1):
         tail = messages[tail_start:]
@@ -443,6 +457,7 @@ def run_agent(
             messages = edited
             tail_start = len(messages) - len(tail)
         repair_tool_pairs(messages)
+        notify_progress(on_progress, phase="waiting_model", turn=step, **last_tool)
 
         try:
             reply = call_llm(client, cfg, messages, tools=TOOL_SPECS)
@@ -471,6 +486,12 @@ def run_agent(
             )
             if empty_replies >= EMPTY_LIMIT:
                 return f"模型连续 {EMPTY_LIMIT} 轮空回复（finish_reason={reply.finish_reason}），任务未完成。"
+            notify_progress(
+                on_progress,
+                phase="empty_retry",
+                turn=step,
+                description=f"模型空回复 {empty_replies}/{EMPTY_LIMIT}，已提示重试",
+            )
             messages.append({"role": "user", "content": EMPTY_NUDGE})
             transcript.save(messages)
             continue
@@ -486,6 +507,15 @@ def run_agent(
         for index, call in enumerate(calls, 1):
             args, error = parse_tool_args(call)
             name = (call.get("function") or {}).get("name", "")
+            description = args.get("description") or ""
+            command = args.get("command") or ""
+            notify_progress(
+                on_progress,
+                phase="running_tool",
+                turn=step,
+                description=description or (error and "参数有误，即将回报错误"),
+                command=command,
+            )
             if error:
                 result = error
             elif name != "bash":
@@ -495,8 +525,15 @@ def run_agent(
                 result = run_bash(args["command"], cfg, output_path)
             log(f"--- tool {name} ---\n{result}")
             messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": result})
-            if on_progress:
-                on_progress(args.get("description") or "正在执行工具调用…")
+            notify_progress(
+                on_progress,
+                phase="tool_done",
+                turn=step,
+                description=description,
+                command=command,
+                output=result,
+            )
+            last_tool = {"description": description, "command": command, "output": result}
 
         # 模型可能在 bash 中改写了 transcript：必须在写回之前采纳，否则本轮新增内容会覆盖它
         added = messages[step_start:]
@@ -627,11 +664,85 @@ class WeComTokenManager:
             return await asyncio.to_thread(self._fetch)
 
 
+PROGRESS_PHASES = {
+    "waiting_model": "等待模型根据上一步结果决定下一步",
+    "running_tool": "执行命令",
+    "tool_done": "命令执行完成",
+    "empty_retry": "模型空回复，提示重试",
+}
+
+SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_-]{8,})|((?:token|secret|password|api_key)\s*=\s*[^\s&]+)", re.IGNORECASE)
+
+
+def redact_secrets(text: str) -> str:
+    return SECRET_RE.sub("***", text)
+
+
+def clip(text: str, limit: int) -> str:
+    """压掉换行与多余空白后截断，用于进度消息里的单行摘要。"""
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[:limit] + "…"
+
+
+def format_progress(event: dict[str, Any], started: float) -> str:
+    """把 run_agent 的进度事件渲染成一条可读的企微 markdown 摘要。"""
+    event = event if isinstance(event, dict) else {}
+    phase_key = str(event.get("phase"))
+    phase = PROGRESS_PHASES.get(phase_key, "执行中")
+    turn = event.get("turn")
+    minutes = max(0.0, time.monotonic() - started) / 60
+    head = f"仍在执行中（第 {turn} 步，已 {minutes:.1f} 分钟）" if turn else f"仍在执行中（已 {minutes:.1f} 分钟）"
+    description = clip(redact_secrets(str(event.get("description") or "")), 80)
+    command = clip(redact_secrets(str(event.get("command") or "")).replace("`", "'"), 120)
+    output = clip(redact_secrets(str(event.get("output") or "")[-300:]), 300)
+    lines = [head, f"- 动作：{phase}"]
+    if phase_key == "waiting_model":
+        # 说明刚把什么交给了模型、正在等它基于什么做决定
+        if command:
+            detail = f"- 已回报：`{command}`"
+            if description:
+                detail += f"（{description}）"
+            lines.append(detail)
+        if output:
+            lines.append(f"- 回报内容：{output}")
+        if not command:
+            lines.append("- 已提交任务，等待模型给出第一步")
+    else:
+        if description:
+            lines.append(f"- 说明：{description}")
+        if command:
+            lines.append(f"- 命令：`{command}`")
+        if output:
+            lines.append(f"- 最近输出：{output}")
+    return "\n".join(lines)[:1500]
+
+
+class StreamSession:
+    """一次任务的流式消息会话：单个 stream id 到期前收口换新，任务时长不再被它限制。"""
+
+    def __init__(self, frame, stream_id: str, opened_at: float):
+        self.frame = frame
+        self.stream_id = stream_id
+        self.opened_at = opened_at
+        self.switches = 0
+        # 进度状态挂在会话上，会话之间并发执行时不会串台
+        self.progress_task: asyncio.Task | None = None
+        self.pending_progress = ""
+        self.last_progress_at = 0.0
+
+
 class WeComBridge:
     """用官方 wecom-aibot-python-sdk 承载连接；这里只做消息路由、并发隔离与流式回复生命周期。"""
 
-    STREAM_REFRESH_INTERVAL = 60
-    TASK_TIMEOUT = 540
+    STREAM_REFRESH_INTERVAL = 8
+    STREAM_TTL = 510
+    PROGRESS_MIN_INTERVAL = 5.0
+    # SDK 只在「已发出、等回执」阶段有 5s 超时；一旦底层 ws.send 卡住（半开连接、代理不断），
+    # 所有后续回复都会排在队尾永远不返回，表现为「进度停更、最终结果永远不来」。
+    # 因此每条发送都自己加一层硬超时，超时即视为连接假死并重建。
+    SEND_TIMEOUT = 20.0
+    SEND_FAILURES_BEFORE_RECOVER = 2
+    RECONNECT_TIMEOUT = 30.0
 
     def __init__(self, cfg: Config, client: OpenAI):
         self.cfg = cfg
@@ -650,8 +761,12 @@ class WeComBridge:
         self.semaphore = asyncio.Semaphore(max(1, cfg.wecom_max_concurrency))
         self.chat_locks: dict[str, asyncio.Lock] = {}
         self.seen: deque[str] = deque(maxlen=2000)
-        self._progress_task: asyncio.Task | None = None
+        self._send_failures = 0
         self._register()
+
+    def _now(self) -> float:
+        """单一时钟入口，测试里可替换为可控时钟。"""
+        return time.monotonic()
 
     def _register(self) -> None:
         events: dict[str, Any] = {
@@ -720,33 +835,86 @@ class WeComBridge:
                 await asyncio.sleep(2.0)
         return False
 
-    def _progress(self, frame, stream_id: str, text: str) -> None:
-        """非阻塞进度刷新：上一条还没回执时跳过，避免拖住流式输出。"""
-        task = self._progress_task
+    async def _close_stream(self, session: StreamSession) -> None:
+        """stream id 到期前用一条 finish=True 的短消息收口，避免服务端直接作废。"""
+        minutes = max(0.0, self._now() - session.opened_at) / 60
+        try:
+            await asyncio.wait_for(
+                self.sdk.reply_stream(
+                    session.frame,
+                    session.stream_id,
+                    f"…（已执行 {minutes:.0f} 分钟，任务仍在继续，下面换用新的消息继续输出）",
+                    finish=True,
+                ),
+                timeout=10,
+            )
+        except Exception as exc:
+            log(f"WeCom stream 收口失败（继续切换）：{type(exc).__name__}: {exc}")
+
+    async def _rotate_if_due(self, session: StreamSession) -> bool:
+        """距上次开流超过 STREAM_TTL 时收口旧 id 并换新 id。"""
+        if self._now() - session.opened_at < self.STREAM_TTL:
+            return False
+        await self._close_stream(session)
+        session.stream_id = generate_req_id("stream")
+        session.opened_at = self._now()
+        session.switches += 1
+        log(f"[harness] WeCom stream 已切换第 {session.switches} 次，继续推送进度")
+        return True
+
+    def _progress(self, session: StreamSession, text: str) -> None:
+        """非阻塞进度刷新：上一条未回执时只留最新文案，回执后立刻补发，不丢更新。"""
+        session.pending_progress = wecom_truncate(text)
+        task = session.progress_task
         if task is not None and not task.done():
-            log("[harness] WeCom 进度刷新被跳过（上一条回执未完成）")
+            log("[harness] WeCom 进度已合并（上一条回执未完成）")
             return
+        if self._now() - session.last_progress_at < self.PROGRESS_MIN_INTERVAL:
+            return
+        self._start_progress_send(session)
+
+    def _start_progress_send(self, session: StreamSession) -> None:
+        text, session.pending_progress = session.pending_progress, ""
+        if not text:
+            return
+        session.last_progress_at = self._now()
 
         async def _send() -> None:
-            await self.sdk.reply_stream(frame, stream_id, wecom_truncate(text), finish=False)
+            await self.sdk.reply_stream(session.frame, session.stream_id, text, finish=False)
 
-        self._progress_task = asyncio.create_task(_send())
-        self._progress_task.add_done_callback(self._on_progress_done)
+        session.progress_task = asyncio.create_task(_send())
+        session.progress_task.add_done_callback(lambda task: self._on_progress_done(task, session))
 
-    @staticmethod
-    def _on_progress_done(task: asyncio.Task) -> None:
+    def _on_progress_done(self, task: asyncio.Task, session: StreamSession) -> None:
         if task.cancelled():
             return
         exc = task.exception()
         if exc is not None:
             log(f"WeCom 进度刷新失败：{type(exc).__name__}: {exc}")
+        if session.pending_progress:
+            self._start_progress_send(session)
 
-    async def _run_with_refresh(self, frame, stream_id: str, task: str, progress: dict) -> str:
-        def on_progress(text: str) -> None:
-            progress["text"] = text
+    def _task_timed_out(self, started: float) -> bool:
+        limit = float(getattr(self.cfg, "wecom_task_timeout", 0) or 0)
+        return bool(limit) and self._now() - started >= limit
 
+    async def _drain_progress(self, session: StreamSession) -> None:
+        """收尾前把在途的进度发送等完，避免 finish=True 之后又冒出 finish=False。"""
+        session.pending_progress = ""
+        task = session.progress_task
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(task, timeout=5)
+            except Exception:
+                task.cancel()
+        session.progress_task = None
+
+    async def _run_with_refresh(self, session: StreamSession, task: str, progress: dict) -> str:
+        def on_progress(event: dict[str, Any]) -> None:
+            progress["event"] = event
+
+        started = self._now()
         agent_task = asyncio.create_task(asyncio.to_thread(run_agent, task, self.cfg, self.client, on_progress))
-        started = time.monotonic()
         try:
             while True:
                 done, _ = await asyncio.wait({agent_task}, timeout=self.STREAM_REFRESH_INTERVAL)
@@ -755,11 +923,11 @@ class WeComBridge:
                         return str(agent_task.result())
                     except Exception as exc:
                         return f"任务执行异常：{type(exc).__name__}: {exc}"
-                if time.monotonic() - started >= self.TASK_TIMEOUT:
+                if self._task_timed_out(started):
                     agent_task.cancel()
                     return "任务超过最长执行时间，已终止。"
-                hint = progress.get("text") or "正在分析任务…"
-                self._progress(frame, stream_id, f"仍在执行中…\n{hint}")
+                await self._rotate_if_due(session)
+                self._progress(session, format_progress(progress.get("event") or {}, started))
         except asyncio.CancelledError:
             agent_task.cancel()
             raise
@@ -773,27 +941,29 @@ class WeComBridge:
             if msgid:
                 self.seen.append(msgid)
             text = wecom_text(body)
-            stream_id = generate_req_id("stream")
+            session = StreamSession(frame, generate_req_id("stream"), self._now())
             if not text:
-                await self._reply(frame, "目前只支持文本任务，请发送文字消息。", stream_id, True)
+                await self._reply(frame, "目前只支持文本任务，请发送文字消息。", session.stream_id, True)
                 return
             chat = str(body.get("chatid") or body.get("chattype") or "single")
             chattype = str(body.get("chattype") or "single")
             user = str(as_dict(body.get("from")).get("userid") or "unknown")
             if not wecom_allow_match(self.cfg.wecom_allow_from, user):
                 log(f"WeCom 拒绝未授权用户：user={user}, msgid={msgid}")
-                await self._reply(frame, "抱歉，您没有使用该机器人的权限。", stream_id, True)
+                await self._reply(frame, "抱歉，您没有使用该机器人的权限。", session.stream_id, True)
                 return
             task = (
                 f"以下是企业微信 {chattype} 会话（{chat}）中用户 {user} 发来的任务，"
                 f"请执行并把结果作为回复内容：\n\n{text}"
             )
-            if not await self._reply(frame, "已收到任务，正在执行…", stream_id):
+            if not await self._reply(frame, "已收到任务，正在执行…", session.stream_id):
                 return
             lock = self.chat_locks.setdefault(chat, asyncio.Lock())
             async with self.semaphore, lock:
-                result = await self._run_with_refresh(frame, stream_id, task, {})
-            if not await self._reply(frame, result, stream_id, True, retry=3):
+                result = await self._run_with_refresh(session, task, {})
+            await self._drain_progress(session)
+            await self._rotate_if_due(session)
+            if not await self._reply(frame, result, session.stream_id, True, retry=3):
                 log("WeCom 最终结果发送失败（重试后仍未送达），用户可能只看到执行中提示")
             log(f"WeCom 任务完成：chat={chat}, msgid={msgid}")
         except asyncio.CancelledError:
@@ -1246,6 +1416,7 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         wecom_max_concurrency=section_int(wecom, "max_concurrency", "WECOM_MAX_CONCURRENCY", 2),
         wecom_bot_name=str(wecom.get("bot_name") or "bot0"),
         wecom_allow_from=str(wecom.get("allow_from") or os.environ.get("WECOM_ALLOW_FROM") or "*"),
+        wecom_task_timeout=section_int(wecom, "task_timeout", "WECOM_TASK_TIMEOUT", 0),
     )
 
 

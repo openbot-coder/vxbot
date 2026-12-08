@@ -1,6 +1,6 @@
 [project]
 name = "bot0"
-version = "0.1.0"
+version = "0.2.0"
 description = "OpenAI 兼容接口 + bash 工具 + 企业微信智能机器人长连接的单文件 Agent"
 readme = "README.md"
 authors = [

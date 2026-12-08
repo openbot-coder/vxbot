@@ -34,10 +34,10 @@ jobs:
           .ci-venv/bin/python -m pip install --upgrade pip \
             -i https://pypi.tuna.tsinghua.edu.cn/simple || .ci-venv/bin/python -m pip install --upgrade pip
           # 项目代码依赖（兼容当前已提交版与 hatchling 新版），保证测试可 import bot0
-          .ci-venv/bin/python -m pip install ruff pytest pytest-cov \
+          .ci-venv/bin/python -m pip install ruff pytest pytest-cov pytest-timeout \
             openai websockets qrcode questionary rich wecom-aibot-python-sdk \
             -i https://pypi.tuna.tsinghua.edu.cn/simple \
-            || .ci-venv/bin/python -m pip install ruff pytest pytest-cov \
+            || .ci-venv/bin/python -m pip install ruff pytest pytest-cov pytest-timeout \
               openai websockets qrcode questionary rich wecom-aibot-python-sdk
 
       - name: Lint

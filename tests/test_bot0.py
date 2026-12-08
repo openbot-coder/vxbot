@@ -5,9 +5,7 @@ import builtins
 import inspect
 import json
 import os
-import signal
 import sys
-import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -108,7 +106,14 @@ def test_function_calling_flow(tmp_path):
     assert any(
         m.get("role") == "user" and str(m.get("content", "")).startswith("[harness] turn") for m in second["messages"]
     )
-    assert progress == ["打印问候"]
+    phases = [event["phase"] for event in progress]
+    assert phases[:3] == ["waiting_model", "running_tool", "tool_done"]
+    assert progress[1]["turn"] == 1 and progress[1]["command"] == "echo hello"
+    assert progress[2]["description"] == "打印问候"
+    assert "hello" in progress[2]["output"]
+    # 等模型那一条要带上刚回报的命令与输出，而不是只说"等待"
+    assert progress[3]["phase"] == "waiting_model"
+    assert progress[3]["command"] == "echo hello" and "hello" in progress[3]["output"]
 
 
 def test_parse_tool_args():
@@ -355,23 +360,139 @@ def test_sdk_reply_signatures():
     assert not inspect.iscoroutinefunction(WSClient.disconnect)
 
 
-def test_progress_is_non_blocking_and_skips_pending(tmp_path):
+def test_progress_merges_until_previous_ack(tmp_path):
     bridge = bot0.WeComBridge(make_cfg(tmp_path), None)
+    bridge.PROGRESS_MIN_INTERVAL = 0.0
+    session = bot0.StreamSession({"headers": {"req_id": "r"}}, "stream_1", 0.0)
     sent = []
+    gate = asyncio.Event()
 
     async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
-        await asyncio.sleep(0.2)
-        sent.append(content)
+        await gate.wait()
+        sent.append((stream_id, content))
 
     async def scenario():
         bridge.sdk.reply_stream = fake_reply_stream
-        bridge._progress({"headers": {"req_id": "r"}}, "s1", "第一次进度")
-        bridge._progress({"headers": {"req_id": "r"}}, "s1", "第二次进度（应跳过）")
-        await asyncio.sleep(0.5)
+        bridge._progress(session, "第一次进度")
+        await asyncio.sleep(0.01)
+        bridge._progress(session, "第二次进度（合并待发）")
+        assert sent == []  # 上一条还没回执
+        gate.set()
+        await asyncio.sleep(0.05)
 
     asyncio.run(scenario())
 
-    assert sent == ["第一次进度"]
+    assert sent == [("stream_1", "第一次进度"), ("stream_1", "第二次进度（合并待发）")]
+
+
+def test_stream_rotation_closes_old_id_and_renews(tmp_path):
+    bridge = bot0.WeComBridge(make_cfg(tmp_path), None)
+    clock = {"now": 100.0}
+    bridge._now = lambda: clock["now"]
+    session = bot0.StreamSession({"headers": {"req_id": "r"}}, "stream_1", clock["now"])
+    sent = []
+
+    async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
+        sent.append((stream_id, content, finish))
+
+    async def scenario():
+        bridge.sdk.reply_stream = fake_reply_stream
+        assert await bridge._rotate_if_due(session) is False
+        clock["now"] += bridge.STREAM_TTL + 1
+        assert await bridge._rotate_if_due(session) is True
+        renewed = session.stream_id
+        clock["now"] += bridge.STREAM_TTL + 1
+        assert await bridge._rotate_if_due(session) is True
+        return renewed
+
+    renewed = asyncio.run(scenario())
+
+    assert session.switches == 2
+    assert renewed != "stream_1"
+    assert [item[2] for item in sent] == [True, True]
+    assert sent[0][0] == "stream_1" and sent[1][0] == renewed
+    assert "任务仍在继续" in sent[0][1]
+
+
+def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
+    bridge = bot0.WeComBridge(make_cfg(tmp_path), None)
+    bridge.STREAM_REFRESH_INTERVAL = 0.02
+    bridge.STREAM_TTL = 0.02
+    bridge.PROGRESS_MIN_INTERVAL = 0.0
+    sent = []
+
+    async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
+        sent.append((stream_id, content, finish))
+
+    def fake_agent(task, cfg, client, on_progress=None):
+        if on_progress:
+            on_progress({"phase": "running_tool", "turn": 1, "description": "跑长任务", "command": "sleep 100"})
+        time.sleep(0.15)
+        return "任务完成"
+
+    monkeypatch.setattr(bot0, "run_agent", fake_agent)
+    bridge.sdk.reply_stream = fake_reply_stream
+    frame = {
+        "body": {"msgid": "m1", "chattype": "single", "msgtype": "text", "text": {"content": "做个长任务"}},
+        "headers": {"req_id": "r"},
+    }
+
+    asyncio.run(bridge._on_text(frame))
+
+    closes = [item for item in sent if item[2]]
+    assert len(closes) >= 2, "长任务应至少切换一次 stream"
+    assert closes[-1][1] == "任务完成"
+    assert sent[-1][2] is True, "最终结果之后不应再有进度帧"
+    progress_frames = [item for item in sent if not item[2]]
+    assert any("执行命令" in item[1] and "sleep 100" in item[1] for item in progress_frames)
+    assert any("仍在执行中（第 1 步" in item[1] for item in progress_frames)
+
+
+def test_task_timeout_is_optional(tmp_path):
+    bridge = bot0.WeComBridge(make_cfg(tmp_path), None)
+    assert bridge._task_timed_out(0.0) is False
+
+    bridge.cfg = make_cfg(tmp_path, wecom_task_timeout=60)
+    bridge._now = lambda: 100.0
+    assert bridge._task_timed_out(30.0) is True
+    assert bridge._task_timed_out(90.0) is False
+
+
+def test_format_progress_waiting_model_shows_what_was_reported():
+    started = time.monotonic()
+    first = bot0.format_progress({"phase": "waiting_model", "turn": 1}, started)
+    assert "已提交任务，等待模型给出第一步" in first
+
+    event = {
+        "phase": "waiting_model",
+        "turn": 3,
+        "description": "检查 CI 日志",
+        "command": "git log --oneline -3",
+        "output": "d704e98 新增 CI",
+    }
+    text = bot0.format_progress(event, started)
+    assert "已回报：`git log --oneline -3`（检查 CI 日志）" in text
+    assert "回报内容：d704e98 新增 CI" in text
+    assert "等待模型根据上一步结果决定下一步" in text
+
+
+def test_format_progress_renders_and_redacts():
+    event = {
+        "phase": "tool_done",
+        "turn": 3,
+        "description": "检查配置",
+        "command": "curl -H 'token=abc123' https://x/sk-abcdefgh12345678",
+        "output": "line1\nline2 " + "y" * 100,
+    }
+
+    text = bot0.format_progress(event, time.monotonic())
+
+    assert "仍在执行中（第 3 步" in text
+    assert "命令执行完成" in text
+    assert "检查配置" in text
+    assert "sk-abcdefgh12345678" not in text and "abc123" not in text
+    assert "最近输出" in text and "line1 line2" in text
+    assert len(text) <= 1500
 
 
 def test_reply_retries_after_reconnect(tmp_path):
@@ -655,11 +776,19 @@ def test_run_service_exits_on_first_sigint(monkeypatch):
     events = []
     monkeypatch.setattr(bot0.os, "_exit", lambda code: events.append(("exit", code)))
 
-    def trigger():
-        threading.Event().wait(0.2)
-        signal.raise_signal(signal.SIGINT)
+    # 不依赖真实 OS 信号：线程里 raise_signal 在 Linux 上不会中断主线程，CI 会永久挂住。
+    # 直接在主线程往事件循环注入 KeyboardInterrupt，覆盖相同的清理路径。
+    real_new_event_loop = asyncio.new_event_loop
 
-    threading.Thread(target=trigger, daemon=True).start()
+    def raise_interrupt():
+        raise KeyboardInterrupt
+
+    def interruptible_loop():
+        loop = real_new_event_loop()
+        loop.call_later(0.05, raise_interrupt)
+        return loop
+
+    monkeypatch.setattr(bot0.asyncio, "new_event_loop", interruptible_loop)
 
     async def fake_serve():
         try:
