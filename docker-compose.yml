@@ -1,0 +1,13 @@
+services:
+  bot0:
+    build: .
+    image: bot0:dev
+    container_name: bot0
+    restart: unless-stopped
+    volumes:
+      - .:/app
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?请设置 OPENAI_API_KEY}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      GOAL_CHECK_INTERVAL: ${GOAL_CHECK_INTERVAL:-60}

@@ -1,0 +1,128 @@
+# bot0
+
+在 Docker 容器内以**全权限（root）**运行的单文件 Agent：OpenAI 兼容接口 + ReAct 循环 + `bash` 工具 + `GOAL.md` 目标守护。
+
+Agent 通过 `Thought / Action / Action Input / Observation` 循环调用大模型，由模型决定执行哪条 shell 命令，直到给出 `Final Answer`。随后自动读取 `GOAL.md` 核验目标，达成后每分钟复查一次，发现新目标就继续执行。容器内的一次错误操作或逃逸可能直接影响宿主机，部署前请阅读末尾的「安全须知」。
+
+## 技术栈
+
+- Python 3.13（见 `.python-version`）
+- [uv](https://docs.astral.sh/uv/) 管理依赖与虚拟环境
+- `openai` SDK：兼容 OpenAI 官方及任何 OpenAI-style 接口（如 vLLM、One API 等）
+- ReAct Agent + `bash` 工具 + 目标守护，全部实现在 `bot0.py` 一个文件中
+- `[tool.uv] python-preference = "system"`：优先使用镜像自带的 Python，避免容器里再下载一份解释器
+
+## 快速开始
+
+```bash
+uv sync
+export OPENAI_API_KEY="sk-..."
+export OPENAI_BASE_URL="https://api.openai.com/v1"
+export OPENAI_MODEL="gpt-4o-mini"
+
+# 守护模式：从 GOAL.md 读取目标并持续检查（默认）
+uv run python bot0.py
+
+# 守护模式，但先执行一个指定任务
+uv run python bot0.py "列出当前目录的文件"
+
+# 单次模式：跑完就退出，不进入目标守护
+uv run python bot0.py --once "列出当前目录的文件"
+```
+
+运行时过程信息（Thought / Action / Observation / 核验结果）输出到 stderr，最终答案输出到 stdout。
+
+依赖管理：
+
+```bash
+uv add <package>          # 添加运行依赖
+uv add --dev <package>    # 添加开发依赖
+uv lock --upgrade         # 更新锁文件
+```
+
+## GOAL.md 目标守护
+
+1. 每轮 ReAct 任务结束后，读取 `bot0.py` 同目录下的 `GOAL.md`。
+2. 调用模型核验目标是否达成（输出 `ACHIEVED: yes|no` 及理由）。
+3. 未达成：把核验反馈带进下一轮，继续执行同一目标。
+4. 已达成：休眠 `GOAL_CHECK_INTERVAL` 秒（默认 60）后重新读取 `GOAL.md`；内容没变就继续休眠，内容变化即视为**新目标**，开始执行。
+
+因此只需要修改 `GOAL.md`，无需重启容器。`Ctrl+C` 可手动停止守护。
+
+## 项目结构
+
+```
+bot0/
+├── bot0.py               # Agent 全部逻辑：OpenAI 兼容 provider + ReAct + bash + 目标守护
+├── GOAL.md               # 当前目标；修改本文件即下达新目标
+├── start.sh              # Docker 入口，exec python bot0.py "$@"
+├── pyproject.toml        # 项目元数据与依赖（package = false，单文件脚本）
+├── .python-version       # 固定 Python 3.13
+├── uv.lock               # 依赖锁文件
+├── Dockerfile            # 镜像定义（venv 在 /opt/venv，避免被 /app 挂载覆盖）
+├── docker-compose.yml    # 目录映射 + 环境变量的启动配置
+├── .gitignore
+└── README.md
+```
+
+## 配置
+
+全部通过环境变量传入：
+
+| 变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `OPENAI_API_KEY` | 必填，API Key | 无 |
+| `OPENAI_BASE_URL` | 兼容接口的 base URL，例如 `http://127.0.0.1:8000/v1` | 官方 API |
+| `OPENAI_MODEL` | 模型名 | `gpt-4o-mini` |
+| `OPENAI_TEMPERATURE` | 采样温度 | `0` |
+| `AGENT_MAX_STEPS` | ReAct 最大轮数 | `20` |
+| `BASH_TIMEOUT` | 单条命令超时（秒） | `60` |
+| `AGENT_OUTPUT_LIMIT` | 单次 Observation 截断字符数 | `8000` |
+| `BASH_WORKDIR` | 命令执行工作目录 | 进程当前目录 |
+| `GOAL_CHECK_INTERVAL` | 目标达成后的复查间隔（秒） | `60` |
+
+API Key 等敏感信息不要写进代码或提交到仓库；本地可用 shell 环境或 `--env-file` 传入。
+
+## Docker 运行
+
+项目目录会**绑定挂载**到容器 `/app`，修改宿主机文件会立即在容器内生效；依赖装在 `/opt/venv`，不会被挂载覆盖。
+
+```bash
+export OPENAI_API_KEY="sk-..."
+export OPENAI_BASE_URL="https://api.openai.com/v1"
+export OPENAI_MODEL="gpt-4o-mini"
+
+docker compose up -d --build
+docker compose logs -f
+docker compose down
+```
+
+等价的原生命令：
+
+```bash
+docker build -t bot0:dev .
+docker run -d --name bot0 --restart unless-stopped \
+  -v "$PWD":/app \
+  -e OPENAI_API_KEY -e OPENAI_BASE_URL -e OPENAI_MODEL \
+  bot0:dev
+```
+
+镜像基于 `ghcr.io/astral-sh/uv:python3.13-bookworm-slim`，以 `start.sh` 为入口、root 运行，并预装 `curl`、`git`、`procps` 等 Agent 常用命令行工具。
+
+只有 Agent 确实需要突破容器边界（例如管理宿主机 Docker 或挂载设备）时，才考虑 `--privileged` 或挂载 `/var/run/docker.sock`。两者都等价于把宿主机 root 交给 Agent，仅限隔离的研发环境。
+
+## 安全须知
+
+容器内「全权限」+ 可执行任意 bash 命令不是默认推荐配置，请遵守：
+
+1. 只在隔离的开发机或 VM 中运行，不要放在承载生产数据的宿主机上。
+2. 除非 Agent 确实需要管理容器，不要挂载 Docker socket；它与宿主机 root 等价。
+3. 绑定挂载让 Agent 可写宿主机项目目录，只挂载它真正需要改动的目录。
+4. 限制资源：`--memory`、`--cpus`、`--pids-limit`，防止失控任务拖垮宿主机。
+5. 无网络需求时使用 `--network none`，否则用防火墙或代理限制出站访问。
+6. 不要把宿主机 SSH 私钥、云凭证直接挂进容器，改用短期令牌。
+7. 代码内已限制单条命令超时、ReAct 最大轮数和输出长度，但这些不是权限边界；危险操作仍需人工确认或审计日志。
+
+## 当前状态
+
+已实现：单文件 ReAct Agent + bash 工具 + `GOAL.md` 目标守护 + 目录映射的 Docker 部署。暂无工具扩展和人工确认机制。

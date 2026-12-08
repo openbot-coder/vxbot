@@ -1,0 +1,18 @@
+[project]
+name = "bot0"
+version = "0.1.0"
+description = "Docker 内运行的全权限 Agent 项目"
+readme = "README.md"
+authors = [
+    { name = "openbot-coder", email = "openbot@vxquant.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "openai>=3.66.0",
+]
+
+[tool.uv]
+# 单文件脚本项目，不作为包安装
+package = false
+# 容器镜像自带 Python；优先使用系统解释器，避免再下载管理版解释器
+python-preference = "system"
