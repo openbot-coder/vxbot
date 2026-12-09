@@ -12,6 +12,6 @@ services:
     volumes:
       - ..:/app
     # 环境变量从仓库根目录 .env 注入（模板见 .env.example）；
-    # 变量留空时按 vxbot.py 中的默认值处理
+    # 变量留空时按代码默认值处理
     env_file:
       - ../.env

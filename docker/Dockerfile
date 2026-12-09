@@ -26,7 +26,7 @@ RUN uv sync --frozen --no-dev --no-install-project
 # 虚拟环境放在 /opt，宿主目录挂载到 /app 时不会被覆盖
 ENV PATH="/opt/venv/bin:$PATH"
 
-COPY vxbot.py ./
+COPY vxbot/ ./vxbot/
 COPY docker/start.sh docker/start.sh
 RUN chmod +x /app/docker/start.sh
 

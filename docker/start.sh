@@ -2,4 +2,5 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-exec python "$SCRIPT_DIR/../vxbot.py" "$@"
+cd "$SCRIPT_DIR/.."
+exec python -m vxbot "$@"

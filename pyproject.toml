@@ -1,6 +1,6 @@
 [project]
 name = "vxbot"
-version = "0.2.0"
+version = "0.3.0"
 description = "IM 接入 + 消息总线 + Agent 的模块化机器人：OpenAI 兼容接口 + bash 工具 + 企业微信长连接"
 readme = "README.md"
 authors = [
