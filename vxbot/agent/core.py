@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -214,6 +215,23 @@ def message_to_dict(message) -> dict[str, Any]:
     return result
 
 
+class Steer:
+    """跨线程的对话补充：run_agent 每轮开始时消费，追加为 user 消息（steer 语义）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: list[Any] = []
+
+    def add(self, content: Any) -> None:
+        with self._lock:
+            self._pending.append(content)
+
+    def drain(self) -> list[Any]:
+        with self._lock:
+            pending, self._pending = self._pending, []
+        return pending
+
+
 def build_user_content(task: str, attachments: list | None = None) -> str | list[dict[str, Any]]:
     """图片附件以视觉内容（data URI 的 image_url）随消息传给模型；文件只在 task 文本里带路径。"""
     images = [ref for ref in (attachments or []) if getattr(ref, "kind", "") == "image"]
@@ -284,6 +302,7 @@ def run_agent(
     client: OpenAI | None = None,
     on_progress=None,
     attachments: list | None = None,
+    steer: Steer | None = None,
 ) -> str:
     client = client or create_client(cfg)
     shell = resolve_shell(cfg)
@@ -304,6 +323,8 @@ def run_agent(
     last_tool: dict[str, str] = {}
 
     for step in range(1, cfg.max_steps + 1):
+        for extra in steer.drain() if steer is not None else []:
+            messages.append({"role": "user", "content": extra})
         tail = messages[tail_start:]
         edited = transcript.adopt_edit(messages, tail)
         if edited is not messages:  # pragma: no cover - 模型编辑 transcript 后重定位

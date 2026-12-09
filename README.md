@@ -133,7 +133,7 @@ uv run vxbot init
 | `WECOM_WS_URL` | 长连接地址 | `wss://openws.work.weixin.qq.com` |
 | `WECOM_HEARTBEAT_INTERVAL` | 心跳间隔（秒） | `30` |
 | `WECOM_RECONNECT_DELAY` | 断线重连初始延迟（秒，指数退避至 60s） | `5` |
-| `WECOM_MAX_CONCURRENCY` | 并发任务上限（`config.json` 的 `wecom.max_concurrency` 优先） | `2` |
+| `WECOM_MAX_CONCURRENCY` | 并行会话上限（`config.json` 的 `wecom.max_concurrency` 优先） | `2` |
 | `WECOM_BOT_NAME` | 机器人名称（欢迎语等处使用） | `vxbot` |
 | `WECOM_ALLOW_FROM` | 允许使用机器人的 userid，逗号分隔；`*` 表示所有人 | `*` |
 | `WECOM_TASK_TIMEOUT` | 单任务最长执行秒数；`0` 不限制 | `0` |
@@ -167,7 +167,7 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 启动流程：
 
 1. 官方 SDK 的 `WSClient` 负责长连接、订阅认证、ping/pong 心跳与断线指数退避重连；`WECOM_HEARTBEAT_INTERVAL` / `WECOM_RECONNECT_DELAY` 以秒配置。
-2. `im/wecom/bridge` 只做消息路由：按 `allow_from` 鉴权、`msgid` 排重，把任务组装后以 `im.message` 发上总线；执行与渲染分离（见架构）。
+2. `im/wecom/bridge` 只做消息路由：按 `allow_from` 鉴权、`msgid` 排重，把任务组装后以 `im.message` 发上总线；执行与渲染分离（见架构）。**同一会话**后续消息会被 steer 并入正在执行的任务（不排队，结果随当前回复送达）；**不同 chatid** 并行执行（受 `WECOM_MAX_CONCURRENCY` 上限）。
 3. 通过 `reply_stream` 推送「已收到任务，正在执行…」，执行期间推送进度：当前轮次、动作（等待模型 / 执行命令 / 命令完成 / 截断续跑）、工具说明、命令摘要（脱敏并截断）、已耗时、tokens（输入 / 缓存 / 输出，万）和最近输出摘要；上一条回执未完成时合并最新文案，回执一到立刻补发。
 4. **stream id 到期前自动换新流**：单个 stream 有效期约 10 分钟，到期前用一条 `finish=True` 的短消息收口旧 id，随即生成新 id 继续推送，最终结果落在当时活跃的 id 上，任务时长不再受单个 stream 限制。
 5. 任务超时由 `TaskRunner` 控制（`WECOM_TASK_TIMEOUT=0` 不限时）；发送失败记日志并重试，不会误报为完成。

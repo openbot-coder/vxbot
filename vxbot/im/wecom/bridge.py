@@ -483,9 +483,9 @@ class WeComBridge(IMAdapter):
                 else:
                     await self._reply(frame, "目前只支持文本、图片或文件消息。", session.stream_id, True)
                 return
-            chat = str(body.get("chatid") or body.get("chattype") or "single")
             chattype = str(body.get("chattype") or "single")
             user = str(as_dict(body.get("from")).get("userid") or "unknown")
+            chat = str(body.get("chatid") or "") or f"{chattype}:{user}"
             if not wecom_allow_match(self.cfg.wecom_allow_from, user):  # pragma: no cover - 白名单拒绝
                 log(f"WeCom 拒绝未授权用户：user={user}, msgid={msgid}")
                 await self._reply(frame, "抱歉，您没有使用该机器人的权限。", session.stream_id, True)

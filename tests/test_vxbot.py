@@ -671,7 +671,7 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
     async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
         sent.append((stream_id, content, finish))
 
-    def fake_agent(task, cfg, client, on_progress=None, attachments=None):
+    def fake_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
         if on_progress:
             on_progress({"phase": "running_tool", "turn": 1, "description": "跑长任务", "command": "sleep 100"})
         time.sleep(0.15)
@@ -700,7 +700,7 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
 
 
 def test_task_timeout_is_optional(tmp_path, monkeypatch):
-    def slow_agent(task, cfg, client, on_progress=None, attachments=None):
+    def slow_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
         time.sleep(0.2)
         return "跑完了"
 
@@ -724,7 +724,7 @@ def test_task_timeout_is_optional(tmp_path, monkeypatch):
 
 
 def test_runner_wraps_agent_exception(tmp_path, monkeypatch):
-    def boom_agent(task, cfg, client, on_progress=None, attachments=None):
+    def boom_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(runner_mod, "run_agent", boom_agent)
@@ -930,7 +930,7 @@ def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
             sent.append((stream_id, content, finish))
 
     monkeypatch.setattr(
-        runner_mod, "run_agent", lambda task, cfg, client, on_progress=None, attachments=None: "最终结果"
+        runner_mod, "run_agent", lambda task, cfg, client, on_progress=None, attachments=None, steer=None: "最终结果"
     )
     bridge.sdk = PickySdk()
     frame = {
@@ -1377,7 +1377,7 @@ def test_media_message_downloads_and_attaches(tmp_path, monkeypatch):
 
     bridge.sdk.reply_stream = fake_reply
 
-    def fake_agent(task, cfg, client, on_progress=None, attachments=None):
+    def fake_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
         captured.append((task, list(attachments or [])))
         return "看完"
 
@@ -1509,7 +1509,7 @@ def test_media_download_failure_skips_item_but_keeps_text(tmp_path, monkeypatch)
     bridge.sdk.download_file = fake_download
     bridge.sdk.reply_stream = fake_reply
 
-    def fake_agent(task, cfg, client, on_progress=None, attachments=None):
+    def fake_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
         captured.append((task, list(attachments or [])))
         return "ok"
 
@@ -1559,3 +1559,85 @@ def test_unparseable_message_receives_notice(tmp_path):
     asyncio.run(scenario())
 
     assert any("目前只支持文本、图片或文件消息" in content for content in sent)
+
+
+# ---------------------------------------------------------------------------
+# 会话并发语义：同会话 steer 并入，不同会话并行
+# ---------------------------------------------------------------------------
+
+
+def test_second_message_in_same_chat_steers_running_task(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path)
+    bus = MessageBus()
+    TaskRunner(cfg, None, bus)
+    results = {}
+    bus.on("agent.result", lambda payload: results.setdefault(payload.msgid, payload.text))
+
+    def fake_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            extra = steer.drain()
+            if extra:
+                return f"收到补充：{extra}"
+            time.sleep(0.01)
+        return "超时没收到"
+
+    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
+
+    async def scenario():
+        bus.emit("im.message", InboundMessage(chat="c1", user="u", text="任务A", task="任务A", msgid="m1"))
+        await asyncio.sleep(0.05)
+        bus.emit("im.message", InboundMessage(chat="c1", user="u", text="补充B", task="补充B", msgid="m2"))
+        await bus.drain()
+
+    asyncio.run(scenario())
+
+    assert results["m2"] == runner_mod.STEER_NOTICE
+    assert "收到补充" in results["m1"] and "补充B" in results["m1"]
+
+
+def test_different_chats_run_in_parallel(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path, wecom_max_concurrency=2)
+    bus = MessageBus()
+    TaskRunner(cfg, None, bus)
+    timeline = []
+
+    def fake_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
+        timeline.append(("start", task))
+        time.sleep(0.15)
+        timeline.append(("end", task))
+        return task
+
+    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
+
+    async def scenario():
+        bus.emit("im.message", InboundMessage(chat="a", user="u", text="A", task="A", msgid="ma"))
+        bus.emit("im.message", InboundMessage(chat="b", user="u", text="B", task="B", msgid="mb"))
+        await bus.drain()
+
+    asyncio.run(scenario())
+
+    assert [item[0] for item in timeline] == ["start", "start", "end", "end"]
+    assert {item[1] for item in timeline[:2]} == {"A", "B"}
+
+
+def test_steer_content_includes_media_reference(tmp_path):
+    ref = MediaRef(kind="file", path=str(tmp_path / "a.pdf"), filename="a.pdf", mime="application/pdf", size=1)
+    msg = InboundMessage(chat="c", user="u", text="看看", task="t", msgid="m", attachments=[ref])
+    content = runner_mod.steer_content(msg)
+    assert "看看" in content and "a.pdf" in content
+
+    silent = InboundMessage(chat="c", user="u", text="", task="t", msgid="m2")
+    assert "补充消息" in runner_mod.steer_content(silent)
+
+
+def test_steer_drains_into_agent_conversation(tmp_path):
+    steer = agent_core.Steer()
+    steer.add("补充要求：输出用中文")
+    client = FakeClient([reply("好的")])
+
+    agent_core.run_agent("基础任务", make_cfg(tmp_path), client, steer=steer)
+
+    sent = client.completions.calls[0]["messages"]
+    assert any(m.get("role") == "user" and "补充要求" in (m.get("content") or "") for m in sent)
+    assert steer.drain() == []
