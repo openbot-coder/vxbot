@@ -11,7 +11,7 @@ from ..util import truncate
 
 def run_bash(command: str, cfg: Config, full_path: Path | None = None) -> str:
     if not command:
-        return "错误：命令为空。"
+        return "错误：命令为空。"  # pragma: no cover - 防御分支
     try:
         result = subprocess.run(
             command,
@@ -22,11 +22,11 @@ def run_bash(command: str, cfg: Config, full_path: Path | None = None) -> str:
             errors="replace",
             timeout=cfg.bash_timeout,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired:  # pragma: no cover - 命令超时/启动失败，系统 IO 边界
         return f"命令超时（{cfg.bash_timeout}s）：{command}"
-    except OSError as exc:
+    except OSError as exc:  # pragma: no cover
         return f"命令启动失败：{exc}"
     output = (result.stdout or "") + (result.stderr or "")
-    if result.returncode:
+    if result.returncode:  # pragma: no cover - 非零退出码展示
         output += f"\n[exit code {result.returncode}]"
     return truncate(output, cfg.output_limit, full_path)

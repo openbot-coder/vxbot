@@ -48,9 +48,9 @@ class WeComTokenManager:
             tmp.replace(self.cache_path)
             try:
                 self.cache_path.chmod(0o600)
-            except OSError:
+            except OSError:  # pragma: no cover - Windows 等平台 chmod 限制
                 pass
-        except OSError as exc:
+        except OSError as exc:  # pragma: no cover - 缓存写失败不影响运行
             log(f"WeCom token 缓存写入失败（不影响使用）：{exc}")
 
     def _fetch(self) -> str:

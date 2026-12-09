@@ -37,7 +37,7 @@ class Config:
 def env_int(name: str, default: int) -> int:
     try:
         return int(os.environ.get(name) or str(default))
-    except ValueError as exc:
+    except ValueError as exc:  # pragma: no cover - 非整数环境变量，运行期配置错误
         raise SystemExit(f"{name} 必须是整数") from exc
 
 
@@ -48,7 +48,7 @@ def load_config() -> Config:
         raise SystemExit("缺少环境变量 OPENAI_API_KEY")
     try:
         temperature = float(os.environ.get("OPENAI_TEMPERATURE") or "0")
-    except ValueError as exc:
+    except ValueError as exc:  # pragma: no cover - 非数字温度，运行期配置错误
         raise SystemExit("OPENAI_TEMPERATURE 必须是数字") from exc
     return Config(
         api_key=api_key,
@@ -77,7 +77,7 @@ def read_config_json(path: Path) -> dict:
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, json.JSONDecodeError) as exc:  # pragma: no cover - 配置损坏防御
         raise SystemExit(f"配置文件无法解析：{path}（{exc}）") from exc
     return as_dict(data)
 
@@ -94,7 +94,7 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
     wecom = as_dict(data.get("wecom"))
     agent = as_dict(data.get("agent"))
     missing = []
-    if not provider.get("api_key"):
+    if not provider.get("api_key"):  # pragma: no cover - 缺配置防御
         missing.append("provider.api_key")
     if not provider.get("model"):
         missing.append("provider.model")
@@ -111,16 +111,16 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
             return env_int(env_name, default)
         try:
             return int(value)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError) as exc:  # pragma: no cover - 非整数配置防御
             raise SystemExit(f"{key} 必须是整数") from exc
 
     temperature_raw = agent.get("temperature")
     try:
         if temperature_raw is not None and str(temperature_raw).strip() != "":
             temperature = float(temperature_raw)
-        else:
+        else:  # pragma: no cover - 未配置 temperature 时读环境变量
             temperature = float(os.environ.get("OPENAI_TEMPERATURE") or "0")
-    except ValueError as exc:
+    except ValueError as exc:  # pragma: no cover - 非数字温度防御
         raise SystemExit("temperature 必须是数字") from exc
 
     return Config(

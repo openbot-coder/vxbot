@@ -204,10 +204,13 @@ def test_transcript_edit_is_adopted_before_save(tmp_path):
 
 
 def test_empty_reply_nudges_then_recovers(tmp_path):
+    cfg = make_cfg(tmp_path)
     client = FakeClient([reply("", finish_reason="length"), reply("好的")])
 
-    assert agent_core.run_agent("空回复恢复", make_cfg(tmp_path), client) == "好的"
+    assert agent_core.run_agent("空回复恢复", cfg, client) == "好的"
     assert any("不要留空" in (m.get("content") or "") for m in client.completions.calls[1]["messages"])
+    payload = transcript_mod.Transcript(cfg.state_dir, "空回复恢复").path.read_text(encoding="utf-8")
+    assert "不要留空" not in payload  # nudge 用后即弃，不进 transcript
 
 
 def test_empty_reply_limit_returns_diagnostic(tmp_path):
@@ -243,6 +246,138 @@ def test_prune_keeps_tool_pairs():
             assert message.get("tool_call_id") in seen, "出现孤儿 tool 结果"
     assert (messages[2].get("content") or "").startswith("[已省略 ")
     assert messages[-5]["role"] == "assistant"
+
+
+def assert_tool_pairs_intact(messages, label):
+    seen, answered = set(), set()
+    for message in messages:
+        if message.get("role") == "assistant":
+            seen.update(call.get("id") for call in message.get("tool_calls") or [])
+        elif message.get("role") == "tool":
+            assert message.get("tool_call_id") in seen, f"{label}: 孤儿 tool 结果"
+            answered.add(message.get("tool_call_id"))
+    for call_id in seen:
+        assert call_id in answered, f"{label}: 孤儿 tool_calls"
+
+
+def test_prune_keeps_partial_middle_within_budget():
+    messages = [
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "T"},
+        {"role": "user", "content": "big1" + "y" * 400},
+        {"role": "user", "content": "big2" + "y" * 400},
+        {"role": "user", "content": "recent"},
+        {"role": "user", "content": "tail"},
+    ]
+
+    transcript_mod.prune_messages(messages, 600)  # 预算放得下 big2 + 最近尾部，放不下 big1
+
+    assert (messages[2].get("content") or "").startswith("[已省略 ")
+    assert messages[3]["content"].startswith("big2")
+
+
+def test_prune_never_splits_tool_pairs():
+    for limit in (30, 50, 150, 200):
+        messages = [{"role": "system", "content": "SYS"}]
+        for i in range(30):
+            messages.append({"role": "user", "content": f"u{i}"})
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": f"让我处理第 {i} 个任务。",
+                    "tool_calls": [
+                        {"id": f"call_{i}", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+                    ],
+                }
+            )
+            messages.append({"role": "tool", "tool_call_id": f"call_{i}", "content": f"r{i}"})
+
+        transcript_mod.prune_messages(messages, limit)
+
+        assert_tool_pairs_intact(messages, f"limit={limit}")
+
+
+def test_prune_head_boundary_keeps_pairs_legal():
+    messages = [
+        {"role": "system", "content": "SYS"},
+        {
+            "role": "assistant",
+            "content": "先读文件",
+            "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "read", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_0", "content": "r0"},
+    ]
+    for i in range(1, 30):
+        messages.append({"role": "user", "content": f"u{i}"})
+        messages.append(
+            {
+                "role": "assistant",
+                "content": f"处理 {i}。",
+                "tool_calls": [
+                    {"id": f"call_{i}", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+                ],
+            }
+        )
+        messages.append({"role": "tool", "tool_call_id": f"call_{i}", "content": f"r{i}"})
+
+    transcript_mod.prune_messages(messages, 60)
+
+    # 头部 assistant 的 call_0 结果可能被省略：要么整对保留，要么剥掉 tool_calls
+    assert_tool_pairs_intact(messages, "head")
+    assert not (messages[1].get("tool_calls") or []) or messages[2].get("tool_call_id") == "call_0"
+
+
+def test_enforce_tool_pairs_normalizes_cut_boundaries():
+    # 孤儿 tool 结果（assistant 被切口省略）→ 丢弃
+    messages = [
+        {"role": "user", "content": "u"},
+        {"role": "tool", "tool_call_id": "gone", "content": "r"},
+        {"role": "user", "content": "v"},
+    ]
+    transcript_mod.enforce_tool_pairs(messages)
+    assert [m["role"] for m in messages] == ["user", "user"]
+
+    # 部分未答：剥掉未答调用，已答的保留
+    messages = [
+        {"role": "assistant", "content": "hi", "tool_calls": [{"id": "b"}, {"id": "c"}]},
+        {"role": "tool", "tool_call_id": "c", "content": "r"},
+        {"role": "user", "content": "u"},
+    ]
+    transcript_mod.enforce_tool_pairs(messages)
+    assert messages[0]["tool_calls"] == [{"id": "c"}]
+
+    # 全部未答且无内容 → 整条丢弃
+    messages = [
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}]},
+        {"role": "user", "content": "u"},
+    ]
+    transcript_mod.enforce_tool_pairs(messages)
+    assert [m["role"] for m in messages] == ["user"]
+
+    # 全部未答但有内容 → 保留文字，剥掉 tool_calls；列表尾部同样收口
+    messages = [
+        {"role": "assistant", "content": "hi", "tool_calls": [{"id": "b"}]},
+        {"role": "user", "content": "u"},
+        {"role": "assistant", "content": "tail", "tool_calls": [{"id": "x"}]},
+    ]
+    transcript_mod.enforce_tool_pairs(messages)
+    assert "tool_calls" not in messages[0]
+    assert "tool_calls" not in messages[2]
+    assert_tool_pairs_intact(messages, "mixed")
+
+
+def test_truncated_reply_continues_instead_of_returning(tmp_path):
+    cfg = make_cfg(tmp_path)
+    client = FakeClient([reply("答案写到一半", finish_reason="length"), reply("完整的最终答案")])
+
+    assert agent_core.run_agent("截断任务", cfg, client) == "完整的最终答案"
+
+    second = client.completions.calls[1]["messages"]
+    assert any(m.get("role") == "assistant" and "答案写到一半" in (m.get("content") or "") for m in second)
+    assert any(m.get("content") == agent_core.TRUNCATION_NUDGE for m in second)
+    payload = transcript_mod.Transcript(cfg.state_dir, "截断任务").path.read_text(encoding="utf-8")
+    assert agent_core.TRUNCATION_NUDGE not in payload
+    assert "完整的最终答案" in payload
 
 
 # ---------------------------------------------------------------------------

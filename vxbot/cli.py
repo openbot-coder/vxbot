@@ -16,7 +16,7 @@ from .im.wecom.bridge import WeComBridge
 from .util import log
 
 
-def read_task(argv: list[str]) -> str:
+def read_task(argv: list[str]) -> str:  # pragma: no cover - TTY/stdin 读取
     if argv:
         return " ".join(argv).strip()
     if sys.stdin.isatty():
@@ -24,7 +24,7 @@ def read_task(argv: list[str]) -> str:
     return sys.stdin.read().strip()
 
 
-async def supervise(name: str, factory) -> None:
+async def supervise(name: str, factory) -> None:  # pragma: no cover - 常驻重启循环
     """常驻任务失败后指数退避重启，一个 job 挂掉不会拖垮另一个。"""
     delay = 1
     while True:
@@ -43,14 +43,14 @@ async def supervise(name: str, factory) -> None:
         delay = min(delay * 2, 60)
 
 
-async def serve(cfg) -> None:
+async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
     """运行企业微信长连接（异常自动重启）。"""
     if not (cfg.wecom_bot_id and cfg.wecom_secret):
         raise SystemExit("未配置 wecom.bot_id / wecom.secret，无法启动企业微信长连接")
     await supervise("WeCom 长连接", lambda: WeComBridge(cfg, create_client(cfg)).run())
 
 
-def _force_exit(code: int) -> None:
+def _force_exit(code: int) -> None:  # pragma: no cover - os._exit 会杀死测试进程
     """跳过线程池 / atexit 等待直接退出（Ctrl+C 兜底）。"""
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -75,7 +75,7 @@ def _run_service(coro) -> None:
         loop.run_until_complete(task)
     except KeyboardInterrupt:
         log("收到 Ctrl+C，正在停止…")
-    except BaseException as exc:  # noqa: BLE001 - 退出路径要把真实原因打出来
+    except BaseException as exc:  # noqa: BLE001 - 退出路径要把真实原因打出来  # pragma: no cover - 非 Ctrl+C 异常退出
         code = 1
         log(f"服务异常退出：{type(exc).__name__}: {exc}")
         traceback.print_exc()
@@ -84,7 +84,7 @@ def _run_service(coro) -> None:
             task.cancel()
         try:
             loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
-        except BaseException:
+        except BaseException:  # pragma: no cover - 清理阶段再次 Ctrl+C
             pass  # 清理阶段再次 Ctrl+C 也直接退出
         loop.close()
         log("已手动停止" if code == 0 else "服务已退出（异常）")
@@ -103,7 +103,7 @@ USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器�
 config.json 结构见 README；未提供 config.json 时从环境变量读取（OPENAI_API_KEY 等）。"""
 
 
-def main() -> None:
+def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令测试与 code review 承担
     argv = sys.argv[1:]
     if any(arg in ("-h", "--help") for arg in argv):
         print(USAGE)

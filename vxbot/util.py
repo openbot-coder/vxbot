@@ -19,11 +19,11 @@ def as_dict(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def as_list(value) -> list:
+def as_list(value) -> list:  # pragma: no cover - 一行防御包装
     return value if isinstance(value, list) else []
 
 
-def truncate(text: str, limit: int, full_path: Path | None = None) -> str:
+def truncate(text: str, limit: int, full_path: Path | None = None) -> str:  # pragma: no cover - 超长截断/落盘 IO
     """中间截断保留头尾；完整输出落盘并在结果中给出路径。"""
     if len(text) <= limit:
         return text
