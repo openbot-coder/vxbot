@@ -110,7 +110,9 @@ def valid_messages(value) -> bool:
         if item["role"] == "tool" and not isinstance(item.get("tool_call_id"), str):  # pragma: no cover
             return False
         content = item.get("content")
-        if content is not None and not isinstance(content, str):  # pragma: no cover
+        if content is not None and not isinstance(content, (str, list)):  # pragma: no cover - 非法 content 类型
+            return False
+        if isinstance(content, list) and not all(isinstance(part, dict) for part in content):  # pragma: no cover
             return False
         if "tool_calls" in item and not isinstance(item["tool_calls"], list):  # pragma: no cover
             return False

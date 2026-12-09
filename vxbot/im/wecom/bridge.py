@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import mimetypes
 import time
 from collections import deque
+from pathlib import Path
 from typing import Any
 
 from aibot import WSClient, WSClientOptions, generate_req_id
@@ -13,7 +15,7 @@ from openai import OpenAI
 from ...bus import TOPIC_AGENT_PROGRESS, TOPIC_AGENT_RESULT, TOPIC_IM_MESSAGE, MessageBus
 from ...config import Config
 from ...util import as_dict, as_list, clip, log, redact_secrets
-from ..base import IMAdapter, InboundMessage
+from ..base import IMAdapter, InboundMessage, MediaRef
 from .token import WeComTokenManager
 
 
@@ -41,6 +43,51 @@ def wecom_allow_match(allow: str, userid: str) -> bool:
     if raw == "*":
         return True
     return userid in {part.strip() for part in raw.split(",") if part.strip()}
+
+
+MEDIA_KINDS = ("image", "file")
+MAX_MEDIA_BYTES = 20 * 1024 * 1024
+
+
+def sanitize_filename(name: str, fallback: str = "media") -> str:
+    """去掉目录成分与危险字符，防止 ../ 穿越或绝对路径落盘。"""
+    base = Path(str(name or "").replace("\\", "/")).name.strip().replace("\x00", "")
+    return base if base not in ("", ".", "..") else fallback
+
+
+def guess_mime(filename: str, kind: str) -> str:
+    guessed, _ = mimetypes.guess_type(filename)
+    return guessed or ("image/png" if kind == "image" else "application/octet-stream")
+
+
+def extract_media_items(body: dict) -> list[dict]:
+    """从消息 body 提取媒体条目（image / file / mixed 里的媒体分片），容忍平台字段差异。"""
+    items: list[dict] = []
+
+    def add(kind: str, payload) -> None:
+        payload = as_dict(payload)
+        url = str(payload.get("url") or "")
+        if not url:
+            return
+        items.append(
+            {
+                "kind": kind,
+                "url": url,
+                "aes_key": str(payload.get("aes_key") or payload.get("aeskey") or ""),
+                "filename": str(payload.get("file_name") or payload.get("filename") or payload.get("name") or ""),
+                "size": int(payload.get("file_size") or payload.get("size") or 0),
+            }
+        )
+
+    msgtype = str(body.get("msgtype") or "")
+    if msgtype in MEDIA_KINDS:
+        add(msgtype, body.get(msgtype))
+    for part in as_list(as_dict(body.get("mixed")).get("msg_item")):
+        part = as_dict(part)
+        ptype = str(part.get("msgtype") or "")
+        if ptype in MEDIA_KINDS:
+            add(ptype, part.get(ptype))
+    return items
 
 
 def wecom_truncate(text: str, limit: int = 20000) -> str:
@@ -162,9 +209,11 @@ class WeComBridge(IMAdapter):
 
     def _register(self) -> None:
         events: dict[str, Any] = {
-            "message.text": self._on_text,
-            "message.mixed": self._on_text,
-            "message.voice": self._on_text,
+            "message.text": self._on_message,
+            "message.mixed": self._on_message,
+            "message.voice": self._on_message,
+            "message.image": self._on_message,
+            "message.file": self._on_message,
             "event.enter_chat": self._on_enter,
             "event.disconnected_event": self._on_kicked,
             "connected": self._on_connected,
@@ -373,7 +422,48 @@ class WeComBridge(IMAdapter):
                 task.cancel()
         session.progress_task = None
 
-    async def _on_text(self, frame) -> None:
+    async def _collect_attachments(self, media_items: list[dict], msgid: str) -> list[MediaRef]:
+        """下载（含 aeskey 解密）并落盘媒体分片；单条失败/超限只跳过该条。"""
+        refs: list[MediaRef] = []
+        if not media_items:
+            return refs
+        media_dir = self.cfg.state_dir / "media"
+        for index, item in enumerate(media_items, 1):
+            try:
+                data, download_name = await self.sdk.download_file(item["url"], item["aes_key"] or None)
+            except Exception as exc:
+                log(f"WeCom 媒体下载失败（已跳过）：{item['kind']} {type(exc).__name__}: {exc}")
+                continue
+            if len(data) > MAX_MEDIA_BYTES:
+                log(f"WeCom 媒体超过 {MAX_MEDIA_BYTES} 字节上限（已跳过）：{item['kind']}")
+                continue
+            filename = sanitize_filename(item["filename"] or download_name or f"{item['kind']}_{index}")
+            mime = guess_mime(filename, item["kind"])
+            target = media_dir / f"{msgid or 'msg'}_{index}_{filename}"
+            try:
+                media_dir.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            except OSError as exc:  # pragma: no cover - 落盘失败
+                log(f"WeCom 媒体落盘失败（已跳过）：{type(exc).__name__}: {exc}")
+                continue
+            refs.append(MediaRef(kind=item["kind"], path=str(target), filename=filename, mime=mime, size=len(data)))
+        return refs
+
+    @staticmethod
+    def _build_task(chattype: str, chat: str, user: str, text: str, attachments: list[MediaRef]) -> str:
+        head = (
+            f"以下是企业微信 {chattype} 会话（{chat}）中用户 {user} 发来的任务，"
+            f"请执行并把结果作为回复内容：\n\n{text or '（无文字内容，仅有下列附件）'}"
+        )
+        if not attachments:
+            return head
+        lines = [f"附件（共 {len(attachments)} 个，已落盘，图片会以视觉内容直接传给你）："]
+        for index, ref in enumerate(attachments, 1):
+            label = "图片" if ref.kind == "image" else "文件"
+            lines.append(f"{index}. [{label}] {ref.path}（{ref.mime}，{ref.size} 字节）")
+        return head + "\n" + "\n".join(lines)
+
+    async def _on_message(self, frame) -> None:
         try:
             body = as_dict(frame.get("body"))
             msgid = str(body.get("msgid") or "")
@@ -382,9 +472,16 @@ class WeComBridge(IMAdapter):
             if msgid:
                 self.seen.append(msgid)
             text = wecom_text(body)
+            media_items = extract_media_items(body)
+            attachments = await self._collect_attachments(media_items, msgid)
             session = StreamSession(frame, generate_req_id("stream"), self._now(), started=self._now())
-            if not text:  # pragma: no cover - 非文本消息提示
-                await self._reply(frame, "目前只支持文本任务，请发送文字消息。", session.stream_id, True)
+            if not text and not attachments:
+                if media_items:
+                    await self._reply(
+                        frame, "媒体下载失败或超过大小限制，本次未能处理，请改用文字描述。", session.stream_id, True
+                    )
+                else:
+                    await self._reply(frame, "目前只支持文本、图片或文件消息。", session.stream_id, True)
                 return
             chat = str(body.get("chatid") or body.get("chattype") or "single")
             chattype = str(body.get("chattype") or "single")
@@ -393,10 +490,7 @@ class WeComBridge(IMAdapter):
                 log(f"WeCom 拒绝未授权用户：user={user}, msgid={msgid}")
                 await self._reply(frame, "抱歉，您没有使用该机器人的权限。", session.stream_id, True)
                 return
-            task = (
-                f"以下是企业微信 {chattype} 会话（{chat}）中用户 {user} 发来的任务，"
-                f"请执行并把结果作为回复内容：\n\n{text}"
-            )
+            task = self._build_task(chattype, chat, user, text, attachments)
             if not await self._reply(
                 frame, "已收到任务，正在执行…", session.stream_id
             ):  # pragma: no cover - 确认发送失败
@@ -404,7 +498,10 @@ class WeComBridge(IMAdapter):
             key = msgid or generate_req_id("msg")
             self.sessions[key] = session
             session.watcher = asyncio.create_task(self._watch_session(session))
-            self.bus.emit(TOPIC_IM_MESSAGE, InboundMessage(chat=chat, user=user, text=text, task=task, msgid=key))
+            self.bus.emit(
+                TOPIC_IM_MESSAGE,
+                InboundMessage(chat=chat, user=user, text=text, task=task, msgid=key, attachments=attachments),
+            )
         except asyncio.CancelledError:  # pragma: no cover - 取消透传
             raise
         except Exception as exc:  # pragma: no cover - 回调异常兜底

@@ -24,7 +24,8 @@ from vxbot.bus import MessageBus
 from vxbot.cli import _run_service
 from vxbot.cli import main as cli_main
 from vxbot.config import config_from_config_json, load_config, read_config_json, write_config_json
-from vxbot.im.base import InboundMessage
+from vxbot.im.base import InboundMessage, MediaRef
+from vxbot.im.wecom import bridge as bridge_mod
 from vxbot.im.wecom import token as token_mod
 from vxbot.im.wecom.bridge import StreamSession, WeComBridge, format_progress, wecom_allow_match
 
@@ -578,6 +579,8 @@ def test_bridge_builds_official_sdk_client(tmp_path):
         "message.text",
         "message.mixed",
         "message.voice",
+        "message.image",
+        "message.file",
         "event.enter_chat",
         "event.disconnected_event",
         "connected",
@@ -668,7 +671,7 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
     async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
         sent.append((stream_id, content, finish))
 
-    def fake_agent(task, cfg, client, on_progress=None):
+    def fake_agent(task, cfg, client, on_progress=None, attachments=None):
         if on_progress:
             on_progress({"phase": "running_tool", "turn": 1, "description": "跑长任务", "command": "sleep 100"})
         time.sleep(0.15)
@@ -682,7 +685,7 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
     }
 
     async def scenario():
-        await bridge._on_text(frame)
+        await bridge._on_message(frame)
         await bus.drain()
 
     asyncio.run(scenario())
@@ -697,7 +700,7 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
 
 
 def test_task_timeout_is_optional(tmp_path, monkeypatch):
-    def slow_agent(task, cfg, client, on_progress=None):
+    def slow_agent(task, cfg, client, on_progress=None, attachments=None):
         time.sleep(0.2)
         return "跑完了"
 
@@ -721,7 +724,7 @@ def test_task_timeout_is_optional(tmp_path, monkeypatch):
 
 
 def test_runner_wraps_agent_exception(tmp_path, monkeypatch):
-    def boom_agent(task, cfg, client, on_progress=None):
+    def boom_agent(task, cfg, client, on_progress=None, attachments=None):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(runner_mod, "run_agent", boom_agent)
@@ -926,7 +929,9 @@ def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
                 raise RuntimeError("Reply ack error: errcode=40001, errmsg=invalid stream")
             sent.append((stream_id, content, finish))
 
-    monkeypatch.setattr(runner_mod, "run_agent", lambda task, cfg, client, on_progress=None: "最终结果")
+    monkeypatch.setattr(
+        runner_mod, "run_agent", lambda task, cfg, client, on_progress=None, attachments=None: "最终结果"
+    )
     bridge.sdk = PickySdk()
     frame = {
         "body": {"msgid": "m9", "chattype": "single", "msgtype": "text", "text": {"content": "任务"}},
@@ -936,7 +941,7 @@ def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
     monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
 
     async def scenario():
-        await bridge._on_text(frame)
+        await bridge._on_message(frame)
         await bus.drain()
 
     asyncio.run(scenario())
@@ -1340,3 +1345,217 @@ def test_ask_text_repeats_on_empty_input(monkeypatch):
 
     assert wizard._ask_text("模型名：", required=True) == "fast"
     assert answers == []
+
+
+# ---------------------------------------------------------------------------
+# 多媒体收发（GitHub #1）：入站媒体落盘与视觉上下文
+# ---------------------------------------------------------------------------
+
+
+def test_sanitize_filename_strips_path_components():
+    assert bridge_mod.sanitize_filename("..\\evil.sh") == "evil.sh"
+    assert bridge_mod.sanitize_filename("../../etc/passwd") == "passwd"
+    assert bridge_mod.sanitize_filename("") == "media"
+    assert bridge_mod.sanitize_filename("..") == "media"
+
+
+def test_media_message_downloads_and_attaches(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path)
+    bus = MessageBus()
+    bridge = WeComBridge(cfg, None, bus=bus)
+    TaskRunner(cfg, None, bus)
+    captured = []
+
+    async def fake_download(url, aes_key=None):
+        assert aes_key == "k1"
+        return (b"\x89PNGdata", "photo.png")
+
+    bridge.sdk.download_file = fake_download
+
+    async def fake_reply(frame, stream_id, content, finish=False, **kwargs):
+        return True
+
+    bridge.sdk.reply_stream = fake_reply
+
+    def fake_agent(task, cfg, client, on_progress=None, attachments=None):
+        captured.append((task, list(attachments or [])))
+        return "看完"
+
+    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
+    frame = {
+        "body": {
+            "msgid": "m2",
+            "chattype": "single",
+            "msgtype": "image",
+            "image": {"url": "https://x/img", "aes_key": "k1"},
+        },
+        "headers": {"req_id": "r"},
+    }
+
+    async def scenario():
+        await bridge._on_message(frame)
+        await bus.drain()
+
+    asyncio.run(scenario())
+
+    task, attachments = captured[0]
+    assert len(attachments) == 1
+    ref = attachments[0]
+    assert ref.kind == "image" and ref.filename == "photo.png" and ref.mime == "image/png"
+    assert Path(ref.path).read_bytes() == b"\x89PNGdata"
+    assert "附件（共 1 个" in task and ref.path in task
+
+
+def test_oversized_media_is_skipped_with_text_notice(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path)
+    bus = MessageBus()
+    bridge = WeComBridge(cfg, None, bus=bus)
+    sent = []
+
+    async def fake_download(url, aes_key=None):
+        return (b"x" * (bridge_mod.MAX_MEDIA_BYTES + 1), "big.bin")
+
+    async def fake_reply(frame, stream_id, content, finish=False, **kwargs):
+        sent.append(content)
+
+    bridge.sdk.download_file = fake_download
+    bridge.sdk.reply_stream = fake_reply
+    frame = {
+        "body": {"msgid": "m3", "chattype": "single", "msgtype": "file", "file": {"url": "https://x/f", "aes_key": ""}},
+        "headers": {"req_id": "r"},
+    }
+
+    async def scenario():
+        await bridge._on_message(frame)
+
+    asyncio.run(scenario())
+
+    assert any("媒体下载失败或超过大小限制" in content for content in sent)
+
+
+def test_image_attachment_becomes_vision_content(tmp_path):
+    img = tmp_path / "photo.png"
+    img.write_bytes(b"\x89PNG-fake")
+    ref = MediaRef(kind="image", path=str(img), filename="photo.png", mime="image/png", size=8)
+    client = FakeClient([reply("看过了")])
+
+    result = agent_core.run_agent("看图", make_cfg(tmp_path), client, attachments=[ref])
+
+    assert result.startswith("看过了")
+    first_user = client.completions.calls[0]["messages"][1]
+    assert isinstance(first_user["content"], list)
+    image_part = next(p for p in first_user["content"] if p.get("type") == "image_url")
+    assert image_part["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_file_attachment_stays_text_and_transcript_keeps_parts(tmp_path):
+    doc = tmp_path / "report.pdf"
+    doc.write_bytes(b"%PDF-fake")
+    ref = MediaRef(kind="file", path=str(doc), filename="report.pdf", mime="application/pdf", size=9)
+    client = FakeClient([reply("读完了")])
+
+    agent_core.run_agent("读文档", make_cfg(tmp_path), client, attachments=[ref])
+
+    first_user = client.completions.calls[0]["messages"][1]
+    assert isinstance(first_user["content"], str)
+
+    # 多模态 content 也要能过 transcript 校验与持久化
+    messages = [
+        {"role": "system", "content": "S"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "t"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+            ],
+        },
+    ]
+    assert transcript_mod.valid_messages(messages)
+    tr = transcript_mod.Transcript(tmp_path, "parts")
+    tr.save(messages)
+    assert transcript_mod.Transcript(tmp_path, "parts").load([]) == messages
+
+
+def test_extract_media_items_handles_mixed_and_missing_url():
+    assert bridge_mod.extract_media_items({"msgtype": "image", "image": {}}) == []
+    body = {
+        "msgtype": "mixed",
+        "mixed": {
+            "msg_item": [
+                {"msgtype": "text", "text": {"content": "看这个"}},
+                {"msgtype": "image", "image": {"url": "https://x/1", "aes_key": "a"}},
+                {"msgtype": "file", "file": {"url": "https://x/2", "aes_key": "b", "file_name": "a.txt"}},
+            ]
+        },
+    }
+    items = bridge_mod.extract_media_items(body)
+    assert [item["kind"] for item in items] == ["image", "file"]
+    assert items[1]["filename"] == "a.txt"
+
+
+def test_media_download_failure_skips_item_but_keeps_text(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path)
+    bus = MessageBus()
+    bridge = WeComBridge(cfg, None, bus=bus)
+    TaskRunner(cfg, None, bus)
+    captured = []
+
+    async def fake_download(url, aes_key=None):
+        raise RuntimeError("下载挂了")
+
+    async def fake_reply(frame, stream_id, content, finish=False, **kwargs):
+        return True
+
+    bridge.sdk.download_file = fake_download
+    bridge.sdk.reply_stream = fake_reply
+
+    def fake_agent(task, cfg, client, on_progress=None, attachments=None):
+        captured.append((task, list(attachments or [])))
+        return "ok"
+
+    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
+    frame = {
+        "body": {
+            "msgid": "m4",
+            "chattype": "single",
+            "msgtype": "mixed",
+            "mixed": {
+                "msg_item": [
+                    {"msgtype": "text", "text": {"content": "处理一下"}},
+                    {"msgtype": "image", "image": {"url": "https://x/1", "aes_key": "a"}},
+                ]
+            },
+        },
+        "headers": {"req_id": "r"},
+    }
+
+    async def scenario():
+        await bridge._on_message(frame)
+        await bus.drain()
+
+    asyncio.run(scenario())
+
+    task, attachments = captured[0]
+    assert attachments == []
+    assert "附件" not in task and "处理一下" in task
+
+
+def test_unparseable_message_receives_notice(tmp_path):
+    bridge = WeComBridge(make_cfg(tmp_path), None)
+    sent = []
+
+    async def fake_reply(frame, stream_id, content, finish=False, **kwargs):
+        sent.append(content)
+
+    bridge.sdk.reply_stream = fake_reply
+    frame = {
+        "body": {"msgid": "m5", "chattype": "single", "msgtype": "text", "text": {}},
+        "headers": {"req_id": "r"},
+    }
+
+    async def scenario():
+        await bridge._on_message(frame)
+
+    asyncio.run(scenario())
+
+    assert any("目前只支持文本、图片或文件消息" in content for content in sent)

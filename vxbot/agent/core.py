@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from openai import OpenAI
@@ -212,6 +214,23 @@ def message_to_dict(message) -> dict[str, Any]:
     return result
 
 
+def build_user_content(task: str, attachments: list | None = None) -> str | list[dict[str, Any]]:
+    """图片附件以视觉内容（data URI 的 image_url）随消息传给模型；文件只在 task 文本里带路径。"""
+    images = [ref for ref in (attachments or []) if getattr(ref, "kind", "") == "image"]
+    if not images:
+        return task
+    parts: list[dict[str, Any]] = [{"type": "text", "text": task}]
+    for ref in images:
+        try:
+            data = Path(ref.path).read_bytes()
+        except OSError:  # pragma: no cover - 落盘文件不可读
+            continue
+        mime = getattr(ref, "mime", None) or "image/png"
+        encoded = base64.b64encode(data).decode("ascii")
+        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+    return parts
+
+
 def parse_tool_args(call: dict[str, Any]) -> tuple[dict[str, Any], str]:
     """工具参数必须是 JSON 对象，且 command / description 都是字符串。"""
     function = call.get("function") or {}
@@ -264,6 +283,7 @@ def run_agent(
     cfg: Config,
     client: OpenAI | None = None,
     on_progress=None,
+    attachments: list | None = None,
 ) -> str:
     client = client or create_client(cfg)
     shell = resolve_shell(cfg)
@@ -271,7 +291,7 @@ def run_agent(
     transcript = Transcript(cfg.state_dir, task)
     initial = [
         {"role": "system", "content": build_system_prompt(str(transcript.path), shell)},
-        {"role": "user", "content": task},
+        {"role": "user", "content": build_user_content(task, attachments)},
     ]
     messages = transcript.load(initial)
     tail_start = len(messages)

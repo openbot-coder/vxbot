@@ -175,6 +175,10 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 > 每个机器人同一时间只能保持一条有效长连接，请只运行一个实例。
 
+### 多媒体消息（入站已支持，出站开发中）
+
+用户发送的图片/文件会被下载（含 aeskey 解密）并落盘到 `.vxbot/media/`：**图片以视觉内容（base64 `image_url`）直接传给模型**，文件以路径 + 元信息进上下文，图文混排（mixed）会拆开处理；单个媒体超过 20MB、下载失败或文件名含路径穿越时安全降级（跳过该条 / 只保留文件名）。Agent 主动发送图片/文件的工具在开发中（见 [GitHub #1](https://github.com/openbot-coder/vxbot/issues/1)）。
+
 ## Agent 上下文管理（参考 FreeHand）
 
 - 工具调用走原生 function calling：`bash` 工具要求 `command` 与 `description` 两个字段，执行结果以 `role: tool` + `tool_call_id` 结构化回传。

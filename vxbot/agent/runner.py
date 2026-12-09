@@ -51,7 +51,9 @@ class TaskRunner:
             # run_agent 跑在工作线程里，跨线程回到事件循环再上总线
             loop.call_soon_threadsafe(self.bus.emit, TOPIC_AGENT_PROGRESS, AgentEvent(msg.msgid, event))
 
-        agent_task = asyncio.create_task(asyncio.to_thread(run_agent, msg.task, self.cfg, self.client, on_progress))
+        agent_task = asyncio.create_task(
+            asyncio.to_thread(run_agent, msg.task, self.cfg, self.client, on_progress, msg.attachments)
+        )
         async with self.semaphore, self._chat_lock(msg.chat):
             timeout = float(getattr(self.cfg, "wecom_task_timeout", 0) or 0) or None
             done, _ = await asyncio.wait({agent_task}, timeout=timeout)
