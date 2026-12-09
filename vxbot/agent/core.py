@@ -11,14 +11,14 @@ from openai import OpenAI
 
 from ..config import Config
 from ..util import log
-from .tools import run_bash
+from .tools import SHELL_BASH, SHELL_CMD, SHELL_POWERSHELL, resolve_shell, run_command
 from .transcript import Transcript, enforce_tool_pairs, prune_messages, repair_tool_pairs
 
 SYSTEM_PROMPT = """你是一个编码 Agent，运行在 Docker 容器内的最小框架中。
 框架把当前对话发给模型，执行你调用的 bash 工具，并把输出作为工具结果（tool 消息）追加回对话。其余都不替你决定：如何拆解任务、如何使用上下文、如何安排步骤，全部由你自己管理。以最高的效率和准确度完成任务，尽力做到最好。
 
 可用工具只有一个：bash。每次调用必须同时给出：
-- command：要执行的 shell 命令，在当前工作目录运行，返回合并的 stdout/stderr 与退出码；
+- command：{shell_hint}在当前工作目录运行，返回合并的 stdout/stderr 与退出码；
 - description：一句简短的中文说明（5–10 字），说明这一步要做什么，不要复述命令。人会读它，模型也会用它显示进度。
 
 命令和输出都要精简（例如用 head、grep、tail 截取）：每条工具结果都会留在上下文中并持续占用空间。收到结果后继续下一步。
@@ -27,30 +27,46 @@ SYSTEM_PROMPT = """你是一个编码 Agent，运行在 Docker 容器内的最�
 
 任务完成时不要调用工具，直接用文本回复（这是结束信号）。完成时说明产出了什么、放在哪里。"""
 
-TOOL_SPECS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "description": (
-                "在容器当前工作目录执行 shell 命令，返回合并的 stdout/stderr 和退出码。"
-                "需要长时间运行的任务请自行后台化并写日志，再分步查看。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "要执行的 shell 命令"},
-                    "description": {
-                        "type": "string",
-                        "description": "一句简短中文说明，说明这一步做什么，不要复述命令",
+SHELL_HINTS = {
+    SHELL_BASH: "要执行的 bash 命令（支持管道、&&、head/grep/tail 等常用语法）。",
+    SHELL_CMD: "要执行的 cmd 命令（用 & 串联多条；没有 POSIX 工具，用 dir / findstr 等替代）。",
+    SHELL_POWERSHELL: "要执行的 PowerShell 命令（支持管道与 cmdlet；不要写 bash 语法）。",
+}
+SHELL_NAMES = {SHELL_BASH: "bash", SHELL_CMD: "cmd", SHELL_POWERSHELL: "PowerShell"}
+
+
+def build_system_prompt(transcript_path: str, shell: str) -> str:
+    return SYSTEM_PROMPT.replace("{transcript_path}", transcript_path).replace("{shell_hint}", SHELL_HINTS[shell])
+
+
+def build_tool_specs(shell: str) -> list[dict[str, Any]]:
+    name = SHELL_NAMES[shell]
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": (
+                    f"在容器当前工作目录执行 {name} 命令，返回合并的 stdout/stderr 和退出码。"
+                    "需要长时间运行的任务请自行后台化并写日志，再分步查看。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "description": f"要执行的 {name} 命令"},
+                        "description": {
+                            "type": "string",
+                            "description": "一句简短中文说明，说明这一步做什么，不要复述命令",
+                        },
                     },
+                    "required": ["command", "description"],
+                    "additionalProperties": False,
                 },
-                "required": ["command", "description"],
-                "additionalProperties": False,
             },
-        },
-    }
-]
+        }
+    ]
+
+
 NON_RETRYABLE = (
     "401",
     "403",
@@ -212,9 +228,11 @@ def run_agent(
     on_progress=None,
 ) -> str:
     client = client or create_client(cfg)
+    shell = resolve_shell(cfg)
+    tool_specs = build_tool_specs(shell)
     transcript = Transcript(cfg.state_dir, task)
     initial = [
-        {"role": "system", "content": SYSTEM_PROMPT.replace("{transcript_path}", str(transcript.path))},
+        {"role": "system", "content": build_system_prompt(str(transcript.path), shell)},
         {"role": "user", "content": task},
     ]
     messages = transcript.load(initial)
@@ -234,7 +252,7 @@ def run_agent(
         notify_progress(on_progress, phase="waiting_model", turn=step, **last_tool)
 
         try:
-            reply = call_llm(client, cfg, messages, tools=TOOL_SPECS)
+            reply = call_llm(client, cfg, messages, tools=tool_specs)
         except Exception as exc:  # pragma: no cover - LLM 失败后压缩上下文重试
             log(f"LLM 调用终止：{type(exc).__name__}: {exc}")
             if len(messages) <= 4:
@@ -245,7 +263,7 @@ def run_agent(
             enforce_tool_pairs(messages)  # 压缩切口可能拆散 tool 配对，先归一化再重试（400 自愈）
             log("已压缩上下文，重试一次")
             try:
-                reply = call_llm(client, cfg, messages, tools=TOOL_SPECS)
+                reply = call_llm(client, cfg, messages, tools=tool_specs)
             except Exception as exc2:
                 return f"LLM 调用失败，任务未完成：{type(exc2).__name__}: {exc2}"
 
@@ -309,7 +327,7 @@ def run_agent(
                 result = f"未知工具 {name!r}，可用工具只有 bash。"
             else:
                 output_path = cfg.state_dir / "outputs" / f"t{step:04d}_c{index}.txt"
-                result = run_bash(args["command"], cfg, output_path)
+                result = run_command(args["command"], cfg, output_path)
             log(f"--- tool {name} ---\n{result}")
             messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": result})
             notify_progress(

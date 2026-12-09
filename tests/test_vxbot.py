@@ -16,6 +16,7 @@ from aibot import WSClient
 from vxbot import init_wizard as wizard
 from vxbot.agent import core as agent_core
 from vxbot.agent import runner as runner_mod
+from vxbot.agent import tools as tools_mod
 from vxbot.agent import transcript as transcript_mod
 from vxbot.agent.runner import TaskRunner
 from vxbot.bus import MessageBus
@@ -196,8 +197,9 @@ def test_transcript_edit_is_adopted_before_save(tmp_path):
             reply("完成"),
         ]
     )
+    cfg = make_cfg(tmp_path, agent_shell=("cmd" if os.name == "nt" else "bash"))
 
-    result = agent_core.run_agent("编辑测试", make_cfg(tmp_path), client)
+    result = agent_core.run_agent("编辑测试", cfg, client)
 
     assert result == "完成"
     second = client.completions.calls[1]["messages"]
@@ -384,6 +386,45 @@ def test_truncated_reply_continues_instead_of_returning(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# 命令执行（bash / cmd / powershell）
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_shell_config_and_platform(tmp_path):
+    assert tools_mod.resolve_shell(make_cfg(tmp_path, agent_shell="cmd"), platform="nt") == "cmd"
+    assert tools_mod.resolve_shell(make_cfg(tmp_path, agent_shell="powershell"), platform="posix") == "powershell"
+    assert tools_mod.resolve_shell(make_cfg(tmp_path, agent_shell="auto"), platform="nt") == "powershell"
+    assert tools_mod.resolve_shell(make_cfg(tmp_path, agent_shell="auto"), platform="posix") == "bash"
+    assert tools_mod.resolve_shell(make_cfg(tmp_path, agent_shell=""), platform="nt") == "powershell"
+
+
+def test_build_argv_per_shell():
+    assert tools_mod.build_command_line("echo hi", "bash") == ["bash", "-c", "echo hi"]
+    line = tools_mod.build_command_line("echo hi", "cmd", platform="nt")
+    assert line.startswith("cmd /d /c chcp 65001") and line.endswith("echo hi")
+    line = tools_mod.build_command_line("echo hi", "powershell", platform="nt")
+    assert line.startswith("powershell -NoProfile -NonInteractive -Command [Console]::OutputEncoding")
+    assert line.endswith("echo hi")
+    assert tools_mod.build_command_line("echo hi", "powershell", platform="posix").startswith("pwsh ")
+
+
+def test_run_command_uses_platform_shell(tmp_path):
+    result = tools_mod.run_command("echo vxbot-shell-ok", make_cfg(tmp_path))
+    assert "vxbot-shell-ok" in result
+
+
+def test_tool_specs_and_prompt_follow_shell():
+    spec = agent_core.build_tool_specs("cmd")[0]["function"]
+    assert "cmd 命令" in spec["description"]
+    assert "cmd 命令" in spec["parameters"]["properties"]["command"]["description"]
+    assert "PowerShell" in agent_core.build_tool_specs("powershell")[0]["function"]["description"]
+    prompt = agent_core.build_system_prompt("/tmp/t.json", "powershell")
+    assert "PowerShell 命令" in prompt and "bash 语法" in prompt and "/tmp/t.json" in prompt
+    prompt = agent_core.build_system_prompt("/tmp/t.json", "bash")
+    assert "bash 命令" in prompt
+
+
+# ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
 
@@ -394,6 +435,7 @@ def test_load_config_defaults(monkeypatch):
         "OPENAI_MODEL",
         "OPENAI_TEMPERATURE",
         "AGENT_MAX_STEPS",
+        "AGENT_SHELL",
         "WECOM_WS_URL",
         "AGENT_STATE_DIR",
         "BASH_WORKDIR",
@@ -405,6 +447,7 @@ def test_load_config_defaults(monkeypatch):
     assert cfg.model == "gpt-4o-mini"
     assert cfg.temperature == 0
     assert cfg.max_steps == 20
+    assert cfg.agent_shell == "auto"
     assert cfg.wecom_ws_url == "wss://openws.work.weixin.qq.com"
     assert cfg.state_dir == Path.cwd() / ".vxbot"
     assert cfg.workdir == os.getcwd()
@@ -445,6 +488,10 @@ def test_config_from_config_json(tmp_path):
     assert cfg.wecom_allow_from == "u1,u2"
     assert cfg.max_steps == 1000 and cfg.temperature == 0.2
     assert cfg.workdir == str(workspace) and cfg.state_dir == workspace / ".vxbot"
+    assert cfg.agent_shell == "auto"
+
+    data["agent"]["shell"] = "cmd"
+    assert config_from_config_json(data, workspace).agent_shell == "cmd"
 
     data["wecom"].pop("allow_from")
     assert config_from_config_json(data, workspace).wecom_allow_from == "*"

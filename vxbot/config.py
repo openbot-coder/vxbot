@@ -32,6 +32,7 @@ class Config:
     wecom_bot_name: str
     wecom_allow_from: str
     wecom_task_timeout: int
+    agent_shell: str
 
 
 def env_int(name: str, default: int) -> int:
@@ -69,6 +70,7 @@ def load_config() -> Config:
         wecom_bot_name=os.environ.get("WECOM_BOT_NAME") or "vxbot",
         wecom_allow_from=os.environ.get("WECOM_ALLOW_FROM") or "*",
         wecom_task_timeout=env_int("WECOM_TASK_TIMEOUT", 0),
+        agent_shell=os.environ.get("AGENT_SHELL") or "auto",
     )
 
 
@@ -145,4 +147,5 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         wecom_bot_name=str(wecom.get("bot_name") or "vxbot"),
         wecom_allow_from=str(wecom.get("allow_from") or os.environ.get("WECOM_ALLOW_FROM") or "*"),
         wecom_task_timeout=section_int(wecom, "task_timeout", "WECOM_TASK_TIMEOUT", 0),
+        agent_shell=str(agent.get("shell") or os.environ.get("AGENT_SHELL") or "auto"),
     )
