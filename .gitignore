@@ -12,12 +12,12 @@ htmlcov/
 !.env.example
 *.log
 *.tmp
-.bot0/
+.vxbot/
 .DS_Store
 .vscode/
 
 # 企业微信 token 缓存（含凭证，禁止提交；长连接模式已不再生成）
 .wecom_token.json
 
-# bot0 init 生成的工作区配置（含 api_key / secret，禁止提交）
+# vxbot init 生成的工作区配置（含 api_key / secret，禁止提交）
 config.json

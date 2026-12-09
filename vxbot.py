@@ -1,8 +1,8 @@
-"""bot0：单文件 Agent（OpenAI 兼容接口 + function calling + 企业微信 SDK）。
+"""vxbot：单文件 Agent（OpenAI 兼容接口 + function calling + 企业微信 SDK）。
 
 CLI 子命令：
-- bot0 init [WORKSPACE]   交互式初始化：绑定大模型提供商与企业微信，验证管理员并配置机器人名称
-- bot0 serve             按 config.json + workspace 运行企业微信长连接
+- vxbot init [WORKSPACE]   交互式初始化：绑定大模型提供商与企业微信，验证管理员并配置机器人名称
+- vxbot serve             按 config.json + workspace 运行企业微信长连接
 """
 
 from __future__ import annotations
@@ -131,14 +131,14 @@ def load_config() -> Config:
         bash_timeout=env_int("BASH_TIMEOUT", 60),
         output_limit=env_int("AGENT_OUTPUT_LIMIT", 8000),
         workdir=os.environ.get("BASH_WORKDIR") or os.getcwd(),
-        state_dir=Path(os.environ.get("AGENT_STATE_DIR") or str(Path.cwd() / ".bot0")),
+        state_dir=Path(os.environ.get("AGENT_STATE_DIR") or str(Path.cwd() / ".vxbot")),
         wecom_bot_id=os.environ.get("WECOM_AIBOT_ID", "").strip(),
         wecom_secret=os.environ.get("WECOM_AIBOT_SECRET", "").strip(),
         wecom_ws_url=(os.environ.get("WECOM_WS_URL") or "wss://openws.work.weixin.qq.com").strip(),
         wecom_heartbeat=env_int("WECOM_HEARTBEAT_INTERVAL", 30),
         wecom_reconnect_delay=env_int("WECOM_RECONNECT_DELAY", 5),
         wecom_max_concurrency=env_int("WECOM_MAX_CONCURRENCY", 2),
-        wecom_bot_name=os.environ.get("WECOM_BOT_NAME") or "bot0",
+        wecom_bot_name=os.environ.get("WECOM_BOT_NAME") or "vxbot",
         wecom_allow_from=os.environ.get("WECOM_ALLOW_FROM") or "*",
         wecom_task_timeout=env_int("WECOM_TASK_TIMEOUT", 0),
     )
@@ -1022,7 +1022,7 @@ class WeComBridge:
 
     async def _on_enter(self, frame) -> None:
         try:
-            name = self.cfg.wecom_bot_name or "bot0"
+            name = self.cfg.wecom_bot_name or "vxbot"
             await self.sdk.reply_welcome(
                 frame,
                 {"msgtype": "text", "text": {"content": f"您好！我是{name}，请直接发送任务，我会执行后回复结果。"}},
@@ -1135,7 +1135,7 @@ def render_qr(url: str) -> str:
     return buffer.getvalue()
 
 
-def wecom_qr_start(source: str = "bot0") -> tuple[str, str]:
+def wecom_qr_start(source: str = "vxbot") -> tuple[str, str]:
     """向企微申请扫码会话，返回 (scode, 授权链接)。"""
     plat = {"win32": "2", "linux": "3"}.get(sys.platform, "1")
     body = http_get_json(f"{WECOM_QR_GENERATE_URL}?source={source}&plat={plat}")
@@ -1367,7 +1367,7 @@ async def _wait_code(client: WSClient, events: asyncio.Queue, code: str, target:
         await _safe_send(client, target, "验证码不正确，请重新输入。")
 
 
-async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "bot0") -> dict:
+async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxbot") -> dict:
     """连接企业微信完成管理员验证、授权范围与机器人命名，返回 admin/allow/name 信息。"""
     client = WSClient(WSClientOptions(bot_id=bot_id, secret=secret))
     events: asyncio.Queue = asyncio.Queue()
@@ -1424,7 +1424,7 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
     if not wecom.get("secret"):
         missing.append("wecom.secret")
     if missing:
-        raise SystemExit("配置文件缺少：" + "、".join(missing) + "，请先运行 bot0 init")
+        raise SystemExit("配置文件缺少：" + "、".join(missing) + "，请先运行 vxbot init")
 
     def section_int(section: dict, key: str, env_name: str, default: int) -> int:
         value = section.get(key)
@@ -1453,7 +1453,7 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         bash_timeout=section_int(agent, "bash_timeout", "BASH_TIMEOUT", 60),
         output_limit=section_int(agent, "output_limit", "AGENT_OUTPUT_LIMIT", 8000),
         workdir=str(workspace),
-        state_dir=Path(str(agent.get("state_dir") or os.environ.get("AGENT_STATE_DIR") or (workspace / ".bot0"))),
+        state_dir=Path(str(agent.get("state_dir") or os.environ.get("AGENT_STATE_DIR") or (workspace / ".vxbot"))),
         wecom_bot_id=str(wecom.get("bot_id")),
         wecom_secret=str(wecom.get("secret")),
         wecom_ws_url=(
@@ -1463,7 +1463,7 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         wecom_heartbeat=section_int(wecom, "heartbeat", "WECOM_HEARTBEAT_INTERVAL", 30),
         wecom_reconnect_delay=section_int(wecom, "reconnect_delay", "WECOM_RECONNECT_DELAY", 5),
         wecom_max_concurrency=section_int(wecom, "max_concurrency", "WECOM_MAX_CONCURRENCY", 2),
-        wecom_bot_name=str(wecom.get("bot_name") or "bot0"),
+        wecom_bot_name=str(wecom.get("bot_name") or "vxbot"),
         wecom_allow_from=str(wecom.get("allow_from") or os.environ.get("WECOM_ALLOW_FROM") or "*"),
         wecom_task_timeout=section_int(wecom, "task_timeout", "WECOM_TASK_TIMEOUT", 0),
     )
@@ -1471,7 +1471,7 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
 
 def cmd_init(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        prog="bot0 init",
+        prog="vxbot init",
         description="初始化 workspace：绑定大模型提供商与企业微信，验证管理员并配置机器人名称",
     )
     parser.add_argument("workspace", nargs="?", default=".", help="workspace 目录（默认当前目录）")
@@ -1482,7 +1482,7 @@ def cmd_init(argv: list[str]) -> int:
     workspace.mkdir(parents=True, exist_ok=True)
     config_path = workspace / CONFIG_NAME
     config = read_config_json(config_path)
-    CONSOLE.rule("[bold]bot0 init[/]")
+    CONSOLE.rule("[bold]vxbot init[/]")
     if not config_path.exists():
         CONSOLE.print(f"未找到 {config_path}，将创建新的配置文件。")
 
@@ -1571,7 +1571,7 @@ def _run_service(coro) -> None:
 
 def cmd_serve(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        prog="bot0 serve",
+        prog="vxbot serve",
         description="按配置文件与 workspace 运行企业微信长连接服务",
     )
     parser.add_argument("--workspace", default=".", help="workspace 目录（默认当前目录）")
@@ -1581,7 +1581,7 @@ def cmd_serve(argv: list[str]) -> int:
     config_path = Path(args.config).expanduser().resolve() if args.config else workspace / CONFIG_NAME
     data = read_config_json(config_path)
     if not data:
-        raise SystemExit(f"配置文件不存在或为空：{config_path}，请先运行 bot0 init")
+        raise SystemExit(f"配置文件不存在或为空：{config_path}，请先运行 vxbot init")
     cfg = config_from_config_json(data, workspace)
     client = create_client(cfg)
     log(f"serve 启动：config={config_path}, workspace={workspace}")
@@ -1589,15 +1589,15 @@ def cmd_serve(argv: list[str]) -> int:
     return 0
 
 
-USAGE = """bot0：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器人长连接
+USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器人长连接
 
 用法：
-  bot0 init [WORKSPACE]              交互式初始化：绑定大模型提供商与企业微信，写入 config.json
-  bot0 serve [--workspace DIR] [--config PATH]
+  vxbot init [WORKSPACE]              交互式初始化：绑定大模型提供商与企业微信，写入 config.json
+  vxbot serve [--workspace DIR] [--config PATH]
                                      按 config.json 运行企业微信长连接服务
-  bot0 --once "任务"                 用环境变量配置一次性执行任务
-  bot0                               常驻模式（环境变量配置，等价于 serve 的环境变量模式）
-  bot0 --help                        显示本帮助
+  vxbot --once "任务"                 用环境变量配置一次性执行任务
+  vxbot                               常驻模式（环境变量配置，等价于 serve 的环境变量模式）
+  vxbot --help                        显示本帮助
 
 子命令之外的模式从环境变量读取配置（OPENAI_API_KEY 等），见 README「环境变量」。"""
 
@@ -1621,7 +1621,7 @@ def main() -> None:
     if once:
         task = read_task(argv)
         if not task:
-            raise SystemExit("请提供任务：python bot0.py --once '任务描述'")
+            raise SystemExit("请提供任务：python vxbot.py --once '任务描述'")
         print(run_agent(task, cfg))
         return
     if argv:

@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.scripts]
-bot0 = "bot0:main"
+vxbot = "vxbot:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -26,9 +26,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build]
 exclude = [".ci-venv", ".venv", "dist", "*.log"]
 
-# 发布名是 vxbot，模块仍叫 bot0.py：显式告诉 hatchling 打包哪个模块
+# 模块名为 vxbot.py：显式告诉 hatchling 打包哪个模块
 [tool.hatch.build.targets.wheel]
-only-include = ["bot0.py"]
+only-include = ["vxbot.py"]
 
 [tool.uv]
 # 容器镜像自带 Python；优先使用系统解释器，避免再下载管理版解释器
