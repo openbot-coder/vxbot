@@ -97,12 +97,21 @@ class LLMReply:
     usage: Any = None
 
 
-def usage_tokens(usage: Any) -> int:
-    """从 SDK usage（对象或 dict）取总 token 数；无 usage 时记 0。"""
+def usage_input_tokens(usage: Any) -> int:
+    """取 prompt 输入 token 数（对象或 dict）；无 usage 时记 0。"""
     if isinstance(usage, dict):
-        total = usage.get("total_tokens")
+        total = usage.get("prompt_tokens")
     else:
-        total = getattr(usage, "total_tokens", None)
+        total = getattr(usage, "prompt_tokens", None)
+    return int(total or 0)
+
+
+def usage_output_tokens(usage: Any) -> int:
+    """取 completion 输出 token 数（对象或 dict）；无 usage 时记 0。"""
+    if isinstance(usage, dict):
+        total = usage.get("completion_tokens")
+    else:
+        total = getattr(usage, "completion_tokens", None)
     return int(total or 0)
 
 
@@ -269,8 +278,9 @@ def run_agent(
     context_limit = max(4000, cfg.output_limit * 3)
     started = time.monotonic()
     empty_replies = 0
-    tokens_used = 0
+    input_used = 0
     cached_used = 0
+    output_used = 0
     last_tool: dict[str, str] = {}
 
     for step in range(1, cfg.max_steps + 1):
@@ -281,7 +291,13 @@ def run_agent(
             tail_start = len(messages) - len(tail)
         repair_tool_pairs(messages)
         notify_progress(
-            on_progress, phase="waiting_model", turn=step, tokens=tokens_used, cached=cached_used, **last_tool
+            on_progress,
+            phase="waiting_model",
+            turn=step,
+            input_tokens=input_used,
+            cached_tokens=cached_used,
+            output_tokens=output_used,
+            **last_tool,
         )
 
         try:
@@ -299,8 +315,9 @@ def run_agent(
                 reply = call_llm(client, cfg, messages, tools=tool_specs)
             except Exception as exc2:
                 return f"LLM 调用失败，任务未完成：{type(exc2).__name__}: {exc2}"
-        tokens_used += usage_tokens(reply.usage)
+        input_used += usage_input_tokens(reply.usage)
         cached_used += usage_cached_tokens(reply.usage)
+        output_used += usage_output_tokens(reply.usage)
 
         assistant = message_to_dict(reply.message)
         calls = assistant.get("tool_calls") or []
@@ -318,8 +335,9 @@ def run_agent(
                 on_progress,
                 phase="empty_retry",
                 turn=step,
-                tokens=tokens_used,
-                cached=cached_used,
+                input_tokens=input_used,
+                cached_tokens=cached_used,
+                output_tokens=output_used,
                 description=f"模型空回复 {empty_replies}/{EMPTY_LIMIT}，已提示重试",
             )
             strip_nudges(messages)
@@ -347,7 +365,9 @@ def run_agent(
             footer = (
                 f"————————————\n已完成，共 {step} 步，"
                 f"{(time.monotonic() - started) / 60:.1f} 分钟，"
-                f"消耗 {tokens_used / 10_000:.2f} 万 tokens，cached：{cached_used / 10_000:.2f} 万 tokens"
+                f"输入：{input_used / 10_000:.2f} 万tokens，"
+                f"缓存：{cached_used / 10_000:.2f} 万tokens，"
+                f"输出：{output_used / 10_000:.2f} 万tokens"
             )
             return f"{content}\n\n{footer}"
 
@@ -360,8 +380,9 @@ def run_agent(
                 on_progress,
                 phase="running_tool",
                 turn=step,
-                tokens=tokens_used,
-                cached=cached_used,
+                input_tokens=input_used,
+                cached_tokens=cached_used,
+                output_tokens=output_used,
                 description=description or (error and "参数有误，即将回报错误"),
                 command=command,
             )
@@ -378,8 +399,9 @@ def run_agent(
                 on_progress,
                 phase="tool_done",
                 turn=step,
-                tokens=tokens_used,
-                cached=cached_used,
+                input_tokens=input_used,
+                cached_tokens=cached_used,
+                output_tokens=output_used,
                 description=description,
                 command=command,
                 output=result,

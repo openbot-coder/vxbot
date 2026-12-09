@@ -81,14 +81,14 @@ class FakeClient:
         self.chat = SimpleNamespace(completions=self.completions)
 
 
-def reply(content="", tool_calls=None, finish_reason="stop", tokens=0, cached=0):
+def reply(content="", tool_calls=None, finish_reason="stop", prompt=0, output=0, cached=0):
     return {
         "message": {"role": "assistant", "content": content, "tool_calls": tool_calls},
         "finish_reason": finish_reason,
         "usage": SimpleNamespace(
-            prompt_tokens=tokens,
-            completion_tokens=0,
-            total_tokens=tokens,
+            prompt_tokens=prompt,
+            completion_tokens=output,
+            total_tokens=prompt + output,
             prompt_tokens_details=SimpleNamespace(cached_tokens=cached),
         ),
     }
@@ -114,15 +114,17 @@ def test_function_calling_flow(tmp_path):
     progress = []
     client = FakeClient(
         [
-            reply("", [tool_call("c1", "echo hello", "打印问候")], "tool_calls", tokens=200, cached=200),
-            reply("已完成：打印了 hello", tokens=300, cached=300),
+            reply(
+                "", [tool_call("c1", "echo hello", "打印问候")], "tool_calls", prompt=25000, output=5000, cached=8000
+            ),
+            reply("已完成：打印了 hello", prompt=10000, output=5000, cached=2000),
         ]
     )
 
     result = agent_core.run_agent("测试任务", make_cfg(tmp_path), client, on_progress=progress.append)
 
     assert result.startswith("已完成：打印了 hello\n\n————————————\n已完成，共 2 步")
-    assert "消耗 0.05 万 tokens，cached：0.05 万 tokens" in result
+    assert "输入：3.50 万tokens，缓存：1.00 万tokens，输出：1.00 万tokens" in result
     first = client.completions.calls[0]
     assert "tools" in first and first["tool_choice"] == "auto"
     second = client.completions.calls[1]
@@ -143,7 +145,7 @@ def test_function_calling_flow(tmp_path):
     # 等模型那一条要带上刚回报的命令与输出，而不是只说"等待"
     assert progress[3]["phase"] == "waiting_model"
     assert progress[3]["command"] == "echo hello" and "hello" in progress[3]["output"]
-    assert progress[2]["tokens"] == 200 and progress[3]["cached"] == 200
+    assert progress[2]["input_tokens"] == 25000 and progress[3]["output_tokens"] == 5000
 
 
 def test_parse_tool_args():
@@ -396,11 +398,16 @@ def test_truncated_reply_continues_instead_of_returning(tmp_path):
     assert "完整的最终答案" in payload
 
 
-def test_usage_tokens_accepts_object_dict_and_none():
-    assert agent_core.usage_tokens(SimpleNamespace(total_tokens=12)) == 12
-    assert agent_core.usage_tokens({"total_tokens": 7}) == 7
-    assert agent_core.usage_tokens(None) == 0
-    assert agent_core.usage_tokens(SimpleNamespace()) == 0
+def test_usage_input_output_tokens_accept_object_dict_and_none():
+    usage = SimpleNamespace(prompt_tokens=12, completion_tokens=3)
+    assert agent_core.usage_input_tokens(usage) == 12
+    assert agent_core.usage_output_tokens(usage) == 3
+    assert agent_core.usage_input_tokens({"prompt_tokens": 7}) == 7
+    assert agent_core.usage_output_tokens({"completion_tokens": 2}) == 2
+    assert agent_core.usage_input_tokens(None) == 0
+    assert agent_core.usage_output_tokens(None) == 0
+    assert agent_core.usage_input_tokens(SimpleNamespace()) == 0
+    assert agent_core.usage_output_tokens(SimpleNamespace()) == 0
 
 
 def test_usage_cached_tokens_from_details_or_fallback():
@@ -415,15 +422,17 @@ def test_usage_cached_tokens_from_details_or_fallback():
 def test_result_footer_reports_steps_time_tokens(tmp_path):
     client = FakeClient(
         [
-            reply("", [tool_call("c1", "echo hi", "跑一下")], "tool_calls", tokens=250_000, cached=40_000),
-            reply("干完了", tokens=1_000_000, cached=10_000),
+            reply(
+                "", [tool_call("c1", "echo hi", "跑一下")], "tool_calls", prompt=250_000, output=5_000, cached=40_000
+            ),
+            reply("干完了", prompt=1_000_000, output=10_000, cached=10_000),
         ]
     )
 
     result = agent_core.run_agent("尾巴测试", make_cfg(tmp_path), client)
 
     assert result.startswith("干完了\n\n————————————\n已完成，共 2 步")
-    assert "消耗 125.00 万 tokens，cached：5.00 万 tokens" in result
+    assert "输入：125.00 万tokens，缓存：5.00 万tokens，输出：1.50 万tokens" in result
 
 
 # ---------------------------------------------------------------------------
@@ -769,14 +778,15 @@ def test_format_progress_waiting_model_shows_what_was_reported():
     event = {
         "phase": "waiting_model",
         "turn": 3,
-        "tokens": 25600,
-        "cached": 8000,
+        "input_tokens": 25600,
+        "cached_tokens": 8000,
+        "output_tokens": 3000,
         "description": "检查 CI 日志",
         "command": "git log --oneline -3",
         "output": "d704e98 新增 CI",
     }
     text = format_progress(event, started)
-    assert "已消耗 2.56 万 tokens，cached：0.80 万 tokens" in text
+    assert "输入：2.56 万tokens，缓存：0.80 万tokens，输出：0.30 万tokens" in text
     assert "已回报：`git log --oneline -3`（检查 CI 日志）" in text
     assert "回报内容：d704e98 新增 CI" in text
     assert "等待模型根据上一步结果决定下一步" in text
