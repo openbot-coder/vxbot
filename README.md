@@ -168,7 +168,7 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 1. 官方 SDK 的 `WSClient` 负责长连接、订阅认证、ping/pong 心跳与断线指数退避重连；`WECOM_HEARTBEAT_INTERVAL` / `WECOM_RECONNECT_DELAY` 以秒配置。
 2. `im/wecom/bridge` 只做消息路由：按 `allow_from` 鉴权、`msgid` 排重，把任务组装后以 `im.message` 发上总线；执行与渲染分离（见架构）。
-3. 通过 `reply_stream` 推送「已收到任务，正在执行…」，执行期间推送进度：当前轮次、动作（等待模型 / 执行命令 / 命令完成 / 截断续跑）、工具说明、命令摘要（脱敏并截断）、已耗时、输入 / 缓存 / 输出 tokens（万）和最近输出摘要；上一条回执未完成时合并最新文案，回执一到立刻补发。
+3. 通过 `reply_stream` 推送「已收到任务，正在执行…」，执行期间推送进度：当前轮次、动作（等待模型 / 执行命令 / 命令完成 / 截断续跑）、工具说明、命令摘要（脱敏并截断）、已耗时、tokens（输入 / 缓存 / 输出，万）和最近输出摘要；上一条回执未完成时合并最新文案，回执一到立刻补发。
 4. **stream id 到期前自动换新流**：单个 stream 有效期约 10 分钟，到期前用一条 `finish=True` 的短消息收口旧 id，随即生成新 id 继续推送，最终结果落在当时活跃的 id 上，任务时长不再受单个 stream 限制。
 5. 任务超时由 `TaskRunner` 控制（`WECOM_TASK_TIMEOUT=0` 不限时）；发送失败记日志并重试，不会误报为完成。
 6. 收到 `enter_chat` 回欢迎语；收到 `disconnected_event`（被新连接顶替）只记日志并停止重连，避免两个实例互踢。
@@ -183,7 +183,7 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 - 裁剪（上下文超限 / LLM 失败压缩）会经 `enforce_tool_pairs` 归一化：丢弃孤儿 `tool` 结果、剥掉无结果的 `tool_calls`，切口绝不拆散配对，避免 API 400。
 - 每轮追加 `[harness] turn N | context X chars | Y min elapsed` 状态行；超限时保头尾、中间摘要。
 - 空回复会追加提示重试（连续 3 次才以诊断结束）；输出被截断（`finish_reason=length`）会提示从中断处继续，**提示消息用后即弃、不进 transcript**。
-- 最终答复末尾附统计尾巴：`已完成，共 N 步，X.X 分钟，输入：X.XX 万tokens，缓存：Y.YY 万tokens，输出：Z.ZZ 万tokens`（不写入 transcript）。
+- 最终答复末尾附统计尾巴：`已完成，共 N 步，X.X 分钟，tokens: 输入 X.XX 万，缓存 Y.YY 万，输出 Z.ZZ 万`（不写入 transcript）。
 - LLM 调用按错误类型分层重试：认证/配额/上下文长度等不可重试错误直接放弃，其余最多 3 次退避重试。
 
 ## 测试与检查

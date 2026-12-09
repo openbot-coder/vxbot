@@ -365,9 +365,9 @@ def run_agent(
             footer = (
                 f"————————————\n已完成，共 {step} 步，"
                 f"{(time.monotonic() - started) / 60:.1f} 分钟，"
-                f"输入：{input_used / 10_000:.2f} 万tokens，"
-                f"缓存：{cached_used / 10_000:.2f} 万tokens，"
-                f"输出：{output_used / 10_000:.2f} 万tokens"
+                f"tokens: 输入 {input_used / 10_000:.2f} 万，"
+                f"缓存 {cached_used / 10_000:.2f} 万，"
+                f"输出 {output_used / 10_000:.2f} 万"
             )
             return f"{content}\n\n{footer}"
 

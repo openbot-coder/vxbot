@@ -124,7 +124,7 @@ def test_function_calling_flow(tmp_path):
     result = agent_core.run_agent("测试任务", make_cfg(tmp_path), client, on_progress=progress.append)
 
     assert result.startswith("已完成：打印了 hello\n\n————————————\n已完成，共 2 步")
-    assert "输入：3.50 万tokens，缓存：1.00 万tokens，输出：1.00 万tokens" in result
+    assert "tokens: 输入 3.50 万，缓存 1.00 万，输出 1.00 万" in result
     first = client.completions.calls[0]
     assert "tools" in first and first["tool_choice"] == "auto"
     second = client.completions.calls[1]
@@ -432,7 +432,7 @@ def test_result_footer_reports_steps_time_tokens(tmp_path):
     result = agent_core.run_agent("尾巴测试", make_cfg(tmp_path), client)
 
     assert result.startswith("干完了\n\n————————————\n已完成，共 2 步")
-    assert "输入：125.00 万tokens，缓存：5.00 万tokens，输出：1.50 万tokens" in result
+    assert "tokens: 输入 125.00 万，缓存 5.00 万，输出 1.50 万" in result
 
 
 # ---------------------------------------------------------------------------
@@ -786,7 +786,7 @@ def test_format_progress_waiting_model_shows_what_was_reported():
         "output": "d704e98 新增 CI",
     }
     text = format_progress(event, started)
-    assert "输入：2.56 万tokens，缓存：0.80 万tokens，输出：0.30 万tokens" in text
+    assert "tokens: 输入 2.56 万，缓存 0.80 万，输出 0.30 万" in text
     assert "已回报：`git log --oneline -3`（检查 CI 日志）" in text
     assert "回报内容：d704e98 新增 CI" in text
     assert "等待模型根据上一步结果决定下一步" in text

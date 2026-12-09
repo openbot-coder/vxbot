@@ -70,9 +70,9 @@ def format_progress(event: dict[str, Any], started: float) -> str:
     output_tokens = int(event.get("output_tokens") or 0)
     minutes = max(0.0, time.monotonic() - started) / 60
     usage = (
-        f"输入：{input_tokens / 10_000:.2f} 万tokens，"
-        f"缓存：{cached_tokens / 10_000:.2f} 万tokens，"
-        f"输出：{output_tokens / 10_000:.2f} 万tokens"
+        f"tokens: 输入 {input_tokens / 10_000:.2f} 万，"
+        f"缓存 {cached_tokens / 10_000:.2f} 万，"
+        f"输出 {output_tokens / 10_000:.2f} 万"
     )
     head = (
         f"仍在执行中（第 {turn} 步，已 {minutes:.1f} 分钟，{usage}）"
