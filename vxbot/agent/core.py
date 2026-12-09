@@ -280,7 +280,9 @@ def run_agent(
             messages = edited
             tail_start = len(messages) - len(tail)
         repair_tool_pairs(messages)
-        notify_progress(on_progress, phase="waiting_model", turn=step, tokens=tokens_used, cached=cached_used, **last_tool)
+        notify_progress(
+            on_progress, phase="waiting_model", turn=step, tokens=tokens_used, cached=cached_used, **last_tool
+        )
 
         try:
             reply = call_llm(client, cfg, messages, tools=tool_specs)
