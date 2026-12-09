@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>vxBot logo</title>
+  <desc>递归回声机器人头像 + vxBot 字标，RSI（自我递归进化）</desc>
+  <g fill="none" stroke-linejoin="round">
+    <rect x="332" y="280" width="360" height="300" rx="80" stroke="#101828" stroke-width="44"/>
+    <rect x="394" y="332" width="236" height="196" rx="56" stroke="#35538F" stroke-width="36"/>
+  </g>
+  <rect x="452" y="380" width="120" height="100" rx="32" fill="#22D3EE"/>
+  <g fill="none" stroke="#101828" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 468 438 L 484 414 L 500 438"/>
+    <path d="M 502 456 L 522 456"/>
+    <path d="M 524 438 L 540 414 L 556 438"/>
+  </g>
+  <text x="512" y="800" text-anchor="middle" font-family="Montserrat, Poppins, 'Segoe UI', Arial, sans-serif" font-weight="700" font-size="140" letter-spacing="-4" fill="#101828">vxBot</text>
+</svg>
