@@ -447,7 +447,7 @@ def test_load_config_defaults(monkeypatch):
 
     assert cfg.model == "gpt-4o-mini"
     assert cfg.temperature == 0
-    assert cfg.max_steps == 20
+    assert cfg.max_steps == 1000
     assert cfg.agent_shell == "auto"
     assert cfg.wecom_ws_url == "wss://openws.work.weixin.qq.com"
     assert cfg.state_dir == Path.cwd() / ".vxbot"

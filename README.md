@@ -122,7 +122,7 @@ uv run vxbot init
 | `OPENAI_BASE_URL` | 兼容接口的 base URL，例如 `http://127.0.0.1:8000/v1` | 官方 API |
 | `OPENAI_MODEL` | 模型名 | `gpt-4o-mini` |
 | `OPENAI_TEMPERATURE` | 采样温度 | `0` |
-| `AGENT_MAX_STEPS` | Agent 最大轮数（每轮可含多个工具调用） | `20` |
+| `AGENT_MAX_STEPS` | Agent 最大轮数（每轮可含多个工具调用） | `1000` |
 | `AGENT_SHELL` | 命令执行 shell：`bash` / `cmd` / `powershell` / `auto` | `auto` |
 | `BASH_TIMEOUT` | 单条命令超时（秒） | `60` |
 | `AGENT_OUTPUT_LIMIT` | 单次工具结果截断字符数 | `8000` |
