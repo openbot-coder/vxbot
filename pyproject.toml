@@ -22,6 +22,10 @@ bot0 = "bot0:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+# CI 虚拟环境不能进 sdist：里面有跨目录的符号链接，构建归档时会被拒绝
+[tool.hatch.build]
+exclude = [".ci-venv", ".venv", "dist", "*.log"]
+
 # 发布名是 vxbot，模块仍叫 bot0.py：显式告诉 hatchling 打包哪个模块
 [tool.hatch.build.targets.wheel]
 only-include = ["bot0.py"]
