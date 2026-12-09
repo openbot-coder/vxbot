@@ -11,6 +11,8 @@ import traceback
 from pathlib import Path
 
 from .agent.core import create_client, run_agent
+from .agent.runner import TaskRunner
+from .bus import MessageBus
 from .config import CONFIG_NAME, config_from_config_json, load_config, read_config_json
 from .im.wecom.bridge import WeComBridge
 from .util import log
@@ -47,7 +49,10 @@ async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
     """运行企业微信长连接（异常自动重启）。"""
     if not (cfg.wecom_bot_id and cfg.wecom_secret):
         raise SystemExit("未配置 wecom.bot_id / wecom.secret，无法启动企业微信长连接")
-    await supervise("WeCom 长连接", lambda: WeComBridge(cfg, create_client(cfg)).run())
+    bus = MessageBus()
+    runner = TaskRunner(cfg, create_client(cfg), bus)
+    bridge = WeComBridge(cfg, runner.client, bus)
+    await supervise("WeCom 长连接", bridge.run)
 
 
 def _force_exit(code: int) -> None:  # pragma: no cover - os._exit 会杀死测试进程

@@ -10,9 +10,10 @@ from typing import Any
 from aibot import WSClient, WSClientOptions, generate_req_id
 from openai import OpenAI
 
-from ...agent.core import run_agent
+from ...bus import TOPIC_AGENT_PROGRESS, TOPIC_AGENT_RESULT, TOPIC_IM_MESSAGE, MessageBus
 from ...config import Config
 from ...util import as_dict, as_list, clip, log, redact_secrets
+from ..base import IMAdapter, InboundMessage
 from .token import WeComTokenManager
 
 
@@ -94,18 +95,20 @@ def format_progress(event: dict[str, Any], started: float) -> str:
 class StreamSession:
     """一次任务的流式消息会话：单个 stream id 到期前收口换新，任务时长不再被它限制。"""
 
-    def __init__(self, frame, stream_id: str, opened_at: float):
+    def __init__(self, frame, stream_id: str, opened_at: float, started: float | None = None):
         self.frame = frame
         self.stream_id = stream_id
         self.opened_at = opened_at
+        self.started = opened_at if started is None else started
         self.switches = 0
+        self.watcher: asyncio.Task | None = None
         # 进度状态挂在会话上，会话之间并发执行时不会串台
         self.progress_task: asyncio.Task | None = None
         self.pending_progress = ""
         self.last_progress_at = 0.0
 
 
-class WeComBridge:
+class WeComBridge(IMAdapter):
     """用官方 wecom-aibot-python-sdk 承载连接；这里只做消息路由、并发隔离与流式回复生命周期。"""
 
     STREAM_REFRESH_INTERVAL = 8
@@ -118,9 +121,13 @@ class WeComBridge:
     SEND_FAILURES_BEFORE_RECOVER = 2
     RECONNECT_TIMEOUT = 30.0
 
-    def __init__(self, cfg: Config, client: OpenAI):
+    def __init__(self, cfg: Config, client: OpenAI, bus: MessageBus | None = None):
+        super().__init__(bus or MessageBus())
         self.cfg = cfg
         self.client = client
+        self.sessions: dict[str, StreamSession] = {}
+        self.bus.on(TOPIC_AGENT_PROGRESS, self._on_agent_progress)
+        self.bus.on(TOPIC_AGENT_RESULT, self._on_agent_result)
         self.sdk = WSClient(
             WSClientOptions(
                 bot_id=cfg.wecom_bot_id,
@@ -132,8 +139,6 @@ class WeComBridge:
             )
         )
         self.token_manager = WeComTokenManager(cfg.wecom_bot_id, cfg.wecom_secret, cfg.state_dir / "wecom_token.json")
-        self.semaphore = asyncio.Semaphore(max(1, cfg.wecom_max_concurrency))
-        self.chat_locks: dict[str, asyncio.Lock] = {}
         self.seen: deque[str] = deque(maxlen=2000)
         self._send_failures = 0
         self._recover_task: asyncio.Task | None = None
@@ -315,9 +320,35 @@ class WeComBridge:
         if session.pending_progress:  # pragma: no cover - 补发合并进度
             self._start_progress_send(session)
 
-    def _task_timed_out(self, started: float) -> bool:
-        limit = float(getattr(self.cfg, "wecom_task_timeout", 0) or 0)
-        return bool(limit) and self._now() - started >= limit
+    async def _watch_session(self, session: StreamSession) -> None:
+        """任务执行期间的 stream 保活：到期收口换新 id。"""
+        try:
+            while True:
+                await asyncio.sleep(self.STREAM_REFRESH_INTERVAL)
+                await self._rotate_if_due(session)
+        except asyncio.CancelledError:  # pragma: no cover - 结果送达后收尾
+            raise
+
+    async def _on_agent_progress(self, payload) -> None:
+        session = self.sessions.get(payload.msgid)
+        if session is None:  # pragma: no cover - 会话已结束
+            return
+        self._progress(session, format_progress(payload.event or {}, session.started))
+
+    async def _on_agent_result(self, payload) -> None:
+        session = self.sessions.pop(payload.msgid, None)
+        if session is None:  # pragma: no cover - 会话已结束
+            return
+        if session.watcher is not None:
+            session.watcher.cancel()
+        await self._drain_progress(session)
+        await self._rotate_if_due(session)
+        if not await self._reply(session.frame, payload.text, session.stream_id, True, retry=3):
+            # 旧 stream 可能已被服务端作废：换一个新 id 再发一次，保证结果至少落在一个气泡里
+            session.stream_id = generate_req_id("stream")  # pragma: no cover - 换新 stream 兜底
+            if not await self._reply(session.frame, payload.text, session.stream_id, True, retry=1):
+                log("WeCom 最终结果发送失败（换新 stream 后仍未送达），用户可能只看到执行中提示")  # pragma: no cover
+        log(f"WeCom 任务完成：msgid={payload.msgid}")
 
     async def _drain_progress(self, session: StreamSession) -> None:
         """收尾前把在途的进度发送等完，避免 finish=True 之后又冒出 finish=False。"""
@@ -330,29 +361,6 @@ class WeComBridge:
                 task.cancel()
         session.progress_task = None
 
-    async def _run_with_refresh(self, session: StreamSession, task: str, progress: dict) -> str:
-        def on_progress(event: dict[str, Any]) -> None:
-            progress["event"] = event
-
-        started = self._now()
-        agent_task = asyncio.create_task(asyncio.to_thread(run_agent, task, self.cfg, self.client, on_progress))
-        try:
-            while True:
-                done, _ = await asyncio.wait({agent_task}, timeout=self.STREAM_REFRESH_INTERVAL)
-                if done:
-                    try:
-                        return str(agent_task.result())
-                    except Exception as exc:  # pragma: no cover - 任务异常包装
-                        return f"任务执行异常：{type(exc).__name__}: {exc}"
-                if self._task_timed_out(started):  # pragma: no cover - 任务超时终止
-                    agent_task.cancel()
-                    return "任务超过最长执行时间，已终止。"
-                await self._rotate_if_due(session)
-                self._progress(session, format_progress(progress.get("event") or {}, started))
-        except asyncio.CancelledError:  # pragma: no cover - 服务停止时取消
-            agent_task.cancel()
-            raise
-
     async def _on_text(self, frame) -> None:
         try:
             body = as_dict(frame.get("body"))
@@ -362,7 +370,7 @@ class WeComBridge:
             if msgid:
                 self.seen.append(msgid)
             text = wecom_text(body)
-            session = StreamSession(frame, generate_req_id("stream"), self._now())
+            session = StreamSession(frame, generate_req_id("stream"), self._now(), started=self._now())
             if not text:  # pragma: no cover - 非文本消息提示
                 await self._reply(frame, "目前只支持文本任务，请发送文字消息。", session.stream_id, True)
                 return
@@ -381,19 +389,10 @@ class WeComBridge:
                 frame, "已收到任务，正在执行…", session.stream_id
             ):  # pragma: no cover - 确认发送失败
                 return
-            lock = self.chat_locks.setdefault(chat, asyncio.Lock())
-            async with self.semaphore, lock:
-                result = await self._run_with_refresh(session, task, {})
-            await self._drain_progress(session)
-            await self._rotate_if_due(session)
-            if not await self._reply(frame, result, session.stream_id, True, retry=3):
-                # 旧 stream 可能已被服务端作废：换一个新 id 再发一次，保证结果至少落在一个气泡里
-                session.stream_id = generate_req_id("stream")  # pragma: no cover - 换新 stream 兜底
-                if not await self._reply(frame, result, session.stream_id, True, retry=1):
-                    log(
-                        "WeCom 最终结果发送失败（换新 stream 后仍未送达），用户可能只看到执行中提示"
-                    )  # pragma: no cover
-            log(f"WeCom 任务完成：chat={chat}, msgid={msgid}")
+            key = msgid or generate_req_id("msg")
+            self.sessions[key] = session
+            session.watcher = asyncio.create_task(self._watch_session(session))
+            self.bus.emit(TOPIC_IM_MESSAGE, InboundMessage(chat=chat, user=user, text=text, task=task, msgid=key))
         except asyncio.CancelledError:  # pragma: no cover - 取消透传
             raise
         except Exception as exc:  # pragma: no cover - 回调异常兜底

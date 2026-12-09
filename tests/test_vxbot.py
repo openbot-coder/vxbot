@@ -15,11 +15,14 @@ from aibot import WSClient
 
 from vxbot import init_wizard as wizard
 from vxbot.agent import core as agent_core
+from vxbot.agent import runner as runner_mod
 from vxbot.agent import transcript as transcript_mod
+from vxbot.agent.runner import TaskRunner
+from vxbot.bus import MessageBus
 from vxbot.cli import _run_service
 from vxbot.cli import main as cli_main
 from vxbot.config import config_from_config_json, load_config, read_config_json, write_config_json
-from vxbot.im.wecom import bridge as bridge_mod
+from vxbot.im.base import InboundMessage
 from vxbot.im.wecom import token as token_mod
 from vxbot.im.wecom.bridge import StreamSession, WeComBridge, format_progress, wecom_allow_match
 
@@ -556,7 +559,10 @@ def test_stream_rotation_closes_old_id_and_renews(tmp_path):
 
 
 def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
-    bridge = WeComBridge(make_cfg(tmp_path), None)
+    cfg = make_cfg(tmp_path)
+    bus = MessageBus()
+    bridge = WeComBridge(cfg, None, bus=bus)
+    TaskRunner(cfg, None, bus)
     bridge.STREAM_REFRESH_INTERVAL = 0.02
     bridge.STREAM_TTL = 0.02
     bridge.PROGRESS_MIN_INTERVAL = 0.0
@@ -571,14 +577,18 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
         time.sleep(0.15)
         return "任务完成"
 
-    monkeypatch.setattr(bridge_mod, "run_agent", fake_agent)
+    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
     bridge.sdk.reply_stream = fake_reply_stream
     frame = {
         "body": {"msgid": "m1", "chattype": "single", "msgtype": "text", "text": {"content": "做个长任务"}},
         "headers": {"req_id": "r"},
     }
 
-    asyncio.run(bridge._on_text(frame))
+    async def scenario():
+        await bridge._on_text(frame)
+        await bus.drain()
+
+    asyncio.run(scenario())
 
     closes = [item for item in sent if item[2]]
     assert len(closes) >= 2, "长任务应至少切换一次 stream"
@@ -589,14 +599,78 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
     assert any("仍在执行中（第 1 步" in item[1] for item in progress_frames)
 
 
-def test_task_timeout_is_optional(tmp_path):
-    bridge = WeComBridge(make_cfg(tmp_path), None)
-    assert bridge._task_timed_out(0.0) is False
+def test_task_timeout_is_optional(tmp_path, monkeypatch):
+    def slow_agent(task, cfg, client, on_progress=None):
+        time.sleep(0.2)
+        return "跑完了"
 
-    bridge.cfg = make_cfg(tmp_path, wecom_task_timeout=60)
-    bridge._now = lambda: 100.0
-    assert bridge._task_timed_out(30.0) is True
-    assert bridge._task_timed_out(90.0) is False
+    monkeypatch.setattr(runner_mod, "run_agent", slow_agent)
+
+    def run_once(timeout):
+        async def scenario():
+            cfg = make_cfg(tmp_path, wecom_task_timeout=timeout)
+            bus = MessageBus()
+            TaskRunner(cfg, None, bus)
+            results = []
+            bus.on("agent.result", lambda payload: results.append(payload.text))
+            bus.emit("im.message", InboundMessage(chat="c", user="u", text="t", task="t", msgid="m"))
+            await bus.drain()
+            return results
+
+        return asyncio.run(scenario())
+
+    assert run_once(0) == ["跑完了"]  # 0 = 不限时
+    assert run_once(0.05) == ["任务超过最长执行时间，已终止。"]
+
+
+def test_runner_wraps_agent_exception(tmp_path, monkeypatch):
+    def boom_agent(task, cfg, client, on_progress=None):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(runner_mod, "run_agent", boom_agent)
+
+    async def scenario():
+        cfg = make_cfg(tmp_path)
+        bus = MessageBus()
+        TaskRunner(cfg, None, bus)
+        results = []
+        bus.on("agent.result", lambda payload: results.append(payload.text))
+        bus.emit("im.message", InboundMessage(chat="c", user="u", text="t", task="t", msgid="m"))
+        await bus.drain()
+        return results
+
+    assert asyncio.run(scenario()) == ["任务执行异常：RuntimeError: boom"]
+
+
+def test_bus_delivers_events_to_async_handlers():
+    bus = MessageBus()
+    seen = []
+
+    async def handler(payload):
+        await asyncio.sleep(0)
+        seen.append(payload)
+
+    def boom(payload):
+        raise RuntimeError("handler 失败")
+
+    async def scenario():
+        bus.on("demo", handler)
+        bus.on("demo", boom)
+        bus.emit("demo", 1)
+        await bus.drain()
+        bus.off("demo", handler)
+        bus.emit("demo", 2)
+        await bus.drain()
+        once_seen = []
+        bus.once("once", lambda payload: once_seen.append(payload))
+        bus.emit("once", 3)
+        bus.emit("once", 4)
+        await bus.drain()
+        assert once_seen == [3]
+
+    asyncio.run(scenario())
+
+    assert seen == [1]
 
 
 def test_format_progress_waiting_model_shows_what_was_reported():
@@ -734,7 +808,10 @@ def test_progress_timeout_schedules_connection_recovery(tmp_path):
 
 def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
     """最终帧在旧 stream 上一直失败时，换新 stream id 再发一次，结果不能丢。"""
-    bridge = WeComBridge(make_cfg(tmp_path), None)
+    cfg = make_cfg(tmp_path)
+    bus = MessageBus()
+    bridge = WeComBridge(cfg, None, bus=bus)
+    TaskRunner(cfg, None, bus)
     bridge.SEND_FAILURES_BEFORE_RECOVER = 99
     sent = []
     first = {}
@@ -748,7 +825,7 @@ def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
                 raise RuntimeError("Reply ack error: errcode=40001, errmsg=invalid stream")
             sent.append((stream_id, content, finish))
 
-    monkeypatch.setattr(bridge_mod, "run_agent", lambda task, cfg, client, on_progress=None: "最终结果")
+    monkeypatch.setattr(runner_mod, "run_agent", lambda task, cfg, client, on_progress=None: "最终结果")
     bridge.sdk = PickySdk()
     frame = {
         "body": {"msgid": "m9", "chattype": "single", "msgtype": "text", "text": {"content": "任务"}},
@@ -756,7 +833,12 @@ def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
     }
 
     monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
-    asyncio.run(bridge._on_text(frame))
+
+    async def scenario():
+        await bridge._on_text(frame)
+        await bus.drain()
+
+    asyncio.run(scenario())
 
     finals = [item for item in sent if item[2]]
     assert finals, "最终结果必须送达"
