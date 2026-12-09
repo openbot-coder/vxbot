@@ -103,7 +103,7 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
     if not wecom.get("secret"):
         missing.append("wecom.secret")
     if missing:
-        raise SystemExit("配置文件缺少：" + "、".join(missing) + "，请补齐 config.json")
+        raise SystemExit("配置文件缺少：" + "、".join(missing) + "，请先运行 vxbot init")
 
     def section_int(section: dict, key: str, env_name: str, default: int) -> int:
         value = section.get(key)

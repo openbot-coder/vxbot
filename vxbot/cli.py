@@ -94,6 +94,7 @@ def _run_service(coro) -> None:
 USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器人长连接
 
 用法：
+  vxbot init [WORKSPACE]                交互式初始化：绑定大模型提供商与企业微信，写入 config.json
   vxbot [--workspace DIR] [--config PATH]   常驻服务（config.json 优先，否则环境变量）
   vxbot [--workspace DIR] --once "任务"      一次性执行任务
   vxbot --help                              显示本帮助
@@ -107,6 +108,13 @@ def main() -> None:
     if any(arg in ("-h", "--help") for arg in argv):
         print(USAGE)
         return
+    if argv and argv[0] == "init":
+        from .init_wizard import cmd_init
+
+        try:
+            raise SystemExit(cmd_init(argv[1:]))
+        except KeyboardInterrupt:
+            raise SystemExit("\n已取消")
     once = "--once" in argv
     argv = [arg for arg in argv if arg != "--once"]
     parser = argparse.ArgumentParser(prog="vxbot", add_help=False)

@@ -1,6 +1,7 @@
 """vxbot 的端到端与单元测试：不需要网络、不需要 Docker，全部用假 WS / 假模型客户端。"""
 
 import asyncio
+import builtins
 import inspect
 import json
 import os
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 from aibot import WSClient
 
+from vxbot import init_wizard as wizard
 from vxbot.agent import core as agent_core
 from vxbot.agent import transcript as transcript_mod
 from vxbot.cli import _run_service
@@ -757,3 +759,243 @@ def test_token_fetch_wraps_network_error(tmp_path, monkeypatch):
 
     with pytest.raises(RuntimeError, match="请求失败"):
         manager._fetch()
+
+
+# ---------------------------------------------------------------------------
+# init 向导
+# ---------------------------------------------------------------------------
+
+
+def test_choose_model():
+    models = ["fast", "gpt-4o-mini", "deepseek-chat"]
+
+    assert wizard.choose_model(models, "2") == "gpt-4o-mini"
+    assert wizard.choose_model(models, "deepseek-chat") == "deepseek-chat"
+    with pytest.raises(ValueError):
+        wizard.choose_model(models, "99")
+
+
+def test_wecom_scan_bind(monkeypatch):
+    calls = []
+    poll_responses = [
+        {"data": {"status": "init"}},
+        {"data": {"status": "waiting"}},
+        {"data": {"status": "success", "bot_info": {"botid": "wwBOT", "secret": "sec9"}}},
+    ]
+    state = {"index": 0}
+
+    def fake_http(url):
+        calls.append(url)
+        if "generate" in url:
+            return {"data": {"scode": "SC1", "auth_url": "https://work.weixin.qq.com/ai/qc/c?s=SC1"}}
+        response = poll_responses[min(state["index"], len(poll_responses) - 1)]
+        state["index"] += 1
+        return response
+
+    monkeypatch.setattr(wizard, "http_get_json", fake_http)
+    monkeypatch.setattr(wizard.time, "sleep", lambda seconds: None)
+
+    bot_id, secret = wizard.wecom_scan_bind()
+
+    assert (bot_id, secret) == ("wwBOT", "sec9")
+    assert len(calls) == 4
+
+
+def test_render_qr():
+    qr = wizard.render_qr("https://work.weixin.qq.com/ai/qc/c?s=SC1")
+
+    assert "█" in qr and len(qr) > 100
+
+
+def test_wait_admin_uses_enter_chat_event():
+    async def scenario():
+        queue = asyncio.Queue()
+        queue.put_nowait(("enter", {"from": {"userid": "admin1"}, "chattype": "single"}))
+        return await wizard._wait_admin(queue, 5)
+
+    assert asyncio.run(scenario()) == ("admin1", "admin1")
+
+
+def test_wait_code_rejects_wrong_reply():
+    async def scenario():
+        queue = asyncio.Queue()
+        sent = []
+
+        class FakeWS:
+            async def send_message(self, target, body):
+                sent.append(body["markdown"]["content"])
+
+        queue.put_nowait(
+            ("text", {"from": {"userid": "a"}, "chattype": "single", "msgtype": "text", "text": {"content": "你好"}})
+        )
+        queue.put_nowait(
+            ("text", {"from": {"userid": "a"}, "chattype": "single", "msgtype": "text", "text": {"content": "AB12CD"}})
+        )
+        await wizard._wait_code(FakeWS(), queue, "AB12CD", "a", 5)
+        return sent
+
+    assert asyncio.run(scenario()) == ["验证码不正确，请重新输入。"]
+
+
+def test_safe_send_swallows_errors():
+    class Boom:
+        async def send_message(self, target, body):
+            raise RuntimeError("Reply ack error: errcode=40008, errmsg=invalid message type")
+
+    received = []
+
+    class Fine:
+        async def send_message(self, target, body):
+            received.append(body)
+
+    async def scenario():
+        return await wizard._safe_send(Boom(), "t", "x"), await wizard._safe_send(Fine(), "t", "y")
+
+    failed, ok = asyncio.run(scenario())
+
+    assert failed is False and ok is True
+    assert received[0]["msgtype"] == "markdown"
+    assert received[0]["markdown"]["content"] == "y"
+
+
+def test_setup_session_survives_send_failure(monkeypatch):
+    sent = []
+    instances = []
+
+    class FakeWS:
+        def __init__(self, options):
+            self.handlers = {}
+            instances.append(self)
+
+        def on(self, name, handler):
+            self.handlers[name] = handler
+
+        async def connect(self):
+            self.handlers["event.enter_chat"]({"body": {"from": {"userid": "adminX"}, "chattype": "single"}})
+            return self
+
+        async def send_message(self, target, body):
+            sent.append(body)
+            if len(sent) == 1:
+                self.handlers["message.text"](
+                    {
+                        "body": {
+                            "from": {"userid": "adminX"},
+                            "chattype": "single",
+                            "msgtype": "text",
+                            "text": {"content": "AABBCC"},
+                        }
+                    }
+                )
+            raise RuntimeError("Reply ack error: errcode=40008, errmsg=invalid message type")
+
+        def disconnect(self):
+            pass
+
+        @property
+        def is_connected(self):
+            return True
+
+    asked = []
+
+    async def fake_ask(message, default="", required=False):
+        asked.append((message, default))
+        return default
+
+    monkeypatch.setattr(wizard, "WSClient", FakeWS)
+    monkeypatch.setattr(wizard, "WSClientOptions", lambda **kwargs: kwargs)
+    monkeypatch.setattr(wizard.secrets, "token_hex", lambda n: "aabbcc")
+    monkeypatch.setattr(wizard, "_ask_text_async", fake_ask)
+
+    info = asyncio.run(wizard.wecom_setup_session("wwX", "secX"))
+
+    assert info == {"admin_userid": "adminX", "allow_from": "adminX", "bot_name": "vxbot"}
+    assert len(sent) == 2 and sent[0]["msgtype"] == "markdown"
+    assert {"message.text", "event.enter_chat", "error"} <= set(instances[0].handlers)
+    assert [item[1] for item in asked] == ["vxbot", "adminX"]
+
+
+def test_ensure_connected_reports_clear_errors():
+    class RaiseWS:
+        async def connect(self):
+            raise TimeoutError("timed out during opening handshake")
+
+        def disconnect(self):
+            pass
+
+    class DownWS:
+        async def connect(self):
+            return self
+
+        def disconnect(self):
+            pass
+
+        @property
+        def is_connected(self):
+            return False
+
+    async def scenario():
+        try:
+            await wizard._ensure_connected(RaiseWS())
+        except RuntimeError as exc:
+            first = "连接企业微信长连接失败" in str(exc) and "timed out" in str(exc)
+        else:
+            first = False
+        try:
+            await wizard._ensure_connected(DownWS())
+        except RuntimeError as exc:
+            second = "多次重试后仍未连上" in str(exc)
+        else:
+            second = False
+        return first, second
+
+    assert asyncio.run(scenario()) == (True, True)
+
+
+def test_select_model_retries_after_auth_error(monkeypatch):
+    class FakeAuthError(Exception):
+        status_code = 401
+
+    calls = []
+
+    def fake_list(api_key, base_url):
+        calls.append(api_key)
+        if api_key != "good-key":
+            raise FakeAuthError("Error code: 401 - invalid API key")
+        return ["m1", "m2"]
+
+    keys = ["good-key"]
+    monkeypatch.setattr(wizard, "list_provider_models", fake_list)
+    monkeypatch.setattr(wizard, "_ask_text", lambda message, default="", secret=False, required=False: keys.pop(0))
+    monkeypatch.setattr(wizard, "_ask_select", lambda message, choices: "1")
+
+    api_key, model = wizard.select_model_interactive("bad-key", "https://api.x/v1")
+
+    assert (api_key, model) == ("good-key", "m1")
+    assert calls == ["bad-key", "good-key"]
+
+
+def test_select_model_falls_back_to_manual_input(monkeypatch):
+    def fake_list(api_key, base_url):
+        raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(wizard, "list_provider_models", fake_list)
+    monkeypatch.setattr(wizard, "_ask_text", lambda message, default="", secret=False, required=False: "fast")
+
+    assert wizard.select_model_interactive("k", None) == ("k", "fast")
+
+
+def test_ask_text_repeats_on_empty_input(monkeypatch):
+    class Boom:
+        def text(self, *args, **kwargs):
+            raise RuntimeError("no interactive prompt")
+
+        def password(self, *args, **kwargs):
+            raise RuntimeError("no interactive prompt")
+
+    answers = ["", "fast"]
+    monkeypatch.setattr(wizard, "questionary", Boom())
+    monkeypatch.setattr(builtins, "input", lambda prompt="": answers.pop(0))
+
+    assert wizard._ask_text("模型名：", required=True) == "fast"
+    assert answers == []
