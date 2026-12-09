@@ -1,7 +1,7 @@
 [project]
 name = "vxbot"
 version = "0.2.0"
-description = "OpenAI 兼容接口 + bash 工具 + 企业微信智能机器人长连接的单文件 Agent"
+description = "IM 接入 + 消息总线 + Agent 的模块化机器人：OpenAI 兼容接口 + bash 工具 + 企业微信长连接"
 readme = "README.md"
 authors = [
     { name = "openbot-coder", email = "openbot@vxquant.com" }
@@ -9,14 +9,12 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "openai>=3.66.0",
-    "qrcode>=7.4",
-    "questionary>=2.1.1",
     "rich>=15.0.0",
     "wecom-aibot-python-sdk>=1.0.2",
 ]
 
 [project.scripts]
-vxbot = "vxbot:main"
+vxbot = "vxbot.cli:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -26,9 +24,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build]
 exclude = [".ci-venv", ".venv", "dist", "*.log"]
 
-# 模块名为 vxbot.py：显式告诉 hatchling 打包哪个模块
+# 打包 vxbot 包目录（模块化布局）
 [tool.hatch.build.targets.wheel]
-only-include = ["vxbot.py"]
+packages = ["vxbot"]
 
 [tool.uv]
 # 容器镜像自带 Python；优先使用系统解释器，避免再下载管理版解释器

@@ -1,0 +1,425 @@
+"""企微桥接：官方 SDK 承载连接，这里只做消息路由、并发隔离与流式回复生命周期。"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections import deque
+from typing import Any
+
+from aibot import WSClient, WSClientOptions, generate_req_id
+from openai import OpenAI
+
+from ...agent.core import run_agent
+from ...config import Config
+from ...util import as_dict, as_list, clip, log, redact_secrets
+from .token import WeComTokenManager
+
+
+def wecom_text(body: dict) -> str:
+    """从消息回调 body 中提取用户文本（text / mixed / voice）。"""
+    body = as_dict(body)
+    msgtype = body.get("msgtype", "")
+    if msgtype == "text":
+        return str(as_dict(body.get("text")).get("content", "")).strip()
+    if msgtype == "voice":
+        return str(as_dict(body.get("voice")).get("content", "")).strip()
+    if msgtype == "mixed":
+        parts = []
+        for item in as_list(as_dict(body.get("mixed")).get("msg_item")):
+            item = as_dict(item)
+            if item.get("msgtype") == "text":
+                parts.append(str(as_dict(item.get("text")).get("content", "")))
+        return " ".join(parts).strip()
+    return ""
+
+
+def wecom_allow_match(allow: str, userid: str) -> bool:
+    """allow_from 匹配：* 表示所有人，否则支持逗号分隔的 userid 白名单。"""
+    raw = (allow or "*").strip()
+    if raw == "*":
+        return True
+    return userid in {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def wecom_truncate(text: str, limit: int = 20000) -> str:
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    return data[:limit].decode("utf-8", "ignore") + "\n... [回复已截断]"
+
+
+PROGRESS_PHASES = {
+    "waiting_model": "等待模型根据上一步结果决定下一步",
+    "running_tool": "执行命令",
+    "tool_done": "命令执行完成",
+    "empty_retry": "模型空回复，提示重试",
+}
+
+
+def format_progress(event: dict[str, Any], started: float) -> str:
+    """把 run_agent 的进度事件渲染成一条可读的企微 markdown 摘要。"""
+    event = event if isinstance(event, dict) else {}
+    phase_key = str(event.get("phase"))
+    phase = PROGRESS_PHASES.get(phase_key, "执行中")
+    turn = event.get("turn")
+    minutes = max(0.0, time.monotonic() - started) / 60
+    head = f"仍在执行中（第 {turn} 步，已 {minutes:.1f} 分钟）" if turn else f"仍在执行中（已 {minutes:.1f} 分钟）"
+    description = clip(redact_secrets(str(event.get("description") or "")), 80)
+    command = clip(redact_secrets(str(event.get("command") or "")).replace("`", "'"), 120)
+    output = clip(redact_secrets(str(event.get("output") or "")[-300:]), 300)
+    lines = [head, f"- 动作：{phase}"]
+    if phase_key == "waiting_model":
+        # 说明刚把什么交给了模型、正在等它基于什么做决定
+        if command:
+            detail = f"- 已回报：`{command}`"
+            if description:
+                detail += f"（{description}）"
+            lines.append(detail)
+        if output:
+            lines.append(f"- 回报内容：{output}")
+        if not command:
+            lines.append("- 已提交任务，等待模型给出第一步")
+    else:
+        if description:
+            lines.append(f"- 说明：{description}")
+        if command:
+            lines.append(f"- 命令：`{command}`")
+        if output:
+            lines.append(f"- 最近输出：{output}")
+    return "\n".join(lines)[:1500]
+
+
+class StreamSession:
+    """一次任务的流式消息会话：单个 stream id 到期前收口换新，任务时长不再被它限制。"""
+
+    def __init__(self, frame, stream_id: str, opened_at: float):
+        self.frame = frame
+        self.stream_id = stream_id
+        self.opened_at = opened_at
+        self.switches = 0
+        # 进度状态挂在会话上，会话之间并发执行时不会串台
+        self.progress_task: asyncio.Task | None = None
+        self.pending_progress = ""
+        self.last_progress_at = 0.0
+
+
+class WeComBridge:
+    """用官方 wecom-aibot-python-sdk 承载连接；这里只做消息路由、并发隔离与流式回复生命周期。"""
+
+    STREAM_REFRESH_INTERVAL = 8
+    STREAM_TTL = 510
+    PROGRESS_MIN_INTERVAL = 5.0
+    # SDK 只在「已发出、等回执」阶段有 5s 超时；一旦底层 ws.send 卡住（半开连接、代理不断），
+    # 所有后续回复都会排在队尾永远不返回，表现为「进度停更、最终结果永远不来」。
+    # 因此每条发送都自己加一层硬超时，超时即视为连接假死并重建。
+    SEND_TIMEOUT = 20.0
+    SEND_FAILURES_BEFORE_RECOVER = 2
+    RECONNECT_TIMEOUT = 30.0
+
+    def __init__(self, cfg: Config, client: OpenAI):
+        self.cfg = cfg
+        self.client = client
+        self.sdk = WSClient(
+            WSClientOptions(
+                bot_id=cfg.wecom_bot_id,
+                secret=cfg.wecom_secret,
+                reconnect_interval=max(1, cfg.wecom_reconnect_delay) * 1000,
+                max_reconnect_attempts=-1,
+                heartbeat_interval=max(5, cfg.wecom_heartbeat) * 1000,
+                ws_url=cfg.wecom_ws_url,
+            )
+        )
+        self.token_manager = WeComTokenManager(cfg.wecom_bot_id, cfg.wecom_secret, cfg.state_dir / "wecom_token.json")
+        self.semaphore = asyncio.Semaphore(max(1, cfg.wecom_max_concurrency))
+        self.chat_locks: dict[str, asyncio.Lock] = {}
+        self.seen: deque[str] = deque(maxlen=2000)
+        self._send_failures = 0
+        self._recover_task: asyncio.Task | None = None
+        self._register()
+
+    def _now(self) -> float:
+        """单一时钟入口，测试里可替换为可控时钟。"""
+        return time.monotonic()
+
+    def _register(self) -> None:
+        events: dict[str, Any] = {
+            "message.text": self._on_text,
+            "message.mixed": self._on_text,
+            "message.voice": self._on_text,
+            "event.enter_chat": self._on_enter,
+            "event.disconnected_event": self._on_kicked,
+            "connected": self._on_connected,
+            "authenticated": self._on_authenticated,
+            "disconnected": self._on_disconnected,
+            "reconnecting": self._on_reconnecting,
+            "error": self._on_error,
+        }
+        for event, handler in events.items():
+            self.sdk.on(event, handler)
+
+    async def run(self) -> None:
+        try:
+            await self.token_manager.get()
+            log("WeCom OpenAPI Token 已就绪（带缓存与过期刷新）")
+        except Exception as exc:
+            log(f"WeCom Token 预热失败（不影响长连接）：{exc}")
+        log(f"WeCom 长连接启动：{self.cfg.wecom_ws_url}")
+        await self.sdk.connect()
+        cancelled = False
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled = True
+        try:
+            self.sdk.disconnect()
+        except Exception as exc:
+            log(f"WeCom 断开异常：{type(exc).__name__}: {exc}")
+        if cancelled:
+            raise asyncio.CancelledError()
+
+    async def _wait_connected(self, timeout: float = 60.0) -> bool:
+        """等待长连接恢复（SDK 自动重连期间），超时返回 False。"""
+        deadline = time.monotonic() + timeout
+        while True:
+            if self.sdk.is_connected:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(1)
+
+    async def _reply(self, frame, content: str, stream_id: str, finish: bool = False, retry: int = 0) -> bool:
+        """发送流式回复；断线/假死时等待重连后重试 retry 次（主要用于最终结果）。"""
+        text = wecom_truncate(content or "任务已结束，但没有输出。")
+        attempts = retry + 1
+        for attempt in range(attempts):
+            try:
+                await self._send_stream(frame, stream_id, text, finish)
+                self._send_failures = 0
+                return True
+            except TimeoutError:
+                log(f"WeCom 发送超时（{self.SEND_TIMEOUT:.0f}s 内未回执），连接可能已假死")
+                await self._recover_connection()
+            except Exception as exc:
+                log(f"WeCom 回复失败：{type(exc).__name__}: {exc}")
+                await self._recover_connection()
+            if attempt + 1 >= attempts:
+                return False
+            if not self.sdk.is_connected:
+                log("WeCom 长连接断开，等待自动重连后重发…")
+                if not await self._wait_connected(60.0):
+                    log("WeCom 长连接 60 秒内未恢复，放弃本次发送")
+                    return False
+            await asyncio.sleep(2.0)
+        return False
+
+    async def _send_stream(self, frame, stream_id: str, content: str, finish: bool) -> None:
+        """单次发送加硬超时：SDK 内部队列卡住时不会把调用方一起拖死。"""
+        await asyncio.wait_for(
+            self.sdk.reply_stream(frame, stream_id, content, finish=finish),
+            timeout=self.SEND_TIMEOUT,
+        )
+
+    async def _recover_connection(self) -> None:
+        """连续发送无响应时重建长连接，修掉半开连接导致的永久静默。"""
+        task = self._recover_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            return
+        self._send_failures += 1
+        if self._send_failures < self.SEND_FAILURES_BEFORE_RECOVER:
+            return
+        self._send_failures = 0
+        log("WeCom 长连接连续发送无响应，判定连接假死，正在重建…")
+        try:
+            self.sdk.disconnect()
+        except Exception as exc:
+            log(f"WeCom 断开异常：{type(exc).__name__}: {exc}")
+        await asyncio.sleep(1.0)
+        try:
+            await asyncio.wait_for(self.sdk.connect(), timeout=self.RECONNECT_TIMEOUT)
+            log("WeCom 长连接已重建")
+        except Exception as exc:
+            log(f"WeCom 长连接重建失败：{type(exc).__name__}: {exc}")
+
+    def _note_send_failure(self) -> None:
+        """进度发送失败时只安排一次后台重建，避免被进度任务收尾时取消。"""
+        task = self._recover_task
+        if task is not None and not task.done():
+            return
+        self._recover_task = asyncio.create_task(self._recover_connection())
+
+    async def _close_stream(self, session: StreamSession) -> None:
+        """stream id 到期前用一条 finish=True 的短消息收口，避免服务端直接作废。"""
+        minutes = max(0.0, self._now() - session.opened_at) / 60
+        try:
+            await asyncio.wait_for(
+                self.sdk.reply_stream(
+                    session.frame,
+                    session.stream_id,
+                    f"…（已执行 {minutes:.0f} 分钟，任务仍在继续，下面换用新的消息继续输出）",
+                    finish=True,
+                ),
+                timeout=10,
+            )
+        except Exception as exc:
+            log(f"WeCom stream 收口失败（继续切换）：{type(exc).__name__}: {exc}")
+
+    async def _rotate_if_due(self, session: StreamSession) -> bool:
+        """距上次开流超过 STREAM_TTL 时收口旧 id 并换新 id。"""
+        if self._now() - session.opened_at < self.STREAM_TTL:
+            return False
+        await self._close_stream(session)
+        session.stream_id = generate_req_id("stream")
+        session.opened_at = self._now()
+        session.switches += 1
+        log(f"[harness] WeCom stream 已切换第 {session.switches} 次，继续推送进度")
+        return True
+
+    def _progress(self, session: StreamSession, text: str) -> None:
+        """非阻塞进度刷新：上一条未回执时只留最新文案，回执后立刻补发，不丢更新。"""
+        session.pending_progress = wecom_truncate(text)
+        task = session.progress_task
+        if task is not None and not task.done():
+            log("[harness] WeCom 进度已合并（上一条回执未完成）")
+            return
+        if self._now() - session.last_progress_at < self.PROGRESS_MIN_INTERVAL:
+            return
+        self._start_progress_send(session)
+
+    def _start_progress_send(self, session: StreamSession) -> None:
+        text, session.pending_progress = session.pending_progress, ""
+        if not text:
+            return
+        session.last_progress_at = self._now()
+
+        async def _send() -> None:
+            try:
+                await self._send_stream(session.frame, session.stream_id, text, finish=False)
+            except TimeoutError:
+                log(f"WeCom 进度发送超时（{self.SEND_TIMEOUT:.0f}s 内未回执）")
+                self._note_send_failure()
+                raise
+
+        session.progress_task = asyncio.create_task(_send())
+        session.progress_task.add_done_callback(lambda task: self._on_progress_done(task, session))
+
+    def _on_progress_done(self, task: asyncio.Task, session: StreamSession) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log(f"WeCom 进度刷新失败：{type(exc).__name__}: {exc}")
+        if session.pending_progress:
+            self._start_progress_send(session)
+
+    def _task_timed_out(self, started: float) -> bool:
+        limit = float(getattr(self.cfg, "wecom_task_timeout", 0) or 0)
+        return bool(limit) and self._now() - started >= limit
+
+    async def _drain_progress(self, session: StreamSession) -> None:
+        """收尾前把在途的进度发送等完，避免 finish=True 之后又冒出 finish=False。"""
+        session.pending_progress = ""
+        task = session.progress_task
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(task, timeout=5)
+            except Exception:
+                task.cancel()
+        session.progress_task = None
+
+    async def _run_with_refresh(self, session: StreamSession, task: str, progress: dict) -> str:
+        def on_progress(event: dict[str, Any]) -> None:
+            progress["event"] = event
+
+        started = self._now()
+        agent_task = asyncio.create_task(asyncio.to_thread(run_agent, task, self.cfg, self.client, on_progress))
+        try:
+            while True:
+                done, _ = await asyncio.wait({agent_task}, timeout=self.STREAM_REFRESH_INTERVAL)
+                if done:
+                    try:
+                        return str(agent_task.result())
+                    except Exception as exc:
+                        return f"任务执行异常：{type(exc).__name__}: {exc}"
+                if self._task_timed_out(started):
+                    agent_task.cancel()
+                    return "任务超过最长执行时间，已终止。"
+                await self._rotate_if_due(session)
+                self._progress(session, format_progress(progress.get("event") or {}, started))
+        except asyncio.CancelledError:
+            agent_task.cancel()
+            raise
+
+    async def _on_text(self, frame) -> None:
+        try:
+            body = as_dict(frame.get("body"))
+            msgid = str(body.get("msgid") or "")
+            if msgid and msgid in self.seen:
+                return
+            if msgid:
+                self.seen.append(msgid)
+            text = wecom_text(body)
+            session = StreamSession(frame, generate_req_id("stream"), self._now())
+            if not text:
+                await self._reply(frame, "目前只支持文本任务，请发送文字消息。", session.stream_id, True)
+                return
+            chat = str(body.get("chatid") or body.get("chattype") or "single")
+            chattype = str(body.get("chattype") or "single")
+            user = str(as_dict(body.get("from")).get("userid") or "unknown")
+            if not wecom_allow_match(self.cfg.wecom_allow_from, user):
+                log(f"WeCom 拒绝未授权用户：user={user}, msgid={msgid}")
+                await self._reply(frame, "抱歉，您没有使用该机器人的权限。", session.stream_id, True)
+                return
+            task = (
+                f"以下是企业微信 {chattype} 会话（{chat}）中用户 {user} 发来的任务，"
+                f"请执行并把结果作为回复内容：\n\n{text}"
+            )
+            if not await self._reply(frame, "已收到任务，正在执行…", session.stream_id):
+                return
+            lock = self.chat_locks.setdefault(chat, asyncio.Lock())
+            async with self.semaphore, lock:
+                result = await self._run_with_refresh(session, task, {})
+            await self._drain_progress(session)
+            await self._rotate_if_due(session)
+            if not await self._reply(frame, result, session.stream_id, True, retry=3):
+                # 旧 stream 可能已被服务端作废：换一个新 id 再发一次，保证结果至少落在一个气泡里
+                session.stream_id = generate_req_id("stream")
+                if not await self._reply(frame, result, session.stream_id, True, retry=1):
+                    log("WeCom 最终结果发送失败（换新 stream 后仍未送达），用户可能只看到执行中提示")
+            log(f"WeCom 任务完成：chat={chat}, msgid={msgid}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log(f"WeCom 回调异常：{type(exc).__name__}: {exc}")
+
+    async def _on_enter(self, frame) -> None:
+        try:
+            name = self.cfg.wecom_bot_name or "vxbot"
+            await self.sdk.reply_welcome(
+                frame,
+                {"msgtype": "text", "text": {"content": f"您好！我是{name}，请直接发送任务，我会执行后回复结果。"}},
+            )
+        except Exception as exc:
+            log(f"WeCom 欢迎语失败：{type(exc).__name__}: {exc}")
+
+    async def _on_kicked(self, frame) -> None:
+        log("WeCom 收到 disconnected_event：另一个实例接管了本机器人，本实例停止重连")
+        try:
+            self.sdk.disconnect()
+        except Exception as exc:
+            log(f"WeCom 停止重连失败：{type(exc).__name__}: {exc}")
+
+    async def _on_connected(self) -> None:
+        log("WeCom WebSocket 已连接")
+
+    async def _on_authenticated(self) -> None:
+        log("WeCom 订阅认证成功")
+
+    async def _on_disconnected(self, reason: str = "") -> None:
+        log(f"WeCom 连接断开：{reason}")
+
+    async def _on_reconnecting(self, attempt: int) -> None:
+        log(f"WeCom 正在重连（第 {attempt} 次）")
+
+    async def _on_error(self, error: Exception) -> None:
+        log(f"WeCom 错误：{type(error).__name__}: {error}")

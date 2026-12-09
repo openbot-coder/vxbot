@@ -1,7 +1,6 @@
 """vxbot 的端到端与单元测试：不需要网络、不需要 Docker，全部用假 WS / 假模型客户端。"""
 
 import asyncio
-import builtins
 import inspect
 import json
 import os
@@ -13,7 +12,14 @@ from types import SimpleNamespace
 import pytest
 from aibot import WSClient
 
-import vxbot
+from vxbot.agent import core as agent_core
+from vxbot.agent import transcript as transcript_mod
+from vxbot.cli import _run_service
+from vxbot.cli import main as cli_main
+from vxbot.config import config_from_config_json, load_config, read_config_json, write_config_json
+from vxbot.im.wecom import bridge as bridge_mod
+from vxbot.im.wecom import token as token_mod
+from vxbot.im.wecom.bridge import StreamSession, WeComBridge, format_progress, wecom_allow_match
 
 _REAL_SLEEP = asyncio.sleep
 
@@ -98,7 +104,7 @@ def test_function_calling_flow(tmp_path):
         ]
     )
 
-    result = vxbot.run_agent("测试任务", make_cfg(tmp_path), client, on_progress=progress.append)
+    result = agent_core.run_agent("测试任务", make_cfg(tmp_path), client, on_progress=progress.append)
 
     assert result == "已完成：打印了 hello"
     first = client.completions.calls[0]
@@ -124,10 +130,10 @@ def test_function_calling_flow(tmp_path):
 
 
 def test_parse_tool_args():
-    args, error = vxbot.parse_tool_args({"function": {"arguments": "{}"}})
+    args, error = agent_core.parse_tool_args({"function": {"arguments": "{}"}})
     assert error and not args
 
-    args, error = vxbot.parse_tool_args(
+    args, error = agent_core.parse_tool_args(
         {"function": {"arguments": json.dumps({"command": "echo hi", "description": "说明"})}}
     )
     assert not error and args["command"] == "echo hi"
@@ -135,10 +141,10 @@ def test_parse_tool_args():
 
 def test_repair_tool_pairs_and_valid_messages():
     messages = [{"role": "assistant", "content": "", "tool_calls": [{"id": "orphan"}]}]
-    vxbot.repair_tool_pairs(messages)
+    transcript_mod.repair_tool_pairs(messages)
     assert messages[1]["role"] == "tool" and messages[1]["tool_call_id"] == "orphan"
 
-    assert vxbot.valid_messages(
+    assert transcript_mod.valid_messages(
         [
             {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}]},
             {"role": "tool", "tool_call_id": "a", "content": "x"},
@@ -151,11 +157,11 @@ def test_message_content_parts_are_joined():
         "role": "assistant",
         "content": [{"type": "text", "text": "a"}, {"text": {"content": "b"}}],
     }
-    assert vxbot.message_to_dict(message)["content"] == "ab"
+    assert agent_core.message_to_dict(message)["content"] == "ab"
 
 
 def test_transcript_edit_is_adopted_before_save(tmp_path):
-    transcript = vxbot.Transcript(tmp_path, "编辑测试")
+    transcript = transcript_mod.Transcript(tmp_path, "编辑测试")
     transcript.save(
         [
             {"role": "system", "content": "S"},
@@ -186,7 +192,7 @@ def test_transcript_edit_is_adopted_before_save(tmp_path):
         ]
     )
 
-    result = vxbot.run_agent("编辑测试", make_cfg(tmp_path), client)
+    result = agent_core.run_agent("编辑测试", make_cfg(tmp_path), client)
 
     assert result == "完成"
     second = client.completions.calls[1]["messages"]
@@ -198,17 +204,17 @@ def test_transcript_edit_is_adopted_before_save(tmp_path):
 def test_empty_reply_nudges_then_recovers(tmp_path):
     client = FakeClient([reply("", finish_reason="length"), reply("好的")])
 
-    assert vxbot.run_agent("空回复恢复", make_cfg(tmp_path), client) == "好的"
+    assert agent_core.run_agent("空回复恢复", make_cfg(tmp_path), client) == "好的"
     assert any("不要留空" in (m.get("content") or "") for m in client.completions.calls[1]["messages"])
 
 
 def test_empty_reply_limit_returns_diagnostic(tmp_path):
     client = FakeClient([reply("  ", finish_reason="length")])
 
-    result = vxbot.run_agent("空回复终止", make_cfg(tmp_path), client)
+    result = agent_core.run_agent("空回复终止", make_cfg(tmp_path), client)
 
     assert "3 轮空回复" in result and "finish_reason=length" in result
-    assert len(client.completions.calls) == vxbot.EMPTY_LIMIT
+    assert len(client.completions.calls) == agent_core.EMPTY_LIMIT
 
 
 def test_prune_keeps_tool_pairs():
@@ -225,7 +231,7 @@ def test_prune_keeps_tool_pairs():
         {"role": "user", "content": "[harness] turn 1"},
     ]
 
-    vxbot.prune_messages(messages, 600)
+    transcript_mod.prune_messages(messages, 600)
 
     seen = set()
     for message in messages:
@@ -254,7 +260,7 @@ def test_load_config_defaults(monkeypatch):
     ):
         monkeypatch.setenv(name, "")
 
-    cfg = vxbot.load_config()
+    cfg = load_config()
 
     assert cfg.model == "gpt-4o-mini"
     assert cfg.temperature == 0
@@ -268,24 +274,15 @@ def test_load_config_requires_api_key(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
     with pytest.raises(SystemExit, match="OPENAI_API_KEY"):
-        vxbot.load_config()
+        load_config()
 
 
 def test_config_json_roundtrip(tmp_path):
     path = tmp_path / "config.json"
-    vxbot.write_config_json(path, {"provider": {"provider_name": "p"}})
+    write_config_json(path, {"provider": {"provider_name": "p"}})
 
-    assert vxbot.read_config_json(path) == {"provider": {"provider_name": "p"}}
-    assert vxbot.read_config_json(tmp_path / "nope.json") == {}
-
-
-def test_choose_model():
-    models = ["fast", "gpt-4o-mini", "deepseek-chat"]
-
-    assert vxbot.choose_model(models, "2") == "gpt-4o-mini"
-    assert vxbot.choose_model(models, "deepseek-chat") == "deepseek-chat"
-    with pytest.raises(ValueError):
-        vxbot.choose_model(models, "99")
+    assert read_config_json(path) == {"provider": {"provider_name": "p"}}
+    assert read_config_json(tmp_path / "nope.json") == {}
 
 
 def test_config_from_config_json(tmp_path):
@@ -301,7 +298,7 @@ def test_config_from_config_json(tmp_path):
         "agent": {"max_steps": 1000, "temperature": 0.2},
     }
 
-    cfg = vxbot.config_from_config_json(data, workspace)
+    cfg = config_from_config_json(data, workspace)
 
     assert cfg.model == "fast" and cfg.api_key == "sk-x"
     assert cfg.wecom_bot_id == "ww1" and cfg.wecom_bot_name == "小助"
@@ -310,19 +307,19 @@ def test_config_from_config_json(tmp_path):
     assert cfg.workdir == str(workspace) and cfg.state_dir == workspace / ".vxbot"
 
     data["wecom"].pop("allow_from")
-    assert vxbot.config_from_config_json(data, workspace).wecom_allow_from == "*"
+    assert config_from_config_json(data, workspace).wecom_allow_from == "*"
 
     with pytest.raises(SystemExit) as excinfo:
-        vxbot.config_from_config_json({"provider": {"api_key": "x"}}, workspace)
+        config_from_config_json({"provider": {"api_key": "x"}}, workspace)
     message = str(excinfo.value)
     assert "provider.model" in message and "wecom.bot_id" in message
 
 
 def test_allow_from_matching():
-    assert vxbot.wecom_allow_match("*", "anyone")
-    assert vxbot.wecom_allow_match("", "anyone")
-    assert vxbot.wecom_allow_match("u1,u2", "u1")
-    assert not vxbot.wecom_allow_match("u1,u2", "u3")
+    assert wecom_allow_match("*", "anyone")
+    assert wecom_allow_match("", "anyone")
+    assert wecom_allow_match("u1,u2", "u1")
+    assert not wecom_allow_match("u1,u2", "u3")
 
 
 # ---------------------------------------------------------------------------
@@ -331,7 +328,7 @@ def test_allow_from_matching():
 
 
 def test_bridge_builds_official_sdk_client(tmp_path):
-    bridge = vxbot.WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path), None)
 
     assert isinstance(bridge.sdk, WSClient)
     options = bridge.sdk._options
@@ -368,9 +365,9 @@ def test_sdk_reply_signatures():
 
 
 def test_progress_merges_until_previous_ack(tmp_path):
-    bridge = vxbot.WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path), None)
     bridge.PROGRESS_MIN_INTERVAL = 0.0
-    session = vxbot.StreamSession({"headers": {"req_id": "r"}}, "stream_1", 0.0)
+    session = StreamSession({"headers": {"req_id": "r"}}, "stream_1", 0.0)
     sent = []
     gate = asyncio.Event()
 
@@ -393,10 +390,10 @@ def test_progress_merges_until_previous_ack(tmp_path):
 
 
 def test_stream_rotation_closes_old_id_and_renews(tmp_path):
-    bridge = vxbot.WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path), None)
     clock = {"now": 100.0}
     bridge._now = lambda: clock["now"]
-    session = vxbot.StreamSession({"headers": {"req_id": "r"}}, "stream_1", clock["now"])
+    session = StreamSession({"headers": {"req_id": "r"}}, "stream_1", clock["now"])
     sent = []
 
     async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
@@ -422,7 +419,7 @@ def test_stream_rotation_closes_old_id_and_renews(tmp_path):
 
 
 def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
-    bridge = vxbot.WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path), None)
     bridge.STREAM_REFRESH_INTERVAL = 0.02
     bridge.STREAM_TTL = 0.02
     bridge.PROGRESS_MIN_INTERVAL = 0.0
@@ -437,7 +434,7 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
         time.sleep(0.15)
         return "任务完成"
 
-    monkeypatch.setattr(vxbot, "run_agent", fake_agent)
+    monkeypatch.setattr(bridge_mod, "run_agent", fake_agent)
     bridge.sdk.reply_stream = fake_reply_stream
     frame = {
         "body": {"msgid": "m1", "chattype": "single", "msgtype": "text", "text": {"content": "做个长任务"}},
@@ -456,7 +453,7 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
 
 
 def test_task_timeout_is_optional(tmp_path):
-    bridge = vxbot.WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path), None)
     assert bridge._task_timed_out(0.0) is False
 
     bridge.cfg = make_cfg(tmp_path, wecom_task_timeout=60)
@@ -467,7 +464,7 @@ def test_task_timeout_is_optional(tmp_path):
 
 def test_format_progress_waiting_model_shows_what_was_reported():
     started = time.monotonic()
-    first = vxbot.format_progress({"phase": "waiting_model", "turn": 1}, started)
+    first = format_progress({"phase": "waiting_model", "turn": 1}, started)
     assert "已提交任务，等待模型给出第一步" in first
 
     event = {
@@ -477,7 +474,7 @@ def test_format_progress_waiting_model_shows_what_was_reported():
         "command": "git log --oneline -3",
         "output": "d704e98 新增 CI",
     }
-    text = vxbot.format_progress(event, started)
+    text = format_progress(event, started)
     assert "已回报：`git log --oneline -3`（检查 CI 日志）" in text
     assert "回报内容：d704e98 新增 CI" in text
     assert "等待模型根据上一步结果决定下一步" in text
@@ -492,7 +489,7 @@ def test_format_progress_renders_and_redacts():
         "output": "line1\nline2 " + "y" * 100,
     }
 
-    text = vxbot.format_progress(event, time.monotonic())
+    text = format_progress(event, time.monotonic())
 
     assert "仍在执行中（第 3 步" in text
     assert "命令执行完成" in text
@@ -503,7 +500,7 @@ def test_format_progress_renders_and_redacts():
 
 
 def test_reply_retries_after_reconnect(tmp_path):
-    bridge = vxbot.WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path), None)
     calls = []
 
     class FakeSdk:
@@ -540,7 +537,7 @@ def test_reply_retries_after_reconnect(tmp_path):
 
 def test_reply_timeout_never_hangs(tmp_path):
     """SDK 发送卡住（半开连接）时必须靠自己的超时返回，不能把整个回复流程拖死。"""
-    bridge = vxbot.WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path), None)
     bridge.SEND_TIMEOUT = 0.05
     bridge.SEND_FAILURES_BEFORE_RECOVER = 99  # 本用例只验证超时返回
     calls = []
@@ -569,7 +566,7 @@ def test_reply_timeout_never_hangs(tmp_path):
 
 
 def test_progress_timeout_schedules_connection_recovery(tmp_path):
-    bridge = vxbot.WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path), None)
     bridge.SEND_TIMEOUT = 0.05
     bridge.PROGRESS_MIN_INTERVAL = 0.0
     bridge.SEND_FAILURES_BEFORE_RECOVER = 1
@@ -584,7 +581,7 @@ def test_progress_timeout_schedules_connection_recovery(tmp_path):
     bridge.sdk.reply_stream = hanging
     bridge.sdk.disconnect = lambda: calls.append("disconnect")
     bridge.sdk.connect = fake_connect
-    session = vxbot.StreamSession({"headers": {"req_id": "r"}}, "stream_1", 0.0)
+    session = StreamSession({"headers": {"req_id": "r"}}, "stream_1", 0.0)
 
     async def scenario():
         bridge._progress(session, "进度")
@@ -600,7 +597,7 @@ def test_progress_timeout_schedules_connection_recovery(tmp_path):
 
 def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
     """最终帧在旧 stream 上一直失败时，换新 stream id 再发一次，结果不能丢。"""
-    bridge = vxbot.WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path), None)
     bridge.SEND_FAILURES_BEFORE_RECOVER = 99
     sent = []
     first = {}
@@ -614,14 +611,14 @@ def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
                 raise RuntimeError("Reply ack error: errcode=40001, errmsg=invalid stream")
             sent.append((stream_id, content, finish))
 
-    monkeypatch.setattr(vxbot, "run_agent", lambda task, cfg, client, on_progress=None: "最终结果")
+    monkeypatch.setattr(bridge_mod, "run_agent", lambda task, cfg, client, on_progress=None: "最终结果")
     bridge.sdk = PickySdk()
     frame = {
         "body": {"msgid": "m9", "chattype": "single", "msgtype": "text", "text": {"content": "任务"}},
         "headers": {"req_id": "r"},
     }
 
-    monkeypatch.setattr(vxbot.asyncio, "sleep", _fast_sleep)
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
     asyncio.run(bridge._on_text(frame))
 
     finals = [item for item in sent if item[2]]
@@ -630,250 +627,24 @@ def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
     assert finals[-1][0] != first["id"], "旧 stream 作废后应换新 id"
 
 
-def test_wecom_scan_bind(monkeypatch):
-    calls = []
-    poll_responses = [
-        {"data": {"status": "init"}},
-        {"data": {"status": "waiting"}},
-        {"data": {"status": "success", "bot_info": {"botid": "wwBOT", "secret": "sec9"}}},
-    ]
-    state = {"index": 0}
-
-    def fake_http(url):
-        calls.append(url)
-        if "generate" in url:
-            return {"data": {"scode": "SC1", "auth_url": "https://work.weixin.qq.com/ai/qc/c?s=SC1"}}
-        response = poll_responses[min(state["index"], len(poll_responses) - 1)]
-        state["index"] += 1
-        return response
-
-    monkeypatch.setattr(vxbot, "http_get_json", fake_http)
-    monkeypatch.setattr(vxbot.time, "sleep", lambda seconds: None)
-
-    bot_id, secret = vxbot.wecom_scan_bind()
-
-    assert (bot_id, secret) == ("wwBOT", "sec9")
-    assert len(calls) == 4
-
-
-def test_render_qr():
-    qr = vxbot.render_qr("https://work.weixin.qq.com/ai/qc/c?s=SC1")
-
-    assert "█" in qr and len(qr) > 100
-
-
-def test_wait_admin_uses_enter_chat_event():
-    async def scenario():
-        queue = asyncio.Queue()
-        queue.put_nowait(("enter", {"from": {"userid": "admin1"}, "chattype": "single"}))
-        return await vxbot._wait_admin(queue, 5)
-
-    assert asyncio.run(scenario()) == ("admin1", "admin1")
-
-
-def test_wait_code_rejects_wrong_reply():
-    async def scenario():
-        queue = asyncio.Queue()
-        sent = []
-
-        class FakeWS:
-            async def send_message(self, target, body):
-                sent.append(body["markdown"]["content"])
-
-        queue.put_nowait(
-            ("text", {"from": {"userid": "a"}, "chattype": "single", "msgtype": "text", "text": {"content": "你好"}})
-        )
-        queue.put_nowait(
-            ("text", {"from": {"userid": "a"}, "chattype": "single", "msgtype": "text", "text": {"content": "AB12CD"}})
-        )
-        await vxbot._wait_code(FakeWS(), queue, "AB12CD", "a", 5)
-        return sent
-
-    assert asyncio.run(scenario()) == ["验证码不正确，请重新输入。"]
-
-
-def test_safe_send_swallows_errors():
-    class Boom:
-        async def send_message(self, target, body):
-            raise RuntimeError("Reply ack error: errcode=40008, errmsg=invalid message type")
-
-    received = []
-
-    class Fine:
-        async def send_message(self, target, body):
-            received.append(body)
-
-    async def scenario():
-        return await vxbot._safe_send(Boom(), "t", "x"), await vxbot._safe_send(Fine(), "t", "y")
-
-    failed, ok = asyncio.run(scenario())
-
-    assert failed is False and ok is True
-    assert received[0]["msgtype"] == "markdown"
-    assert received[0]["markdown"]["content"] == "y"
-
-
-def test_setup_session_survives_send_failure(monkeypatch):
-    sent = []
-    instances = []
-
-    class FakeWS:
-        def __init__(self, options):
-            self.handlers = {}
-            instances.append(self)
-
-        def on(self, name, handler):
-            self.handlers[name] = handler
-
-        async def connect(self):
-            self.handlers["event.enter_chat"]({"body": {"from": {"userid": "adminX"}, "chattype": "single"}})
-            return self
-
-        async def send_message(self, target, body):
-            sent.append(body)
-            if len(sent) == 1:
-                self.handlers["message.text"](
-                    {
-                        "body": {
-                            "from": {"userid": "adminX"},
-                            "chattype": "single",
-                            "msgtype": "text",
-                            "text": {"content": "AABBCC"},
-                        }
-                    }
-                )
-            raise RuntimeError("Reply ack error: errcode=40008, errmsg=invalid message type")
-
-        def disconnect(self):
-            pass
-
-        @property
-        def is_connected(self):
-            return True
-
-    asked = []
-
-    async def fake_ask(message, default="", required=False):
-        asked.append((message, default))
-        return default
-
-    monkeypatch.setattr(vxbot, "WSClient", FakeWS)
-    monkeypatch.setattr(vxbot, "WSClientOptions", lambda **kwargs: kwargs)
-    monkeypatch.setattr(vxbot.secrets, "token_hex", lambda n: "aabbcc")
-    monkeypatch.setattr(vxbot, "_ask_text_async", fake_ask)
-
-    info = asyncio.run(vxbot.wecom_setup_session("wwX", "secX"))
-
-    assert info == {"admin_userid": "adminX", "allow_from": "adminX", "bot_name": "vxbot"}
-    assert len(sent) == 2 and sent[0]["msgtype"] == "markdown"
-    assert {"message.text", "event.enter_chat", "error"} <= set(instances[0].handlers)
-    assert [item[1] for item in asked] == ["vxbot", "adminX"]
-
-
-def test_ensure_connected_reports_clear_errors():
-    class RaiseWS:
-        async def connect(self):
-            raise TimeoutError("timed out during opening handshake")
-
-        def disconnect(self):
-            pass
-
-    class DownWS:
-        async def connect(self):
-            return self
-
-        def disconnect(self):
-            pass
-
-        @property
-        def is_connected(self):
-            return False
-
-    async def scenario():
-        try:
-            await vxbot._ensure_connected(RaiseWS())
-        except RuntimeError as exc:
-            first = "连接企业微信长连接失败" in str(exc) and "timed out" in str(exc)
-        else:
-            first = False
-        try:
-            await vxbot._ensure_connected(DownWS())
-        except RuntimeError as exc:
-            second = "多次重试后仍未连上" in str(exc)
-        else:
-            second = False
-        return first, second
-
-    assert asyncio.run(scenario()) == (True, True)
-
-
 # ---------------------------------------------------------------------------
-# CLI 交互
+# CLI
 # ---------------------------------------------------------------------------
-
-
-def test_select_model_retries_after_auth_error(monkeypatch):
-    class FakeAuthError(Exception):
-        status_code = 401
-
-    calls = []
-
-    def fake_list(api_key, base_url):
-        calls.append(api_key)
-        if api_key != "good-key":
-            raise FakeAuthError("Error code: 401 - invalid API key")
-        return ["m1", "m2"]
-
-    keys = ["good-key"]
-    monkeypatch.setattr(vxbot, "list_provider_models", fake_list)
-    monkeypatch.setattr(vxbot, "_ask_text", lambda message, default="", secret=False, required=False: keys.pop(0))
-    monkeypatch.setattr(vxbot, "_ask_select", lambda message, choices: "1")
-
-    api_key, model = vxbot.select_model_interactive("bad-key", "https://api.x/v1")
-
-    assert (api_key, model) == ("good-key", "m1")
-    assert calls == ["bad-key", "good-key"]
-
-
-def test_select_model_falls_back_to_manual_input(monkeypatch):
-    def fake_list(api_key, base_url):
-        raise ConnectionError("connection refused")
-
-    monkeypatch.setattr(vxbot, "list_provider_models", fake_list)
-    monkeypatch.setattr(vxbot, "_ask_text", lambda message, default="", secret=False, required=False: "fast")
-
-    assert vxbot.select_model_interactive("k", None) == ("k", "fast")
-
-
-def test_ask_text_repeats_on_empty_input(monkeypatch):
-    class Boom:
-        def text(self, *args, **kwargs):
-            raise RuntimeError("no interactive prompt")
-
-        def password(self, *args, **kwargs):
-            raise RuntimeError("no interactive prompt")
-
-    answers = ["", "fast"]
-    monkeypatch.setattr(vxbot, "questionary", Boom())
-    monkeypatch.setattr(builtins, "input", lambda prompt="": answers.pop(0))
-
-    assert vxbot._ask_text("模型名：", required=True) == "fast"
-    assert answers == []
 
 
 def test_help_does_not_require_env(monkeypatch, capsys):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setattr(sys, "argv", ["vxbot", "--help"])
 
-    vxbot.main()
+    cli_main()
 
     output = capsys.readouterr().out
-    assert "用法" in output and "vxbot serve" in output
+    assert "用法" in output and "--once" in output
 
 
 def test_run_service_exits_on_first_sigint(monkeypatch):
     events = []
-    monkeypatch.setattr(vxbot.os, "_exit", lambda code: events.append(("exit", code)))
+    monkeypatch.setattr(os, "_exit", lambda code: events.append(("exit", code)))
 
     # 不依赖真实 OS 信号：线程里 raise_signal 在 Linux 上不会中断主线程，CI 会永久挂住。
     # 直接在主线程往事件循环注入 KeyboardInterrupt，覆盖相同的清理路径。
@@ -887,7 +658,7 @@ def test_run_service_exits_on_first_sigint(monkeypatch):
         loop.call_later(0.05, raise_interrupt)
         return loop
 
-    monkeypatch.setattr(vxbot.asyncio, "new_event_loop", interruptible_loop)
+    monkeypatch.setattr(asyncio, "new_event_loop", interruptible_loop)
 
     async def fake_serve():
         try:
@@ -896,7 +667,7 @@ def test_run_service_exits_on_first_sigint(monkeypatch):
             events.append("finally")
 
     try:
-        vxbot._run_service(fake_serve())
+        _run_service(fake_serve())
     except KeyboardInterrupt:
         pass
 
@@ -925,23 +696,23 @@ class FakeHttpResponse:
 
 def test_token_cache_roundtrip(tmp_path):
     cache = tmp_path / "wecom_token.json"
-    first = vxbot.WeComTokenManager("bot1", "sec", cache)
+    first = token_mod.WeComTokenManager("bot1", "sec", cache)
     first._save_cache("tk", 3600)
 
     assert json.loads(cache.read_text(encoding="utf-8"))["access_token"] == "tk"
     assert first._expires_at > time.time()
-    assert vxbot.WeComTokenManager("bot1", "sec", cache)._token == "tk"
+    assert token_mod.WeComTokenManager("bot1", "sec", cache)._token == "tk"
 
 
 def test_token_cache_is_ignored_for_other_bot(tmp_path):
     cache = tmp_path / "wecom_token.json"
-    vxbot.WeComTokenManager("bot1", "sec", cache)._save_cache("tk", 3600)
+    token_mod.WeComTokenManager("bot1", "sec", cache)._save_cache("tk", 3600)
 
-    assert vxbot.WeComTokenManager("bot2", "sec", cache)._token == ""
+    assert token_mod.WeComTokenManager("bot2", "sec", cache)._token == ""
 
 
 def test_token_get_reuses_cached_value(tmp_path):
-    manager = vxbot.WeComTokenManager("bot1", "sec", tmp_path / "wecom_token.json")
+    manager = token_mod.WeComTokenManager("bot1", "sec", tmp_path / "wecom_token.json")
     manager._token = "cached"
     manager._expires_at = time.time() + 600
     fetched = []
@@ -953,9 +724,9 @@ def test_token_get_reuses_cached_value(tmp_path):
 
 def test_token_get_refreshes_expired_value(tmp_path, monkeypatch):
     cache = tmp_path / "wecom_token.json"
-    manager = vxbot.WeComTokenManager("bot1", "sec", cache)
+    manager = token_mod.WeComTokenManager("bot1", "sec", cache)
     monkeypatch.setattr(
-        vxbot.urllib.request,
+        token_mod.urllib.request,
         "urlopen",
         lambda request, timeout=15: FakeHttpResponse({"errcode": 0, "access_token": "tk2", "expires_in": 7200}),
     )
@@ -965,9 +736,9 @@ def test_token_get_refreshes_expired_value(tmp_path, monkeypatch):
 
 
 def test_token_fetch_rejects_error_payload(tmp_path, monkeypatch):
-    manager = vxbot.WeComTokenManager("bot1", "sec", tmp_path / "wecom_token.json")
+    manager = token_mod.WeComTokenManager("bot1", "sec", tmp_path / "wecom_token.json")
     monkeypatch.setattr(
-        vxbot.urllib.request,
+        token_mod.urllib.request,
         "urlopen",
         lambda request, timeout=15: FakeHttpResponse({"errcode": 40001, "errmsg": "invalid secret"}),
     )
@@ -977,12 +748,12 @@ def test_token_fetch_rejects_error_payload(tmp_path, monkeypatch):
 
 
 def test_token_fetch_wraps_network_error(tmp_path, monkeypatch):
-    manager = vxbot.WeComTokenManager("bot1", "sec", tmp_path / "wecom_token.json")
+    manager = token_mod.WeComTokenManager("bot1", "sec", tmp_path / "wecom_token.json")
 
     def boom(request, timeout=15):
         raise OSError("network unreachable")
 
-    monkeypatch.setattr(vxbot.urllib.request, "urlopen", boom)
+    monkeypatch.setattr(token_mod.urllib.request, "urlopen", boom)
 
     with pytest.raises(RuntimeError, match="请求失败"):
         manager._fetch()

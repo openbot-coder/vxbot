@@ -1,0 +1,133 @@
+"""CLI 入口：常驻服务与一次性任务。"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+from .agent.core import create_client, run_agent
+from .config import CONFIG_NAME, config_from_config_json, load_config, read_config_json
+from .im.wecom.bridge import WeComBridge
+from .util import log
+
+
+def read_task(argv: list[str]) -> str:
+    if argv:
+        return " ".join(argv).strip()
+    if sys.stdin.isatty():
+        return input("任务> ").strip()
+    return sys.stdin.read().strip()
+
+
+async def supervise(name: str, factory) -> None:
+    """常驻任务失败后指数退避重启，一个 job 挂掉不会拖垮另一个。"""
+    delay = 1
+    while True:
+        started = time.monotonic()
+        try:
+            await factory()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log(f"{name} 异常退出：{type(exc).__name__}: {exc}")
+        else:
+            if time.monotonic() - started >= 60:
+                delay = 1
+        log(f"{name} 将在 {delay}s 后重启")
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 60)
+
+
+async def serve(cfg) -> None:
+    """运行企业微信长连接（异常自动重启）。"""
+    if not (cfg.wecom_bot_id and cfg.wecom_secret):
+        raise SystemExit("未配置 wecom.bot_id / wecom.secret，无法启动企业微信长连接")
+    await supervise("WeCom 长连接", lambda: WeComBridge(cfg, create_client(cfg)).run())
+
+
+def _force_exit(code: int) -> None:
+    """跳过线程池 / atexit 等待直接退出（Ctrl+C 兜底）。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    os._exit(code)
+
+
+def _run_service(coro) -> None:
+    """运行服务协程；Ctrl+C 时先取消任务做清理，然后立即强制退出。
+
+    asyncio.run 关闭时会等待线程池收尾（最长 300 秒）并触发异步生成器关闭噪音，
+    故不用 asyncio.run，改为自管事件循环 + 取消任务后直接退出。
+    非 Ctrl+C 的异常必须打出来：否则进程会静默 0 退出，只剩「卡死」现象。
+    """
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    task = loop.create_task(coro)
+    code = 0
+    try:
+        loop.run_until_complete(task)
+    except KeyboardInterrupt:
+        log("收到 Ctrl+C，正在停止…")
+    except BaseException as exc:  # noqa: BLE001 - 退出路径要把真实原因打出来
+        code = 1
+        log(f"服务异常退出：{type(exc).__name__}: {exc}")
+        traceback.print_exc()
+    finally:
+        if not task.done():
+            task.cancel()
+        try:
+            loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
+        except BaseException:
+            pass  # 清理阶段再次 Ctrl+C 也直接退出
+        loop.close()
+        log("已手动停止" if code == 0 else "服务已退出（异常）")
+        _force_exit(code)
+
+
+USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器人长连接
+
+用法：
+  vxbot [--workspace DIR] [--config PATH]   常驻服务（config.json 优先，否则环境变量）
+  vxbot [--workspace DIR] --once "任务"      一次性执行任务
+  vxbot --help                              显示本帮助
+
+
+config.json 结构见 README；未提供 config.json 时从环境变量读取（OPENAI_API_KEY 等）。"""
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    if any(arg in ("-h", "--help") for arg in argv):
+        print(USAGE)
+        return
+    once = "--once" in argv
+    argv = [arg for arg in argv if arg != "--once"]
+    parser = argparse.ArgumentParser(prog="vxbot", add_help=False)
+    parser.add_argument("--workspace", default=".", help="workspace 目录（默认当前目录）")
+    parser.add_argument("--config", default=None, help="配置文件路径（默认 <workspace>/config.json）")
+    parser.add_argument("task", nargs="*", help="任务描述（仅 --once 使用）")
+    args = parser.parse_args(argv)
+
+    workspace = Path(args.workspace).expanduser().resolve()
+    config_path = Path(args.config).expanduser().resolve() if args.config else workspace / CONFIG_NAME
+    data = read_config_json(config_path)
+    cfg = config_from_config_json(data, workspace) if data else load_config()
+
+    if once:
+        task = read_task(args.task)
+        if not task:
+            raise SystemExit("请提供任务：vxbot --once '任务描述'")
+        print(run_agent(task, cfg))
+        return
+    if args.task:
+        raise SystemExit("常驻模式不接受任务参数；一次性任务请用 --once '任务描述'")
+
+    log(f"vxbot 启动：config={config_path}, workspace={workspace}")
+    _run_service(serve(cfg))
