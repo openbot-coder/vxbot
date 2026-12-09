@@ -106,6 +106,21 @@ def usage_tokens(usage: Any) -> int:
     return int(total or 0)
 
 
+def usage_cached_tokens(usage: Any) -> int:
+    """取缓存命中的 prompt token 数（prompt_tokens_details.cached_tokens）。"""
+    if isinstance(usage, dict):
+        details = usage.get("prompt_tokens_details")
+        total = details.get("cached_tokens") if isinstance(details, dict) else None
+        if total is None:
+            total = usage.get("cached_tokens")
+    else:
+        details = getattr(usage, "prompt_tokens_details", None)
+        total = getattr(details, "cached_tokens", None)
+        if total is None:
+            total = getattr(usage, "cached_tokens", None)
+    return int(total or 0)
+
+
 def call_llm(client: OpenAI, cfg: Config, messages: list[dict[str, Any]], tools=None) -> LLMReply:
     """分层重试：认证/配额/上下文长度等不可重试错误直接抛出。"""
     kwargs: dict[str, Any] = {
@@ -255,6 +270,7 @@ def run_agent(
     started = time.monotonic()
     empty_replies = 0
     tokens_used = 0
+    cached_used = 0
     last_tool: dict[str, str] = {}
 
     for step in range(1, cfg.max_steps + 1):
@@ -264,7 +280,7 @@ def run_agent(
             messages = edited
             tail_start = len(messages) - len(tail)
         repair_tool_pairs(messages)
-        notify_progress(on_progress, phase="waiting_model", turn=step, tokens=tokens_used, **last_tool)
+        notify_progress(on_progress, phase="waiting_model", turn=step, tokens=tokens_used, cached=cached_used, **last_tool)
 
         try:
             reply = call_llm(client, cfg, messages, tools=tool_specs)
@@ -282,6 +298,7 @@ def run_agent(
             except Exception as exc2:
                 return f"LLM 调用失败，任务未完成：{type(exc2).__name__}: {exc2}"
         tokens_used += usage_tokens(reply.usage)
+        cached_used += usage_cached_tokens(reply.usage)
 
         assistant = message_to_dict(reply.message)
         calls = assistant.get("tool_calls") or []
@@ -300,6 +317,7 @@ def run_agent(
                 phase="empty_retry",
                 turn=step,
                 tokens=tokens_used,
+                cached=cached_used,
                 description=f"模型空回复 {empty_replies}/{EMPTY_LIMIT}，已提示重试",
             )
             strip_nudges(messages)
@@ -327,7 +345,7 @@ def run_agent(
             footer = (
                 f"————————————\n已完成，共 {step} 步，"
                 f"{(time.monotonic() - started) / 60:.1f} 分钟，"
-                f"消耗 {tokens_used / 1_000_000:.2f} 百万 tokens"
+                f"消耗 {tokens_used / 10_000:.2f} 万 tokens，cached：{cached_used / 10_000:.2f} 万 tokens"
             )
             return f"{content}\n\n{footer}"
 
@@ -341,6 +359,7 @@ def run_agent(
                 phase="running_tool",
                 turn=step,
                 tokens=tokens_used,
+                cached=cached_used,
                 description=description or (error and "参数有误，即将回报错误"),
                 command=command,
             )
@@ -358,6 +377,7 @@ def run_agent(
                 phase="tool_done",
                 turn=step,
                 tokens=tokens_used,
+                cached=cached_used,
                 description=description,
                 command=command,
                 output=result,
