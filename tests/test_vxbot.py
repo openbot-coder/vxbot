@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 from aibot import WSClient
 
+from vxbot import cli as cli_mod
 from vxbot import init_wizard as wizard
 from vxbot.agent import core as agent_core
 from vxbot.agent import runner as runner_mod
@@ -906,6 +907,29 @@ def test_help_does_not_require_env(monkeypatch, capsys):
 
     output = capsys.readouterr().out
     assert "用法" in output and "--once" in output
+
+
+def test_main_accepts_serve_alias(monkeypatch):
+    """0.3.0 起 serve 可省略，但保留兼容别名：vxbot serve 等价于 vxbot 常驻。"""
+    ran = []
+    monkeypatch.setattr(sys, "argv", ["vxbot", "serve"])
+    monkeypatch.setattr(cli_mod, "read_config_json", lambda path: {})
+    monkeypatch.setattr(cli_mod, "load_config", lambda: make_cfg(Path("ws")))
+    monkeypatch.setattr(cli_mod, "serve", lambda cfg: "service-coroutine")
+    monkeypatch.setattr(cli_mod, "_run_service", lambda coro: ran.append(coro))
+
+    cli_mod.main()
+
+    assert ran == ["service-coroutine"]
+
+
+def test_main_rejects_stray_task_without_once(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["vxbot", "顺便跑个任务"])
+    monkeypatch.setattr(cli_mod, "read_config_json", lambda path: {})
+    monkeypatch.setattr(cli_mod, "load_config", lambda: make_cfg(Path("ws")))
+
+    with pytest.raises(SystemExit, match="常驻模式不接受任务参数"):
+        cli_mod.main()
 
 
 def test_run_service_exits_on_first_sigint(monkeypatch):

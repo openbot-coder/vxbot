@@ -73,6 +73,7 @@ uv run vxbot init
 | `vxbot init [WORKSPACE]` | 交互式初始化：绑定提供商与模型、扫码创建企微机器人、验证管理员、写 `config.json` |
 | `vxbot [--workspace DIR] [--config PATH]` | 常驻服务；`config.json` 优先，缺失时回落环境变量 |
 | `vxbot [--workspace DIR] --once "任务"` | 一次性执行任务 |
+| `vxbot serve` | 常驻服务的兼容别名（0.3.0 起可省略，等价于不带子命令的 `vxbot`） |
 | `vxbot --help` | 帮助 |
 
 `init` 向导流程：读取/创建 `config.json` → 输入 `provider_name` / `base_url` / `api_key`（不回显）并从接口拉取模型列表选择（认证失败会提示重新输入 api_key）→ 企微扫码绑定（终端二维码，5 分钟有效，自动写入 `bot_id` / `secret`）→ 通过长连接识别管理员并在企微回复验证码比对 → 输入机器人名称与 `allow_from` 授权 → 欢迎消息 + 配置落盘。全程可 `Ctrl+C` 取消；瞬时网络故障由 SDK 自动重连，发送失败只记日志不中断。

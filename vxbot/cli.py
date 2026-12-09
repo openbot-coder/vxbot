@@ -102,6 +102,7 @@ USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器�
   vxbot init [WORKSPACE]                交互式初始化：绑定大模型提供商与企业微信，写入 config.json
   vxbot [--workspace DIR] [--config PATH]   常驻服务（config.json 优先，否则环境变量）
   vxbot [--workspace DIR] --once "任务"      一次性执行任务
+  vxbot serve                           常驻服务的兼容别名（等价于不带子命令的 vxbot）
   vxbot --help                              显示本帮助
 
 
@@ -120,6 +121,8 @@ def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令�
             raise SystemExit(cmd_init(argv[1:]))
         except KeyboardInterrupt:
             raise SystemExit("\n已取消")
+    if argv and argv[0] == "serve":
+        argv = argv[1:]  # serve 是常驻服务的兼容别名，0.3.0 起可省略
     once = "--once" in argv
     argv = [arg for arg in argv if arg != "--once"]
     parser = argparse.ArgumentParser(prog="vxbot", add_help=False)
