@@ -65,8 +65,13 @@ def format_progress(event: dict[str, Any], started: float) -> str:
     phase_key = str(event.get("phase"))
     phase = PROGRESS_PHASES.get(phase_key, "执行中")
     turn = event.get("turn")
+    tokens = int(event.get("tokens") or 0)
     minutes = max(0.0, time.monotonic() - started) / 60
-    head = f"仍在执行中（第 {turn} 步，已 {minutes:.1f} 分钟）" if turn else f"仍在执行中（已 {minutes:.1f} 分钟）"
+    head = (
+        f"仍在执行中（第 {turn} 步，已 {minutes:.1f} 分钟，已消耗 {tokens:,} tokens）"
+        if turn
+        else f"仍在执行中（已 {minutes:.1f} 分钟，已消耗 {tokens:,} tokens）"
+    )
     description = clip(redact_secrets(str(event.get("description") or "")), 80)
     command = clip(redact_secrets(str(event.get("command") or "")).replace("`", "'"), 120)
     output = clip(redact_secrets(str(event.get("output") or "")[-300:]), 300)

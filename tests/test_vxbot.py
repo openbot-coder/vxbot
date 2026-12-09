@@ -70,7 +70,9 @@ class FakeCompletions:
     def create(self, **kwargs):
         self.calls.append({**kwargs, "messages": json.loads(json.dumps(kwargs["messages"], default=str))})
         index = min(len(self.calls) - 1, len(self.script) - 1)
-        return SimpleNamespace(choices=[SimpleNamespace(**self.script[index])])
+        entry = dict(self.script[index])
+        usage = entry.pop("usage", None)
+        return SimpleNamespace(choices=[SimpleNamespace(**entry)], usage=usage)
 
 
 class FakeClient:
@@ -79,10 +81,11 @@ class FakeClient:
         self.chat = SimpleNamespace(completions=self.completions)
 
 
-def reply(content="", tool_calls=None, finish_reason="stop"):
+def reply(content="", tool_calls=None, finish_reason="stop", tokens=0):
     return {
         "message": {"role": "assistant", "content": content, "tool_calls": tool_calls},
         "finish_reason": finish_reason,
+        "usage": SimpleNamespace(prompt_tokens=tokens, completion_tokens=0, total_tokens=tokens),
     }
 
 
@@ -106,14 +109,15 @@ def test_function_calling_flow(tmp_path):
     progress = []
     client = FakeClient(
         [
-            reply("", [tool_call("c1", "echo hello", "打印问候")], "tool_calls"),
-            reply("已完成：打印了 hello"),
+            reply("", [tool_call("c1", "echo hello", "打印问候")], "tool_calls", tokens=100),
+            reply("已完成：打印了 hello", tokens=50),
         ]
     )
 
     result = agent_core.run_agent("测试任务", make_cfg(tmp_path), client, on_progress=progress.append)
 
-    assert result == "已完成：打印了 hello"
+    assert result.startswith("已完成：打印了 hello\n\n————————————\n已完成，共 2 步")
+    assert "百万 tokens" in result
     first = client.completions.calls[0]
     assert "tools" in first and first["tool_choice"] == "auto"
     second = client.completions.calls[1]
@@ -134,6 +138,7 @@ def test_function_calling_flow(tmp_path):
     # 等模型那一条要带上刚回报的命令与输出，而不是只说"等待"
     assert progress[3]["phase"] == "waiting_model"
     assert progress[3]["command"] == "echo hello" and "hello" in progress[3]["output"]
+    assert progress[2]["tokens"] == 100 and progress[3]["tokens"] == 100
 
 
 def test_parse_tool_args():
@@ -202,7 +207,7 @@ def test_transcript_edit_is_adopted_before_save(tmp_path):
 
     result = agent_core.run_agent("编辑测试", cfg, client)
 
-    assert result == "完成"
+    assert result.startswith("完成")
     second = client.completions.calls[1]["messages"]
     # 模型把历史裁到 2 条，框架只补回本轮新增的 assistant + tool
     assert [m["role"] for m in second] == ["system", "user", "assistant", "tool", "user"]
@@ -213,7 +218,7 @@ def test_empty_reply_nudges_then_recovers(tmp_path):
     cfg = make_cfg(tmp_path)
     client = FakeClient([reply("", finish_reason="length"), reply("好的")])
 
-    assert agent_core.run_agent("空回复恢复", cfg, client) == "好的"
+    assert agent_core.run_agent("空回复恢复", cfg, client).startswith("好的")
     assert any("不要留空" in (m.get("content") or "") for m in client.completions.calls[1]["messages"])
     payload = transcript_mod.Transcript(cfg.state_dir, "空回复恢复").path.read_text(encoding="utf-8")
     assert "不要留空" not in payload  # nudge 用后即弃，不进 transcript
@@ -376,7 +381,7 @@ def test_truncated_reply_continues_instead_of_returning(tmp_path):
     cfg = make_cfg(tmp_path)
     client = FakeClient([reply("答案写到一半", finish_reason="length"), reply("完整的最终答案")])
 
-    assert agent_core.run_agent("截断任务", cfg, client) == "完整的最终答案"
+    assert agent_core.run_agent("截断任务", cfg, client).startswith("完整的最终答案")
 
     second = client.completions.calls[1]["messages"]
     assert any(m.get("role") == "assistant" and "答案写到一半" in (m.get("content") or "") for m in second)
@@ -384,6 +389,27 @@ def test_truncated_reply_continues_instead_of_returning(tmp_path):
     payload = transcript_mod.Transcript(cfg.state_dir, "截断任务").path.read_text(encoding="utf-8")
     assert agent_core.TRUNCATION_NUDGE not in payload
     assert "完整的最终答案" in payload
+
+
+def test_usage_tokens_accepts_object_dict_and_none():
+    assert agent_core.usage_tokens(SimpleNamespace(total_tokens=12)) == 12
+    assert agent_core.usage_tokens({"total_tokens": 7}) == 7
+    assert agent_core.usage_tokens(None) == 0
+    assert agent_core.usage_tokens(SimpleNamespace()) == 0
+
+
+def test_result_footer_reports_steps_time_tokens(tmp_path):
+    client = FakeClient(
+        [
+            reply("", [tool_call("c1", "echo hi", "跑一下")], "tool_calls", tokens=250_000),
+            reply("干完了", tokens=1_000_000),
+        ]
+    )
+
+    result = agent_core.run_agent("尾巴测试", make_cfg(tmp_path), client)
+
+    assert result.startswith("干完了\n\n————————————\n已完成，共 2 步")
+    assert "消耗 1.25 百万 tokens" in result
 
 
 # ---------------------------------------------------------------------------
@@ -729,11 +755,13 @@ def test_format_progress_waiting_model_shows_what_was_reported():
     event = {
         "phase": "waiting_model",
         "turn": 3,
+        "tokens": 25600,
         "description": "检查 CI 日志",
         "command": "git log --oneline -3",
         "output": "d704e98 新增 CI",
     }
     text = format_progress(event, started)
+    assert "已消耗 25,600 tokens" in text
     assert "已回报：`git log --oneline -3`（检查 CI 日志）" in text
     assert "回报内容：d704e98 新增 CI" in text
     assert "等待模型根据上一步结果决定下一步" in text

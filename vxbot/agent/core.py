@@ -94,6 +94,16 @@ def retryable(exc: Exception) -> bool:  # pragma: no cover - 异常分类纯逻�
 class LLMReply:
     message: Any
     finish_reason: str | None = None
+    usage: Any = None
+
+
+def usage_tokens(usage: Any) -> int:
+    """从 SDK usage（对象或 dict）取总 token 数；无 usage 时记 0。"""
+    if isinstance(usage, dict):
+        total = usage.get("total_tokens")
+    else:
+        total = getattr(usage, "total_tokens", None)
+    return int(total or 0)
 
 
 def call_llm(client: OpenAI, cfg: Config, messages: list[dict[str, Any]], tools=None) -> LLMReply:
@@ -110,7 +120,11 @@ def call_llm(client: OpenAI, cfg: Config, messages: list[dict[str, Any]], tools=
         try:
             response = client.chat.completions.create(**kwargs)
             choice = response.choices[0]
-            return LLMReply(getattr(choice, "message", None), getattr(choice, "finish_reason", None))
+            return LLMReply(
+                getattr(choice, "message", None),
+                getattr(choice, "finish_reason", None),
+                getattr(response, "usage", None),
+            )
         except Exception as exc:  # pragma: no cover - LLM 网络/服务端重试路径
             log(f"LLM 调用失败（{attempt + 1}/4）：{type(exc).__name__}: {exc}")
             if not retryable(exc) or attempt == 3:
@@ -240,6 +254,7 @@ def run_agent(
     context_limit = max(4000, cfg.output_limit * 3)
     started = time.monotonic()
     empty_replies = 0
+    tokens_used = 0
     last_tool: dict[str, str] = {}
 
     for step in range(1, cfg.max_steps + 1):
@@ -249,7 +264,7 @@ def run_agent(
             messages = edited
             tail_start = len(messages) - len(tail)
         repair_tool_pairs(messages)
-        notify_progress(on_progress, phase="waiting_model", turn=step, **last_tool)
+        notify_progress(on_progress, phase="waiting_model", turn=step, tokens=tokens_used, **last_tool)
 
         try:
             reply = call_llm(client, cfg, messages, tools=tool_specs)
@@ -266,6 +281,7 @@ def run_agent(
                 reply = call_llm(client, cfg, messages, tools=tool_specs)
             except Exception as exc2:
                 return f"LLM 调用失败，任务未完成：{type(exc2).__name__}: {exc2}"
+        tokens_used += usage_tokens(reply.usage)
 
         assistant = message_to_dict(reply.message)
         calls = assistant.get("tool_calls") or []
@@ -283,6 +299,7 @@ def run_agent(
                 on_progress,
                 phase="empty_retry",
                 turn=step,
+                tokens=tokens_used,
                 description=f"模型空回复 {empty_replies}/{EMPTY_LIMIT}，已提示重试",
             )
             strip_nudges(messages)
@@ -307,7 +324,12 @@ def run_agent(
                 messages.append({"role": "user", "content": TRUNCATION_NUDGE})
                 continue
             transcript.save(messages)
-            return content
+            footer = (
+                f"————————————\n已完成，共 {step} 步，"
+                f"{(time.monotonic() - started) / 60:.1f} 分钟，"
+                f"消耗 {tokens_used / 1_000_000:.2f} 百万 tokens"
+            )
+            return f"{content}\n\n{footer}"
 
         for index, call in enumerate(calls, 1):
             args, error = parse_tool_args(call)
@@ -318,6 +340,7 @@ def run_agent(
                 on_progress,
                 phase="running_tool",
                 turn=step,
+                tokens=tokens_used,
                 description=description or (error and "参数有误，即将回报错误"),
                 command=command,
             )
@@ -334,6 +357,7 @@ def run_agent(
                 on_progress,
                 phase="tool_done",
                 turn=step,
+                tokens=tokens_used,
                 description=description,
                 command=command,
                 output=result,
