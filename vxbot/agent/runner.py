@@ -11,7 +11,7 @@ from openai import OpenAI
 from ..bus import TOPIC_AGENT_PROGRESS, TOPIC_AGENT_RESULT, TOPIC_IM_MESSAGE, MessageBus
 from ..config import Config
 from ..util import log
-from .core import Steer, build_user_content, run_agent
+from .core import Steer, run_agent
 
 STEER_NOTICE = "已并入进行中的任务：补充内容已注入当前对话，结果将随当前任务的回复送达。"
 
@@ -32,17 +32,11 @@ class AgentResult:
     text: str
 
 
-def steer_content(msg) -> Any:
-    """steer 注入的内容：原文本 + 媒体（图片仍以视觉内容进入对话）。"""
-    lines = [msg.text or "（补充消息，无文字内容）"]
-    for ref in msg.attachments or []:
-        label = "图片" if ref.kind == "image" else "文件"
-        lines.append(f"[{label}] {ref.path}（{ref.filename}）")
-    return build_user_content("\n".join(lines), msg.attachments)
-
-
 class TaskRunner:
-    """消费 im.message：同一会话的后续消息 steer 并入进行中的任务，不同会话并行（受全局并发上限）。"""
+    """消费 im.message：同一会话的后续消息 steer 并入进行中的任务，不同会话并行（受全局并发上限）。
+
+    race 语义：任务收尾时仍未被消费的 steer 补充会转成新任务继续执行，消息不会丢失。
+    """
 
     def __init__(self, cfg: Config, client: OpenAI | None, bus: MessageBus):
         self.cfg = cfg
@@ -55,33 +49,50 @@ class TaskRunner:
     async def _on_message(self, msg) -> None:
         running = self.chat_runs.get(msg.chat)
         if running is not None:
-            running.add(steer_content(msg))
-            self.bus.emit(TOPIC_AGENT_RESULT, AgentResult(msg.msgid, STEER_NOTICE))
+            running.add(msg)
+            # 不立即回结果：补充消息的气泡由任务收尾时统一收口（已并入 → 提示；未消费 → 新任务）
+            self.bus.emit(
+                TOPIC_AGENT_PROGRESS,
+                AgentEvent(msg.msgid, {"phase": "steered", "turn": 0, "description": STEER_NOTICE}),
+            )
             return
+        await self._run_root(msg)
+
+    async def _execute(self, msg, steer: Steer | None) -> str:
+        """执行单个任务；超时/异常都包装成文本返回，便于统一发 result。"""
         loop = asyncio.get_running_loop()
 
         def on_progress(event: dict[str, Any]) -> None:
             # run_agent 跑在工作线程里，跨线程回到事件循环再上总线
             loop.call_soon_threadsafe(self.bus.emit, TOPIC_AGENT_PROGRESS, AgentEvent(msg.msgid, event))
 
+        agent_task = asyncio.create_task(
+            asyncio.to_thread(run_agent, msg.task, self.cfg, self.client, on_progress, msg.attachments, steer)
+        )
+        timeout = float(getattr(self.cfg, "wecom_task_timeout", 0) or 0) or None
+        done, _ = await asyncio.wait({agent_task}, timeout=timeout)
+        if not done:
+            agent_task.cancel()
+            log(f"[harness] 任务超过最长执行时间（{self.cfg.wecom_task_timeout}s），已终止")
+            return "任务超过最长执行时间，已终止。"
+        try:
+            return str(agent_task.result())
+        except Exception as exc:
+            return f"任务执行异常：{type(exc).__name__}: {exc}"
+
+    async def _run_root(self, msg) -> None:
         steer = Steer()
         self.chat_runs[msg.chat] = steer
         try:
             async with self.semaphore:
-                agent_task = asyncio.create_task(
-                    asyncio.to_thread(run_agent, msg.task, self.cfg, self.client, on_progress, msg.attachments, steer)
-                )
-                timeout = float(getattr(self.cfg, "wecom_task_timeout", 0) or 0) or None
-                done, _ = await asyncio.wait({agent_task}, timeout=timeout)
-                if not done:
-                    agent_task.cancel()
-                    log(f"[harness] 任务超过最长执行时间（{self.cfg.wecom_task_timeout}s），已终止")
-                    self.bus.emit(TOPIC_AGENT_RESULT, AgentResult(msg.msgid, "任务超过最长执行时间，已终止。"))
-                    return
-                try:
-                    result = str(agent_task.result())
-                except Exception as exc:
-                    result = f"任务执行异常：{type(exc).__name__}: {exc}"
+                result = await self._execute(msg, steer)
             self.bus.emit(TOPIC_AGENT_RESULT, AgentResult(msg.msgid, result))
         finally:
             self.chat_runs.pop(msg.chat, None)
+            consumed, pending = list(steer.consumed), steer.take_pending()
+        # 已并入的补充消息：关闭其气泡（结果随主任务送达）
+        for item in consumed:
+            self.bus.emit(TOPIC_AGENT_RESULT, AgentResult(item.msgid, STEER_NOTICE))
+        # 收尾 race 窗口里未消费的补充消息：转成新任务继续执行，不丢消息
+        for item in pending:
+            await self._run_root(item)

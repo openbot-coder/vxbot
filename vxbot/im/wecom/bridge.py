@@ -103,6 +103,7 @@ PROGRESS_PHASES = {
     "tool_done": "命令执行完成",
     "empty_retry": "模型空回复，提示重试",
     "truncated_retry": "输出被截断，提示继续",
+    "steered": "收到补充消息，已并入当前任务",
 }
 
 

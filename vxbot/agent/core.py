@@ -216,20 +216,44 @@ def message_to_dict(message) -> dict[str, Any]:
 
 
 class Steer:
-    """跨线程的对话补充：run_agent 每轮开始时消费，追加为 user 消息（steer 语义）。"""
+    """跨线程的对话补充：run_agent 每轮开始时消费，追加为 user 消息（steer 语义）。
+
+    存储完整消息对象：drain 标记已并入（consumed）；收尾时 take_pending 提取
+    未消费的补充（race 窗口），由调度器转成新任务，消息不会丢失。
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._pending: list[Any] = []
+        self.consumed: list[Any] = []
 
-    def add(self, content: Any) -> None:
+    def add(self, item: Any) -> None:
         with self._lock:
-            self._pending.append(content)
+            self._pending.append(item)
 
     def drain(self) -> list[Any]:
         with self._lock:
             pending, self._pending = self._pending, []
+        self.consumed.extend(pending)
         return pending
+
+    def take_pending(self) -> list[Any]:
+        with self._lock:
+            pending, self._pending = self._pending, []
+        return pending
+
+
+def steer_user_content(msg: Any) -> Any:
+    """把 steer 消息转成 user content：文本 + 附件引用（图片仍以视觉内容进入对话）。"""
+    if isinstance(msg, (str, list)):
+        return msg
+    text = str(getattr(msg, "text", "") or "")
+    attachments = getattr(msg, "attachments", None)
+    lines = [text or "（补充消息，无文字内容）"]
+    for ref in attachments or []:
+        label = "图片" if ref.kind == "image" else "文件"
+        lines.append(f"[{label}] {ref.path}（{ref.filename}）")
+    return build_user_content("\n".join(lines), attachments)
 
 
 def build_user_content(task: str, attachments: list | None = None) -> str | list[dict[str, Any]]:
@@ -324,7 +348,7 @@ def run_agent(
 
     for step in range(1, cfg.max_steps + 1):
         for extra in steer.drain() if steer is not None else []:
-            messages.append({"role": "user", "content": extra})
+            messages.append({"role": "user", "content": steer_user_content(extra)})
         tail = messages[tail_start:]
         edited = transcript.adopt_edit(messages, tail)
         if edited is not messages:  # pragma: no cover - 模型编辑 transcript 后重定位

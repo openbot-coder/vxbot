@@ -1621,14 +1621,14 @@ def test_different_chats_run_in_parallel(tmp_path, monkeypatch):
     assert {item[1] for item in timeline[:2]} == {"A", "B"}
 
 
-def test_steer_content_includes_media_reference(tmp_path):
+def test_steer_user_content_includes_media_reference(tmp_path):
     ref = MediaRef(kind="file", path=str(tmp_path / "a.pdf"), filename="a.pdf", mime="application/pdf", size=1)
     msg = InboundMessage(chat="c", user="u", text="看看", task="t", msgid="m", attachments=[ref])
-    content = runner_mod.steer_content(msg)
+    content = agent_core.steer_user_content(msg)
     assert "看看" in content and "a.pdf" in content
 
     silent = InboundMessage(chat="c", user="u", text="", task="t", msgid="m2")
-    assert "补充消息" in runner_mod.steer_content(silent)
+    assert "补充消息" in agent_core.steer_user_content(silent)
 
 
 def test_steer_drains_into_agent_conversation(tmp_path):
@@ -1641,3 +1641,31 @@ def test_steer_drains_into_agent_conversation(tmp_path):
     sent = client.completions.calls[0]["messages"]
     assert any(m.get("role") == "user" and "补充要求" in (m.get("content") or "") for m in sent)
     assert steer.drain() == []
+
+
+def test_unconsumed_steer_promotes_to_new_task(tmp_path, monkeypatch):
+    """收尾 race 窗口里未被消费的补充消息：转成新任务执行，不丢消息。"""
+    cfg = make_cfg(tmp_path)
+    bus = MessageBus()
+    TaskRunner(cfg, None, bus)
+    results = {}
+    bus.on("agent.result", lambda payload: results.setdefault(payload.msgid, payload.text))
+
+    def fake_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
+        if task == "任务A":
+            time.sleep(0.1)  # 不消费 steer，模拟 race 窗口
+            return "A完成"
+        return f"新任务：{task}"
+
+    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
+
+    async def scenario():
+        bus.emit("im.message", InboundMessage(chat="c1", user="u", text="任务A", task="任务A", msgid="m1"))
+        await asyncio.sleep(0.02)
+        bus.emit("im.message", InboundMessage(chat="c1", user="u", text="补充B", task="补充B", msgid="m2"))
+        await bus.drain()
+
+    asyncio.run(scenario())
+
+    assert results["m1"] == "A完成"
+    assert results["m2"] == "新任务：补充B"
