@@ -208,11 +208,11 @@ uv run ruff format --check .  # 格式检查（ruff format . 自动修正）
 
 ```bash
 # 1. 确认 pyproject.toml 的 version 与要发布的版本一致
-git tag -a v0.3.0 -m "v0.3.0"
-git push origin v0.3.0
+git tag -a v0.4.0 -m "v0.4.0"
+git push origin v0.4.0
 ```
 
-随后在 Gitea 上基于该 tag **发布 Release**（`release: published`）即触发 `.gitea/workflows/release-publish-pypi.yml`：校验 `tag` 与 `version` 一致（`v0.3.0` 或 `0.3.0` 均可），`python -m build` 后 `twine upload`（需仓库 secret `PYPI_API_TOKEN`）。也可以在 Actions 页面手动 `workflow_dispatch` 触发。
+随后在 Gitea 上基于该 tag **发布 Release**（`release: published`）即触发 `.gitea/workflows/release-publish-pypi.yml`：校验 `tag` 与 `version` 一致（`v0.4.0` 或 `0.4.0` 均可），`python -m build` 后 `twine upload`（需仓库 secret `PYPI_API_TOKEN`）。也可以在 Actions 页面手动 `workflow_dispatch` 触发。
 
 ## Docker 运行
 
@@ -253,4 +253,4 @@ docker run -d --name vxbot --restart unless-stopped \
 
 ## 当前状态
 
-v0.3.0：IM 接入 / 消息总线 / Agent 三层架构，function calling + bash/cmd/powershell 命令工具 + FreeHand 式持久 transcript（编辑采纳、tool 配对归一化、截断续跑）+ 企微长连接（流式进度、stream 到期换流、发送硬超时与假死重建）+ init 向导 + Docker 部署 + PyPI 发布流水线。暂无人工确认机制。
+v0.4.0：在 v0.3.0 三层架构之上新增——入站多媒体（图片/文件下载解密落盘，图片以视觉内容进模型，mixed 拆分与安全降级）、会话语义 steer（同会话补充消息并入执行中任务、不同 chatid 并行、收尾 race 不丢消息转新任务）；另含 init 向导、多 shell 命令工具、token 三项计量（输入/缓存/输出）。暂无人工确认机制；出站多媒体工具开发中（GitHub #1）。
