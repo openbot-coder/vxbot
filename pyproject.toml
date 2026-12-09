@@ -1,5 +1,5 @@
 [project]
-name = "bot0"
+name = "vxbot"
 version = "0.2.0"
 description = "OpenAI 兼容接口 + bash 工具 + 企业微信智能机器人长连接的单文件 Agent"
 readme = "README.md"
@@ -21,6 +21,10 @@ bot0 = "bot0:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+# 发布名是 vxbot，模块仍叫 bot0.py：显式告诉 hatchling 打包哪个模块
+[tool.hatch.build.targets.wheel]
+only-include = ["bot0.py"]
 
 [tool.uv]
 # 容器镜像自带 Python；优先使用系统解释器，避免再下载管理版解释器

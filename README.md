@@ -10,7 +10,7 @@ Agent 通过 OpenAI 工具的 `bash` 调用大模型给出的 shell 命令，命
 - [uv](https://docs.astral.sh/uv/) 管理依赖与虚拟环境
 - `openai` SDK：兼容 OpenAI 官方及任何 OpenAI-style 接口（如 vLLM、One API 等）
 - Function calling Agent + `bash` 工具，全部实现在 `bot0.py` 一个文件中
-- hatchling 构建的单模块包（`[project.scripts] bot0 = "bot0:main"`），`uv build` 产物可发布到 PyPI
+- hatchling 构建的单模块包（PyPI 发布名 `vxbot`，模块与命令仍是 `bot0`），`uv build` 产物可发布到 PyPI
 - [wecom-aibot-python-sdk](https://pypi.org/project/wecom-aibot-python-sdk/)（官方 WecomTeam SDK，import 名 `aibot`）：企业微信智能机器人长连接底座（认证、心跳、重连、流式回复）
 - [rich](https://github.com/Textualize/rich) + [questionary](https://github.com/tmbo/questionary)（prompt_toolkit）：CLI 交互渲染（面板、表格、状态、选择器、密码输入）
 - `[tool.uv] python-preference = "system"`：优先使用镜像自带的 Python，避免容器里再下载一份解释器
@@ -40,9 +40,9 @@ uv build                  # 构建 wheel / sdist 到 dist/
 uv publish                # 发布到 PyPI（需 API token）
 ```
 
-项目以单模块包（只有 `bot0.py` + hatchling）构建，wheel 内含 `bot0` 命令入口（`bot0 --help` / `bot0 --once "任务"`），`uv build` 产物可直接发布到 PyPI。
+项目以单模块包（只有 `bot0.py` + hatchling）构建，wheel 内含 `bot0` 命令入口（`bot0 --help` / `bot0 --once "任务"`）。PyPI 发布名是 `vxbot`（`bot0` 与已有包 `boto` 过于相似，PyPI 拒绝注册），安装方式为 `pip install vxbot`。
 
-### 发布 v0.2.0
+### 发布 v0.2.0（PyPI 包名 `vxbot`）
 
 发布由 Gitea Actions 自动完成，不需要本地 token：
 
