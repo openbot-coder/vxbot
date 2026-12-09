@@ -15,6 +15,13 @@ from aibot import WSClient
 
 import bot0
 
+_REAL_SLEEP = asyncio.sleep
+
+
+async def _fast_sleep(delay, *args, **kwargs):
+    """测试用：把秒级等待压成 0，重试用例不必真的等。"""
+    return await _REAL_SLEEP(0)
+
 
 def make_cfg(state_dir, **overrides):
     values = {
@@ -529,6 +536,98 @@ def test_reply_retries_after_reconnect(tmp_path):
     ok, single = asyncio.run(scenario())
 
     assert ok and not single and calls == [True, True, True]
+
+
+def test_reply_timeout_never_hangs(tmp_path):
+    """SDK 发送卡住（半开连接）时必须靠自己的超时返回，不能把整个回复流程拖死。"""
+    bridge = bot0.WeComBridge(make_cfg(tmp_path), None)
+    bridge.SEND_TIMEOUT = 0.05
+    bridge.SEND_FAILURES_BEFORE_RECOVER = 99  # 本用例只验证超时返回
+    calls = []
+
+    class HangingSdk:
+        """is_connected 仍是 True：半开连接在 SDK 眼里完全正常，这正是会静默卡死的情形。"""
+
+        is_connected = True
+
+        async def reply_stream(self, frame, stream_id, content, finish=False):
+            calls.append(finish)
+            await asyncio.sleep(10)
+
+    bridge.sdk = HangingSdk()
+
+    async def scenario():
+        started = time.monotonic()
+        ok = await bridge._reply({"headers": {"req_id": "r"}}, "结果", "s1", True, retry=1)
+        return ok, time.monotonic() - started
+
+    ok, elapsed = asyncio.run(scenario())
+
+    assert ok is False
+    assert len(calls) == 2
+    assert elapsed < 5, "两次 50ms 超时不该真的等到 20s×2"
+
+
+def test_progress_timeout_schedules_connection_recovery(tmp_path):
+    bridge = bot0.WeComBridge(make_cfg(tmp_path), None)
+    bridge.SEND_TIMEOUT = 0.05
+    bridge.PROGRESS_MIN_INTERVAL = 0.0
+    bridge.SEND_FAILURES_BEFORE_RECOVER = 1
+    calls = []
+
+    async def hanging(frame, stream_id, content, finish=False):
+        await asyncio.sleep(10)
+
+    async def fake_connect():
+        calls.append("connect")
+
+    bridge.sdk.reply_stream = hanging
+    bridge.sdk.disconnect = lambda: calls.append("disconnect")
+    bridge.sdk.connect = fake_connect
+    session = bot0.StreamSession({"headers": {"req_id": "r"}}, "stream_1", 0.0)
+
+    async def scenario():
+        bridge._progress(session, "进度")
+        await asyncio.sleep(0.2)
+        task = bridge._recover_task
+        assert task is not None
+        await asyncio.wait_for(asyncio.shield(task), timeout=5)
+
+    asyncio.run(scenario())
+
+    assert calls == ["disconnect", "connect"]
+
+
+def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
+    """最终帧在旧 stream 上一直失败时，换新 stream id 再发一次，结果不能丢。"""
+    bridge = bot0.WeComBridge(make_cfg(tmp_path), None)
+    bridge.SEND_FAILURES_BEFORE_RECOVER = 99
+    sent = []
+    first = {}
+
+    class PickySdk:
+        is_connected = True
+
+        async def reply_stream(self, frame, stream_id, content, finish=False):
+            first.setdefault("id", stream_id)
+            if finish and stream_id == first["id"]:
+                raise RuntimeError("Reply ack error: errcode=40001, errmsg=invalid stream")
+            sent.append((stream_id, content, finish))
+
+    monkeypatch.setattr(bot0, "run_agent", lambda task, cfg, client, on_progress=None: "最终结果")
+    bridge.sdk = PickySdk()
+    frame = {
+        "body": {"msgid": "m9", "chattype": "single", "msgtype": "text", "text": {"content": "任务"}},
+        "headers": {"req_id": "r"},
+    }
+
+    monkeypatch.setattr(bot0.asyncio, "sleep", _fast_sleep)
+    asyncio.run(bridge._on_text(frame))
+
+    finals = [item for item in sent if item[2]]
+    assert finals, "最终结果必须送达"
+    assert finals[-1][1] == "最终结果"
+    assert finals[-1][0] != first["id"], "旧 stream 作废后应换新 id"
 
 
 def test_wecom_scan_bind(monkeypatch):

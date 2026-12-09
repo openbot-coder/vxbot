@@ -19,6 +19,7 @@ import secrets
 import subprocess
 import sys
 import time
+import traceback
 import urllib.request
 from collections import deque
 from dataclasses import dataclass
@@ -762,6 +763,7 @@ class WeComBridge:
         self.chat_locks: dict[str, asyncio.Lock] = {}
         self.seen: deque[str] = deque(maxlen=2000)
         self._send_failures = 0
+        self._recover_task: asyncio.Task | None = None
         self._register()
 
     def _now(self) -> float:
@@ -815,25 +817,64 @@ class WeComBridge:
             await asyncio.sleep(1)
 
     async def _reply(self, frame, content: str, stream_id: str, finish: bool = False, retry: int = 0) -> bool:
-        """发送流式回复；断线时等待 SDK 重连后重试 retry 次（仅用于最终结果）。"""
+        """发送流式回复；断线/假死时等待重连后重试 retry 次（主要用于最终结果）。"""
+        text = wecom_truncate(content or "任务已结束，但没有输出。")
         attempts = retry + 1
         for attempt in range(attempts):
             try:
-                await self.sdk.reply_stream(
-                    frame, stream_id, wecom_truncate(content or "任务已结束，但没有输出。"), finish=finish
-                )
+                await self._send_stream(frame, stream_id, text, finish)
+                self._send_failures = 0
                 return True
+            except TimeoutError:
+                log(f"WeCom 发送超时（{self.SEND_TIMEOUT:.0f}s 内未回执），连接可能已假死")
+                await self._recover_connection()
             except Exception as exc:
                 log(f"WeCom 回复失败：{type(exc).__name__}: {exc}")
-                if attempt + 1 >= attempts:
+                await self._recover_connection()
+            if attempt + 1 >= attempts:
+                return False
+            if not self.sdk.is_connected:
+                log("WeCom 长连接断开，等待自动重连后重发…")
+                if not await self._wait_connected(60.0):
+                    log("WeCom 长连接 60 秒内未恢复，放弃本次发送")
                     return False
-                if not self.sdk.is_connected:
-                    log("WeCom 长连接断开，等待自动重连后重发…")
-                    if not await self._wait_connected(60.0):
-                        log("WeCom 长连接 60 秒内未恢复，放弃本次发送")
-                        return False
-                await asyncio.sleep(2.0)
+            await asyncio.sleep(2.0)
         return False
+
+    async def _send_stream(self, frame, stream_id: str, content: str, finish: bool) -> None:
+        """单次发送加硬超时：SDK 内部队列卡住时不会把调用方一起拖死。"""
+        await asyncio.wait_for(
+            self.sdk.reply_stream(frame, stream_id, content, finish=finish),
+            timeout=self.SEND_TIMEOUT,
+        )
+
+    async def _recover_connection(self) -> None:
+        """连续发送无响应时重建长连接，修掉半开连接导致的永久静默。"""
+        task = self._recover_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            return
+        self._send_failures += 1
+        if self._send_failures < self.SEND_FAILURES_BEFORE_RECOVER:
+            return
+        self._send_failures = 0
+        log("WeCom 长连接连续发送无响应，判定连接假死，正在重建…")
+        try:
+            self.sdk.disconnect()
+        except Exception as exc:
+            log(f"WeCom 断开异常：{type(exc).__name__}: {exc}")
+        await asyncio.sleep(1.0)
+        try:
+            await asyncio.wait_for(self.sdk.connect(), timeout=self.RECONNECT_TIMEOUT)
+            log("WeCom 长连接已重建")
+        except Exception as exc:
+            log(f"WeCom 长连接重建失败：{type(exc).__name__}: {exc}")
+
+    def _note_send_failure(self) -> None:
+        """进度发送失败时只安排一次后台重建，避免被进度任务收尾时取消。"""
+        task = self._recover_task
+        if task is not None and not task.done():
+            return
+        self._recover_task = asyncio.create_task(self._recover_connection())
 
     async def _close_stream(self, session: StreamSession) -> None:
         """stream id 到期前用一条 finish=True 的短消息收口，避免服务端直接作废。"""
@@ -880,7 +921,12 @@ class WeComBridge:
         session.last_progress_at = self._now()
 
         async def _send() -> None:
-            await self.sdk.reply_stream(session.frame, session.stream_id, text, finish=False)
+            try:
+                await self._send_stream(session.frame, session.stream_id, text, finish=False)
+            except TimeoutError:
+                log(f"WeCom 进度发送超时（{self.SEND_TIMEOUT:.0f}s 内未回执）")
+                self._note_send_failure()
+                raise
 
         session.progress_task = asyncio.create_task(_send())
         session.progress_task.add_done_callback(lambda task: self._on_progress_done(task, session))
@@ -964,7 +1010,10 @@ class WeComBridge:
             await self._drain_progress(session)
             await self._rotate_if_due(session)
             if not await self._reply(frame, result, session.stream_id, True, retry=3):
-                log("WeCom 最终结果发送失败（重试后仍未送达），用户可能只看到执行中提示")
+                # 旧 stream 可能已被服务端作废：换一个新 id 再发一次，保证结果至少落在一个气泡里
+                session.stream_id = generate_req_id("stream")
+                if not await self._reply(frame, result, session.stream_id, True, retry=1):
+                    log("WeCom 最终结果发送失败（换新 stream 后仍未送达），用户可能只看到执行中提示")
             log(f"WeCom 任务完成：chat={chat}, msgid={msgid}")
         except asyncio.CancelledError:
             raise
@@ -1494,12 +1543,20 @@ def _run_service(coro) -> None:
 
     asyncio.run 关闭时会等待线程池收尾（最长 300 秒）并触发异步生成器关闭噪音，
     故不用 asyncio.run，改为自管事件循环 + 取消任务后直接退出。
+    非 Ctrl+C 的异常必须打出来：否则进程会静默 0 退出，只剩「卡死」现象。
     """
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     task = loop.create_task(coro)
+    code = 0
     try:
         loop.run_until_complete(task)
+    except KeyboardInterrupt:
+        log("收到 Ctrl+C，正在停止…")
+    except BaseException as exc:  # noqa: BLE001 - 退出路径要把真实原因打出来
+        code = 1
+        log(f"服务异常退出：{type(exc).__name__}: {exc}")
+        traceback.print_exc()
     finally:
         if not task.done():
             task.cancel()
@@ -1508,8 +1565,8 @@ def _run_service(coro) -> None:
         except BaseException:
             pass  # 清理阶段再次 Ctrl+C 也直接退出
         loop.close()
-        log("已手动停止")
-        _force_exit(0)
+        log("已手动停止" if code == 0 else "服务已退出（异常）")
+        _force_exit(code)
 
 
 def cmd_serve(argv: list[str]) -> int:
