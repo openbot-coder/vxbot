@@ -1,17 +1,20 @@
-"""v0.5.0 会话层：append-only session store（JSONL 文件后端）+ memory 机制。
+"""v0.5.0 会话层：SQLite session store（ConversationStore/FTS5）+ memory 机制。
 
-方案见 docs/v0.5.0-upgrade-plan.md §2：
-- Session：ConversationStore 子类接文件后端，entries.jsonl 只追加；
-  裁剪/compaction 只改模型视图，存储不丢消息（官方 save() 语义）。
+- Session：SQLiteConversationStore 落盘 `.vxbot/sessions.db`，append-only + 乐观并发 revision；
+  正文抽纯文本进 FTS5（trigram），供 bot-cli session-search。
 - Memory：memory.md 由模型用 bash 维护，裁剪触发时注入回上下文。
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import sqlite3
+import threading
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from pydantic import TypeAdapter
 from pydantic_ai.conversation import Conversation
@@ -21,147 +24,40 @@ from pydantic_ai.conversation_store import (
     ConversationRecord,
     ConversationStore,
 )
-from pydantic_ai.messages import ModelRequest, UserPromptPart
-
-from ..util import log
+from pydantic_ai.messages import (
+    BinaryContent,
+    CompactionPart,
+    ModelMessage,
+    ModelRequest,
+    RetryPromptPart,
+    TextContent,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.usage import RunUsage
 
 _ENTRY_ADAPTER = TypeAdapter(ConversationEntry)
 _RECORD_ADAPTER = TypeAdapter(ConversationRecord)
+_USAGE_ADAPTER = TypeAdapter(RunUsage)
+
+# FTS5 trigram 需要至少 3 个字符才能稳定命中；更短的查询降级为 LIKE
+_TRIGRAM_MIN = 3
 
 
 def task_key(task: str) -> str:
-    """任务标识：与 v0.4 transcript 同规则（任务文本 hash 前 12 位）。"""
+    """任务标识：任务文本 hash 前 12 位，作为会话 scope。"""
     return hashlib.sha256(task.encode("utf-8")).hexdigest()[:12]
 
 
-class FileConversationStore(ConversationStore):
-    """文件后端：每会话一个目录，entries.jsonl 只追加，record.json 存元数据。
-
-    append-only 语义在 write_record 落实：entries 只按行追加、从不改写；
-    record（head_id/revision/usage 等）整体原子替换。跨实例可见 = 崩溃恢复。
-    """
-
-    def __init__(self, root: Path) -> None:
-        self.root = Path(root)
-
-    def _conv_dir(self, conversation_id: str) -> Path:
-        return self.root / conversation_id
-
-    def _entries_path(self, conversation_id: str) -> Path:
-        return self._conv_dir(conversation_id) / "entries.jsonl"
-
-    def _record_path(self, conversation_id: str) -> Path:
-        return self._conv_dir(conversation_id) / "record.json"
-
-    def _load_entries(self, conversation_id: str) -> dict[str, ConversationEntry]:
-        path = self._entries_path(conversation_id)
-        entries: dict[str, ConversationEntry] = {}
-        if not path.exists():
-            return entries
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                entry = _ENTRY_ADAPTER.validate_json(line)
-            except Exception:  # 崩溃留下的半行/坏行：跳过，不拖垮整个会话
-                log(f"[session] 跳过无法解析的会话条目（{path.name}）")
-                continue
-            entries[entry.id] = entry
-        return entries
-
-    def _all_entries(self) -> dict[str, ConversationEntry]:
-        entries: dict[str, ConversationEntry] = {}
-        for path in sorted(self.root.glob("*/entries.jsonl")):
-            entries.update(self._load_entries(path.parent.name))
-        return entries
-
-    def _append_entries(self, conversation_id: str, new_entries: Sequence[ConversationEntry]) -> None:
-        if not new_entries:
-            return
-        path = self._entries_path(conversation_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
-            for entry in new_entries:
-                fh.write(_ENTRY_ADAPTER.dump_json(entry).decode("utf-8") + "\n")
-            fh.flush()
-
-    def _write_record(self, record: ConversationRecord) -> None:
-        path = self._record_path(record.conversation_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(_RECORD_ADAPTER.dump_json(record).decode("utf-8"), encoding="utf-8")
-        tmp.replace(path)
-
-    async def read_record(self, conversation_id: str) -> ConversationRecord | None:
-        path = self._record_path(conversation_id)
-        if not path.exists():
-            return None
-        return _RECORD_ADAPTER.validate_json(path.read_text(encoding="utf-8"))
-
-    async def read_records(self, *, scope: str | None = None, limit: int | None = None) -> Sequence[ConversationRecord]:
-        records = []
-        for path in sorted(self.root.glob("*/record.json")):
-            record = _RECORD_ADAPTER.validate_json(path.read_text(encoding="utf-8"))
-            if scope is None or record.scope == scope:
-                records.append(record)
-        records.sort(key=lambda r: r.updated_at, reverse=True)
-        return records[:limit] if limit is not None else records
-
-    async def write_record(
-        self,
-        record: ConversationRecord,
-        *,
-        new_entries: Sequence[ConversationEntry] = (),
-        expected_revision: str | None,
-    ) -> None:
-        stored = await self.read_record(record.conversation_id)
-        if (stored.revision if stored is not None else None) != expected_revision:
-            raise ConversationConflict(record.conversation_id)
-        entries = self._load_entries(record.conversation_id)
-        new_ids = {entry.id for entry in new_entries}
-        if record.head_id is not None and record.head_id not in entries and record.head_id not in new_ids:
-            raise ConversationConflict(record.conversation_id)
-        self._append_entries(record.conversation_id, new_entries)
-        if stored is not None:
-            record = replace(record, title=stored.title, metadata=stored.metadata)
-        self._write_record(record)
-
-    async def read_entry(self, entry_id: str) -> ConversationEntry:
-        entries = self._all_entries()
-        return entries[entry_id]
-
-    async def read_history(self, head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
-        # 文件后端一次读全量比按 parent_id 逐条查快，覆写基类的逐条实现
-        entries = self._all_entries()
-        chain: list[ConversationEntry] = []
-        entry_id = head_id
-        while entry_id is not None and (limit is None or len(chain) < limit):
-            entry = entries[entry_id]
-            chain.append(entry)
-            entry_id = entry.parent_id
-        chain.reverse()
-        return chain
-
-    async def delete_record(self, conversation_id: str, *, expected_revision: str) -> None:
-        stored = await self.read_record(conversation_id)
-        if stored is None or stored.revision != expected_revision:
-            raise ConversationConflict(conversation_id)
-        for path in (self._entries_path(conversation_id), self._record_path(conversation_id)):
-            path.unlink(missing_ok=True)
-        self._conv_dir(conversation_id).rmdir()
-
-    async def write_details(self, conversation_id, details, *, expected_revision, expected=None):
-        stored = await self.read_record(conversation_id)
-        if stored is None or stored.revision != expected_revision:
-            raise ConversationConflict(conversation_id)
-        if expected and any(getattr(stored, key) != value for key, value in expected.items()):
-            raise ConversationConflict(conversation_id)
-        if "title" in details:
-            stored.title = details["title"]
-        if "metadata" in details:
-            stored.metadata = dict(details["metadata"])
-        self._write_record(stored)
-        return stored
+async def load_latest(store: ConversationStore, scope: str) -> Conversation | None:
+    """按 scope 取最近一次会话（崩溃恢复/同任务续跑）；没有则 None。"""
+    records = await store.read_records(scope=scope, limit=1)
+    if not records:
+        return None
+    return await store.load(records[0].conversation_id, scope=scope)
 
 
 # ---------------------------------------------------------------------------
@@ -171,14 +67,6 @@ class FileConversationStore(ConversationStore):
 
 def memory_path(state_dir: Path, task: str) -> Path:
     return Path(state_dir) / "memory" / f"{task_key(task)}.md"
-
-
-async def load_latest(store: FileConversationStore, scope: str) -> Conversation | None:
-    """按 scope 取最近一次会话（崩溃恢复/同任务续跑）；没有则 None。"""
-    records = await store.read_records(scope=scope, limit=1)
-    if not records:
-        return None
-    return await store.load(records[0].conversation_id, scope=scope)
 
 
 def read_memory(path: Path) -> str:
@@ -198,3 +86,429 @@ def memory_message(path: Path) -> ModelRequest | None:
     if not content:
         return None
     return ModelRequest(parts=[UserPromptPart(content=f"[memory]\n{content}")])
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _content_texts(content: Any) -> list[str]:
+    """从 UserPromptPart / ToolReturnPart 的 content 里抽出可检索纯文本。"""
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [content]
+    if isinstance(content, (list, tuple)):
+        out: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                out.append(item)
+            elif isinstance(item, TextContent):
+                out.append(item.content)
+            elif isinstance(item, BinaryContent):
+                continue  # 图片/文件二进制不进全文索引
+            else:
+                url = getattr(item, "url", None)
+                if isinstance(url, str):
+                    out.append(url)
+                else:
+                    text = getattr(item, "content", None)
+                    if isinstance(text, str):
+                        out.append(text)
+        return out
+    return [str(content)]
+
+
+def extract_entry_text(message: ModelMessage) -> str:
+    """把一条消息抽成可检索文本（跳过二进制，避免 FTS 被 base64 污染）。"""
+    parts: list[str] = []
+    for part in getattr(message, "parts", []) or []:
+        if isinstance(part, UserPromptPart):
+            parts.extend(_content_texts(part.content))
+        elif isinstance(part, TextPart):
+            parts.append(part.content)
+        elif isinstance(part, ThinkingPart):
+            parts.append(part.content)
+        elif isinstance(part, CompactionPart):
+            if part.content:
+                parts.append(part.content)
+        elif isinstance(part, ToolReturnPart):
+            parts.extend(_content_texts(part.content))
+        elif isinstance(part, ToolCallPart):
+            parts.append(part.tool_name)
+            if part.args is not None:
+                try:
+                    parts.append(json.dumps(part.args, ensure_ascii=False, default=str))
+                except (TypeError, ValueError):
+                    parts.append(str(part.args))
+        elif isinstance(part, RetryPromptPart):
+            parts.extend(_content_texts(part.content))
+        else:
+            content = getattr(part, "content", None)
+            if isinstance(content, str):
+                parts.append(content)
+    return "\n".join(p for p in parts if p)
+
+
+def message_role(entry: ConversationEntry) -> str:
+    """给检索结果用的角色标签：user / tool / assistant / other。"""
+    message = entry.message
+    kind = getattr(message, "kind", "")
+    roles: list[str] = []
+    for part in getattr(message, "parts", []) or []:
+        part_kind = getattr(part, "part_kind", "") or getattr(part, "kind", "")
+        if part_kind == "user-prompt":
+            roles.append("user")
+        elif part_kind in ("tool-return", "builtin-tool-return"):
+            roles.append("tool")
+        elif part_kind == "retry-prompt":
+            roles.append("retry")
+        elif part_kind in ("text", "thinking"):
+            roles.append("assistant")
+        elif part_kind in ("tool-call", "builtin-tool-call"):
+            roles.append("tool-call")
+        else:
+            roles.append("other")
+    if not roles:
+        return "assistant" if kind == "response" else "user" if kind == "request" else "other"
+    # 混合时优先展示用户消息，其次工具，最后助手
+    for preferred in ("user", "tool", "retry", "tool-call", "assistant"):
+        if preferred in roles:
+            return preferred
+    return roles[0]
+
+
+def _fts_match_query(query: str) -> str:
+    escaped = query.replace('"', '""')
+    return f'"{escaped}"'
+
+
+def _like_pattern(query: str) -> str:
+    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+class SQLiteConversationStore(ConversationStore):
+    """SQLite 后端：record 元数据 + entries 日志 + FTS5 正文索引。"""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._ensure_schema()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _ensure_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS conversations (
+                    conversation_id TEXT PRIMARY KEY,
+                    scope TEXT,
+                    revision TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    title TEXT,
+                    record_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_conv_scope_updated
+                    ON conversations(scope, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS entries (
+                    entry_id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    parent_id TEXT,
+                    kind TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    entry_json TEXT NOT NULL,
+                    entry_text TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_entries_conv
+                    ON entries(conversation_id);
+                CREATE INDEX IF NOT EXISTS idx_entries_parent
+                    ON entries(parent_id);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+                    entry_text,
+                    entry_id UNINDEXED,
+                    conversation_id UNINDEXED,
+                    tokenize='trigram'
+                );
+                """
+            )
+            self._conn.commit()
+
+    # -- 序列化 -----------------------------------------------------------
+
+    def _record_from_row(self, row: sqlite3.Row) -> ConversationRecord:
+        return _RECORD_ADAPTER.validate_json(row["record_json"])
+
+    def _entry_from_row(self, row: sqlite3.Row) -> ConversationEntry:
+        return _ENTRY_ADAPTER.validate_json(row["entry_json"])
+
+    # -- ConversationStore 原语 -----------------------------------------
+
+    async def read_record(self, conversation_id: str) -> ConversationRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT record_json FROM conversations WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()
+        return None if row is None else self._record_from_row(row)
+
+    async def read_records(self, *, scope: str | None = None, limit: int | None = None) -> Sequence[ConversationRecord]:
+        sql = "SELECT record_json FROM conversations"
+        params: list[Any] = []
+        if scope is not None:
+            sql += " WHERE scope = ?"
+            params.append(scope)
+        sql += " ORDER BY updated_at DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [self._record_from_row(row) for row in rows]
+
+    async def write_record(
+        self,
+        record: ConversationRecord,
+        *,
+        new_entries: Sequence[ConversationEntry] = (),
+        expected_revision: str | None,
+    ) -> None:
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute(
+                    "SELECT record_json FROM conversations WHERE conversation_id = ?",
+                    (record.conversation_id,),
+                ).fetchone()
+                stored = self._record_from_row(row) if row is not None else None
+                if (stored.revision if stored is not None else None) != expected_revision:
+                    raise ConversationConflict(record.conversation_id)
+
+                new_ids = {entry.id for entry in new_entries}
+                if record.head_id is not None and record.head_id not in new_ids:
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM entries WHERE entry_id = ?",
+                        (record.head_id,),
+                    ).fetchone()
+                    if exists is None:
+                        raise ConversationConflict(record.conversation_id)
+
+                created_at = _now_iso()
+                for entry in new_entries:
+                    text = extract_entry_text(entry.message)
+                    entry_json = _ENTRY_ADAPTER.dump_json(entry).decode("utf-8")
+                    self._conn.execute(
+                        """
+                        INSERT INTO entries(entry_id, conversation_id, parent_id, kind, created_at, entry_json, entry_text)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(entry_id) DO UPDATE SET
+                            conversation_id = excluded.conversation_id,
+                            parent_id = excluded.parent_id,
+                            kind = excluded.kind,
+                            entry_json = excluded.entry_json,
+                            entry_text = excluded.entry_text
+                        """,
+                        (
+                            entry.id,
+                            record.conversation_id,
+                            entry.parent_id,
+                            entry.kind,
+                            created_at,
+                            entry_json,
+                            text,
+                        ),
+                    )
+                    self._conn.execute(
+                        "DELETE FROM entries_fts WHERE entry_id = ?",
+                        (entry.id,),
+                    )
+                    self._conn.execute(
+                        "INSERT INTO entries_fts(entry_text, entry_id, conversation_id) VALUES (?, ?, ?)",
+                        (text, entry.id, record.conversation_id),
+                    )
+
+                if stored is not None:
+                    record = replace(record, title=stored.title, metadata=stored.metadata)
+
+                record_json = _RECORD_ADAPTER.dump_json(record).decode("utf-8")
+                self._conn.execute(
+                    """
+                    INSERT INTO conversations(conversation_id, scope, revision, updated_at, title, record_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(conversation_id) DO UPDATE SET
+                        scope = excluded.scope,
+                        revision = excluded.revision,
+                        updated_at = excluded.updated_at,
+                        title = excluded.title,
+                        record_json = excluded.record_json
+                    """,
+                    (
+                        record.conversation_id,
+                        record.scope,
+                        record.revision,
+                        record.updated_at.isoformat(),
+                        record.title,
+                        record_json,
+                    ),
+                )
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    async def read_entry(self, entry_id: str) -> ConversationEntry:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT entry_json FROM entries WHERE entry_id = ?",
+                (entry_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(entry_id)
+        return self._entry_from_row(row)
+
+    async def read_history(self, head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
+        chain: list[ConversationEntry] = []
+        entry_id = head_id
+        with self._lock:
+            while entry_id is not None and (limit is None or len(chain) < limit):
+                row = self._conn.execute(
+                    "SELECT entry_json FROM entries WHERE entry_id = ?",
+                    (entry_id,),
+                ).fetchone()
+                if row is None:
+                    break
+                entry = self._entry_from_row(row)
+                chain.append(entry)
+                entry_id = entry.parent_id
+        chain.reverse()
+        return chain
+
+    async def delete_record(self, conversation_id: str, *, expected_revision: str) -> None:
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute(
+                    "SELECT record_json FROM conversations WHERE conversation_id = ?",
+                    (conversation_id,),
+                ).fetchone()
+                stored = self._record_from_row(row) if row is not None else None
+                if stored is None or stored.revision != expected_revision:
+                    raise ConversationConflict(conversation_id)
+                self._conn.execute("DELETE FROM entries_fts WHERE conversation_id = ?", (conversation_id,))
+                self._conn.execute("DELETE FROM entries WHERE conversation_id = ?", (conversation_id,))
+                self._conn.execute("DELETE FROM conversations WHERE conversation_id = ?", (conversation_id,))
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    async def write_details(self, conversation_id, details, *, expected_revision, expected=None):
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute(
+                    "SELECT record_json FROM conversations WHERE conversation_id = ?",
+                    (conversation_id,),
+                ).fetchone()
+                stored = self._record_from_row(row) if row is not None else None
+                if stored is None or stored.revision != expected_revision:
+                    raise ConversationConflict(conversation_id)
+                if expected and any(getattr(stored, key) != value for key, value in expected.items()):
+                    raise ConversationConflict(conversation_id)
+                if "title" in details:
+                    stored.title = details["title"]
+                if "metadata" in details:
+                    stored.metadata = dict(details["metadata"])
+                record_json = _RECORD_ADAPTER.dump_json(stored).decode("utf-8")
+                self._conn.execute(
+                    "UPDATE conversations SET title = ?, record_json = ? WHERE conversation_id = ?",
+                    (stored.title, record_json, conversation_id),
+                )
+                self._conn.commit()
+                return stored
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    # -- 检索（供 bot-cli 使用） -------------------------------------------
+
+    def search(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None = None,
+        scope: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """全文检索 entry 正文。短查询（<3 字）走 LIKE，其余走 FTS5 trigram。"""
+        query = query.strip()
+        if not query:
+            return []
+        use_fts = len(query) >= _TRIGRAM_MIN
+        params: list[Any]
+        if use_fts:
+            sql = """
+                SELECT e.entry_id, e.conversation_id, e.parent_id, e.kind, e.created_at, e.entry_json,
+                       e.entry_text,
+                       snippet(entries_fts, 0, '', '', '…', 16) AS snip
+                FROM entries_fts
+                JOIN entries e ON e.entry_id = entries_fts.entry_id
+                LEFT JOIN conversations c ON c.conversation_id = e.conversation_id
+                WHERE entries_fts MATCH ?
+            """
+            params = [_fts_match_query(query)]
+        else:
+            sql = """
+                SELECT e.entry_id, e.conversation_id, e.parent_id, e.kind, e.created_at, e.entry_json,
+                       e.entry_text,
+                       substr(e.entry_text, max(1, instr(e.entry_text, ?) - 24), 72) AS snip
+                FROM entries e
+                LEFT JOIN conversations c ON c.conversation_id = e.conversation_id
+                WHERE e.entry_text LIKE ? ESCAPE '\\'
+            """
+            params = [query, _like_pattern(query)]
+        if conversation_id is not None:
+            sql += " AND e.conversation_id = ?"
+            params.append(conversation_id)
+        if scope is not None:
+            sql += " AND c.scope = ?"
+            params.append(scope)
+        sql += " ORDER BY e.created_at DESC LIMIT ?"
+        params.append(limit)
+
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            entry = self._entry_from_row(row)
+            scope_val = None
+            if row["conversation_id"]:
+                rec_row = self._conn.execute(
+                    "SELECT scope, title FROM conversations WHERE conversation_id = ?",
+                    (row["conversation_id"],),
+                ).fetchone()
+                if rec_row is not None:
+                    scope_val = rec_row["scope"]
+            results.append(
+                {
+                    "conversation_id": row["conversation_id"],
+                    "scope": scope_val,
+                    "entry_id": row["entry_id"],
+                    "created_at": row["created_at"],
+                    "role": message_role(entry),
+                    "snippet": (row["snip"] or "")[:200],
+                }
+            )
+        return results

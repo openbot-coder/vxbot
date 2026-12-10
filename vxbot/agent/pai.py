@@ -14,7 +14,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, SkipValidation
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, CompactionThreshold
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
@@ -60,6 +60,7 @@ class AgentDeps(BaseModel):
     output_tokens: int = 0
     empty_replies: int = 0
     last_tool: dict[str, str] = Field(default_factory=dict)
+    last_thinking: str = ""
 
 
 def notify_progress(callback, **event: Any) -> None:
@@ -104,6 +105,7 @@ class VxHarness(AbstractCapability[Any]):
             input_tokens=deps.input_tokens,
             cached_tokens=deps.cached_tokens,
             output_tokens=deps.output_tokens,
+            thinking=deps.last_thinking,
             **deps.last_tool,
         )
         return request_context
@@ -118,6 +120,9 @@ class VxHarness(AbstractCapability[Any]):
         deps.output_tokens += int(usage.output_tokens or 0)
         calls = [p for p in response.parts if isinstance(p, ToolCallPart)]
         text = "".join(p.content for p in response.parts if isinstance(p, TextPart)).strip()
+        thinking = "".join(p.content for p in response.parts if isinstance(p, ThinkingPart)).strip()
+        if thinking:
+            deps.last_thinking = thinking
         if not calls and not text:
             deps.empty_replies += 1
             log(f"[harness] 模型空回复 {deps.empty_replies}/{EMPTY_LIMIT}（finish_reason={response.finish_reason}）")
@@ -195,12 +200,14 @@ def build_instructions(shell: str, mem_path: Path | None = None) -> str:
 def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) -> Agent[AgentDeps, str]:
     shell = resolve_shell(cfg)
     fraction = float(getattr(cfg, "compaction_fraction", 0) or 0.85)
+    window = int(getattr(cfg, "context_window", 0) or 100_000_000)
     agent: Agent[AgentDeps, str] = Agent(
         model or build_model(cfg),
         instructions=build_instructions(shell, mem_path),
         deps_type=AgentDeps,
         # CompactionThreshold 只负责按上下文占比喊裁剪，算法在 VxHarness.compact_history
-        capabilities=[CompactionThreshold(fraction=fraction), VxHarness()],
+        # context_window：自定义模型名（如 fast）无 profile 时的窗口，默认 100M tokens
+        capabilities=[CompactionThreshold(fraction=fraction, context_window=window), VxHarness()],
         # 空回复/截断 nudge 走 ModelRetry：预算放开到步数上限，真正的上限由
         # UsageLimits(request_limit) 与 VxHarness 的空回复计数负责
         retries={"output": max(EMPTY_LIMIT, int(cfg.max_steps or 1))},
@@ -226,6 +233,7 @@ def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) ->
             output_tokens=deps.output_tokens,
             description=description,
             command=command,
+            thinking=deps.last_thinking,
         )
         output_path = Path(deps.cfg.state_dir) / "outputs" / f"{uuid4().hex[:12]}.txt"
         result = run_command(command, deps.cfg, output_path)
@@ -239,6 +247,7 @@ def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) ->
             description=description,
             command=command,
             output=result,
+            thinking=deps.last_thinking,
         )
         deps.last_tool = {"description": description, "command": command, "output": result}
         return result

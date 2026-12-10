@@ -18,6 +18,7 @@ dependencies = [
 
 [project.scripts]
 vxbot = "vxbot.cli:main"
+bot-cli = "vxbot.bot_cli:main"
 
 [build-system]
 requires = ["hatchling"]

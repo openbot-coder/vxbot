@@ -128,10 +128,13 @@ def format_progress(event: dict[str, Any], started: float) -> str:
     )
     description = clip(redact_secrets(str(event.get("description") or "")), 80)
     command = clip(redact_secrets(str(event.get("command") or "")).replace("`", "'"), 120)
+    thinking = clip(redact_secrets(str(event.get("thinking") or "").replace("\n", " ")), 200)
     output = clip(redact_secrets(str(event.get("output") or "")[-300:]), 300)
     lines = [head, f"- 动作：{phase}"]
     if phase_key == "waiting_model":
         # 说明刚把什么交给了模型、正在等它基于什么做决定
+        if thinking:
+            lines.append(f"- 思考：{thinking}")
         if command:
             detail = f"- 已回报：`{command}`"
             if description:
@@ -144,7 +147,9 @@ def format_progress(event: dict[str, Any], started: float) -> str:
     else:
         if description:
             lines.append(f"- 说明：{description}")
-        if command:
+        if thinking:
+            lines.append(f"- 思考：{thinking}")
+        elif command:
             lines.append(f"- 命令：`{command}`")
         if output:
             lines.append(f"- 最近输出：{output}")

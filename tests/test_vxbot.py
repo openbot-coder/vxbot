@@ -72,6 +72,21 @@ def make_cfg(state_dir, **overrides):
     return SimpleNamespace(**values)
 
 
+def session_entries_text(state_dir) -> str:
+    """读 SQLite 会话库里的全部 entry JSON（替代旧 entries.jsonl 扫描）。"""
+    import sqlite3
+
+    db = Path(state_dir) / "sessions.db"
+    if not db.exists():
+        return ""
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute("SELECT entry_json FROM entries").fetchall()
+    finally:
+        conn.close()
+    return "\n".join(row[0] for row in rows)
+
+
 class ScriptModel:
     """按脚本回放 ModelResponse；记录每轮收到的消息历史（FunctionModel 内核）。"""
 
@@ -185,7 +200,7 @@ def test_run_agent_cancel_saves_partial(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(agent_core.run_agent("取消任务", make_cfg(tmp_path), model=FunctionModel(function=cancelled)))
 
-    entries_text = "\n".join(p.read_text(encoding="utf-8") for p in (tmp_path / "sessions").glob("*/entries.jsonl"))
+    entries_text = session_entries_text(tmp_path)
     assert "取消任务" in entries_text
 
 
@@ -251,7 +266,7 @@ def test_run_agent_hits_step_limit_without_fresh_session(tmp_path):
     result = asyncio.run(agent_core.run_agent("步数上限", cfg, model=script.model))
 
     assert result.startswith("已达最大步数")
-    entries_text = "\n".join(p.read_text(encoding="utf-8") for p in (tmp_path / "sessions").glob("*/entries.jsonl"))
+    entries_text = session_entries_text(tmp_path)
     assert "步数上限" in entries_text  # 用户请求已保底，复跑可续
 
 
@@ -283,7 +298,7 @@ def test_truncated_reply_continues_instead_of_returning(tmp_path):
     history_text = "\n".join(str(m) for m in script.calls[1])
     assert "答案写到一半" in history_text  # 半截内容保留在上下文里
     assert "被截断" in history_text  # 截断提示送达模型
-    entries_text = "\n".join(p.read_text(encoding="utf-8") for p in (tmp_path / "sessions").glob("*/entries.jsonl"))
+    entries_text = session_entries_text(tmp_path)
     assert "完整的最终答案" in entries_text  # session 落盘含最终答复
 
 
@@ -416,6 +431,14 @@ def test_config_from_config_json(tmp_path):
     assert config_from_config_json(data, workspace).compaction_fraction == 0.85  # 默认值
     data["agent"]["compaction_fraction"] = 0.5
     assert config_from_config_json(data, workspace).compaction_fraction == 0.5
+
+    assert config_from_config_json(data, workspace).context_window == 100_000_000  # 默认 100M
+    data["agent"]["context_window"] = 200_000
+    assert config_from_config_json(data, workspace).context_window == 200_000
+    with pytest.raises(SystemExit, match="context_window"):
+        config_from_config_json({**data, "agent": {**data["agent"], "context_window": 0}}, workspace)
+    with pytest.raises(SystemExit, match="context_window"):
+        config_from_config_json({**data, "agent": {**data["agent"], "context_window": "abc"}}, workspace)
 
     data["agent"]["shell"] = "cmd"
     assert config_from_config_json(data, workspace).agent_shell == "cmd"
@@ -674,6 +697,25 @@ def test_format_progress_waiting_model_shows_what_was_reported():
     assert "已回报：`git log --oneline -3`（检查 CI 日志）" in text
     assert "回报内容：d704e98 新增 CI" in text
     assert "等待模型根据上一步结果决定下一步" in text
+
+    event["thinking"] = "先看最近提交再对照 CI 日志"
+    text = format_progress(event, started)
+    assert "思考：先看最近提交再对照 CI 日志" in text
+    assert "已回报：`git log --oneline -3`" in text  # 回报仍保留
+
+
+def test_format_progress_prefers_thinking_over_command():
+    event = {
+        "phase": "running_tool",
+        "turn": 2,
+        "description": "修正字段引用并重新回测",
+        "command": "python bt2.py --recheck",
+        "thinking": "字段名是 vol1455 不是 ofi_denom，先改脚本再跑一遍回测",
+    }
+    text = format_progress(event, time.monotonic())
+    assert "思考：" in text and "vol1455" in text
+    assert "命令：" not in text  # 有思考链时优先展示思考，不刷完整命令
+    assert "修正字段引用并重新回测" in text
 
 
 def test_format_progress_renders_and_redacts():

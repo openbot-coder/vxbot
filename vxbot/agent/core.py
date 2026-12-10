@@ -20,7 +20,7 @@ from pydantic_ai.usage import UsageLimits
 from ..config import Config
 from ..util import log
 from .pai import EMPTY_LIMIT, AgentDeps, EmptyReplyExceeded, build_agent
-from .session import FileConversationStore, load_latest, memory_path, task_key
+from .session import SQLiteConversationStore, load_latest, memory_path, task_key
 
 
 class Steer:
@@ -91,7 +91,7 @@ def _caused_by(exc: BaseException, kind: type[BaseException]) -> bool:
     return False
 
 
-async def _save_captured(store: FileConversationStore, captured, scope: str) -> None:
+async def _save_captured(store: SQLiteConversationStore, captured, scope: str) -> None:
     """失败路径保底：把已产生的回合 append 落盘，同任务复跑可续。"""
     conv = getattr(captured, "conversation", None)
     if conv is None or not conv.messages:  # pragma: no cover - 空会话防御
@@ -113,33 +113,36 @@ async def run_agent(
     mem_path = memory_path(cfg.state_dir, task)
     deps = AgentDeps(cfg=cfg, on_progress=on_progress, steer=steer, mem_path=mem_path)
     agent = build_agent(cfg, model=model, mem_path=mem_path)
-    store = FileConversationStore(Path(cfg.state_dir) / "sessions")
+    store = SQLiteConversationStore(Path(cfg.state_dir) / "sessions.db")
     scope = task_key(task)
-    conversation = await load_latest(store, scope)
+    try:
+        conversation = await load_latest(store, scope)
 
-    with capture_run_conversation() as captured:
-        try:
-            result = await agent.run(
-                build_user_content(task, attachments),
-                deps=deps,
-                conversation=conversation,
-                usage_limits=UsageLimits(request_limit=cfg.max_steps),
-            )
-        except UsageLimitExceeded:
-            await _save_captured(store, captured, scope)  # pragma: no cover - 达到步数上限
-            return f"已达最大步数 {cfg.max_steps}，任务未完成。"
-        except Exception as exc:
-            await _save_captured(store, captured, scope)
-            if _caused_by(exc, EmptyReplyExceeded):
-                return f"模型连续 {EMPTY_LIMIT} 轮空回复，任务未完成。"
-            log(f"LLM 调用终止：{type(exc).__name__}: {exc}")
-            return f"LLM 调用失败，任务未完成：{type(exc).__name__}: {exc}"
-        except BaseException:
-            # 取消/中断（CancelledError 不是 Exception）：保底落盘后原样抛出
-            await _save_captured(store, captured, scope)
-            raise
+        with capture_run_conversation() as captured:
+            try:
+                result = await agent.run(
+                    build_user_content(task, attachments),
+                    deps=deps,
+                    conversation=conversation,
+                    usage_limits=UsageLimits(request_limit=cfg.max_steps),
+                )
+            except UsageLimitExceeded:
+                await _save_captured(store, captured, scope)  # pragma: no cover - 达到步数上限
+                return f"已达最大步数 {cfg.max_steps}，任务未完成。"
+            except Exception as exc:
+                await _save_captured(store, captured, scope)
+                if _caused_by(exc, EmptyReplyExceeded):
+                    return f"模型连续 {EMPTY_LIMIT} 轮空回复，任务未完成。"
+                log(f"LLM 调用终止：{type(exc).__name__}: {exc}")
+                return f"LLM 调用失败，任务未完成：{type(exc).__name__}: {exc}"
+            except BaseException:
+                # 取消/中断（CancelledError 不是 Exception）：保底落盘后原样抛出
+                await _save_captured(store, captured, scope)
+                raise
 
-    await store.save(result, scope=scope)
+        await store.save(result, scope=scope)
+    finally:
+        store.close()
     footer = (
         f"————————————\n已完成，共 {deps.step} 步，"
         f"{(time.monotonic() - deps.started) / 60:.1f} 分钟，"
