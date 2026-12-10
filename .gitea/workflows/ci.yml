@@ -33,11 +33,15 @@ jobs:
           python3 -m venv .ci-venv
           .ci-venv/bin/python -m pip install --upgrade pip \
             -i https://pypi.tuna.tsinghua.edu.cn/simple || .ci-venv/bin/python -m pip install --upgrade pip
-          # 从项目元数据装运行依赖（pyproject [project.dependencies]），避免硬编码清单漏包；
-          # runner 的系统 Python 3.11 低于 requires-python（>=3.13），用 --ignore-requires-python 放行
-          .ci-venv/bin/python -m pip install --ignore-requires-python -e . ruff pytest pytest-cov pytest-timeout \
+          # 运行依赖从 pyproject 元数据取（不硬编码清单，避免漏包），正常解析让传递依赖
+          # （如 pyee）按 runner 的 Python 3.11 选兼容版本；--ignore-requires-python 只对
+          # 本包使用（requires-python >=3.13，runner 只有 3.11，冒烟可跑），配合 --no-deps
+          # 不污染传递依赖的版本选择
+          .ci-venv/bin/python -c "import tomllib; print(' '.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))" > /tmp/deps.txt
+          .ci-venv/bin/python -m pip install ruff pytest pytest-cov pytest-timeout $(cat /tmp/deps.txt) \
             -i https://pypi.tuna.tsinghua.edu.cn/simple \
-            || .ci-venv/bin/python -m pip install --ignore-requires-python -e . ruff pytest pytest-cov pytest-timeout
+            || .ci-venv/bin/python -m pip install ruff pytest pytest-cov pytest-timeout $(cat /tmp/deps.txt)
+          .ci-venv/bin/python -m pip install --ignore-requires-python --no-deps -e .
 
       - name: Lint
         run: |
