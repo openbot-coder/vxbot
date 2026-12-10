@@ -48,6 +48,8 @@ def run_command(command: str, cfg: Config, full_path: Path | None = None) -> str
             text=True,
             encoding="utf-8",
             errors="replace",
+            # 子进程不得占用终端 stdin：否则会吃掉回车，表现为「卡住要按回车才继续」
+            stdin=subprocess.DEVNULL,
             timeout=cfg.bash_timeout,
         )
     except subprocess.TimeoutExpired:  # pragma: no cover - 命令超时/启动失败，系统 IO 边界

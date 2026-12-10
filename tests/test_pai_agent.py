@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
@@ -76,3 +77,57 @@ def test_build_model_dispatches_native_providers(tmp_path):
 
     model = build_model(make_cfg(tmp_path, provider_name="deepseek", model="ds-x", base_url="https://api.deepseek.com"))
     assert type(model).__name__ == "OpenAIChatModel" and model.model_name == "ds-x"
+
+
+def test_build_agent_compaction_threshold_uses_context_window(tmp_path):
+    """自定义模型名无 profile 时，裁剪阈值必须带 context_window，否则不触发裁剪。"""
+    from pydantic_ai.capabilities import CompactionThreshold
+
+    def find_threshold(agent):
+        root = agent.root_capability
+        if isinstance(root, CompactionThreshold):
+            return root
+        for cap in getattr(root, "capabilities", None) or []:
+            if isinstance(cap, CompactionThreshold):
+                return cap
+        raise AssertionError("CompactionThreshold not found")
+
+    cfg = make_cfg(tmp_path, context_window=128_000)
+    agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))
+    threshold = find_threshold(agent)
+    assert threshold.context_window == 128_000
+    assert threshold.fraction == 0.85
+
+    cfg_default = make_cfg(tmp_path)
+    agent = build_agent(cfg_default, model=FunctionModel(function=lambda m, i: None))
+    threshold = find_threshold(agent)
+    assert threshold.context_window == 100_000_000
+
+
+def test_harness_captures_thinking_into_progress(tmp_path):
+    """模型 ThinkingPart 进入 last_thinking，并随工具进度一并上报。"""
+    from pydantic_ai.messages import ThinkingPart
+
+    events = []
+    script_thinking = "应该先查端口占用"
+
+    calls = []
+
+    def scripted(messages, info):
+        calls.append(1)
+        if len(calls) == 1:
+            return ModelResponse(
+                parts=[
+                    ThinkingPart(content=script_thinking),
+                    ToolCallPart(tool_name="bash", args={"command": "echo hi", "description": "跑一下"}, tool_call_id="c1"),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="完成")])
+
+    cfg = make_cfg(tmp_path)
+    result = asyncio.run(
+        build_agent(cfg, model=FunctionModel(function=scripted)).run("任务", deps=AgentDeps(cfg=cfg, on_progress=events.append))
+    )
+    assert result.output
+    thinking_events = [e for e in events if e.get("thinking")]
+    assert thinking_events and all(e["thinking"] == script_thinking for e in thinking_events)

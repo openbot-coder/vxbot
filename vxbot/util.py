@@ -1,8 +1,11 @@
-"""通用工具：日志、截断、脱敏与结构辅助。"""
+"""通用工具：日志初始化、截断、脱敏与结构辅助。"""
 
 from __future__ import annotations
 
+import logging
 import re
+import sys
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from rich.console import Console
@@ -10,9 +13,84 @@ from rich.console import Console
 CONSOLE = Console()
 ERR_CONSOLE = Console(stderr=True, highlight=False)
 
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+_LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s  %(message)s"
+_DATE_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
 
-def log(message: str) -> None:
-    ERR_CONSOLE.print(message, markup=False, highlight=False)
+# SDK 等第三方的嘈杂 INFO（下载进度、队列长度等）压到 DEBUG，避免污染默认 INFO 输出
+_SDK_INFO_NOISE = re.compile(
+    r"(Reply message sent|Reply ack received|queue length|Downloading|downloaded successfully"
+    r"|Establishing WebSocket|Disconnecting|File downloaded)",
+    re.IGNORECASE,
+)
+
+
+class _SdkLogger:
+    """AiBot SDK 的 Logger 适配器：接进标准 logging，默认压掉 DEBUG 级噪音。"""
+
+    def __init__(self, logger: logging.Logger) -> None:
+        self._logger = logger
+
+    def debug(self, message: str, *args: object) -> None:
+        self._logger.debug(message, *args)
+
+    def info(self, message: str, *args: object) -> None:
+        text = str(message)
+        level = logging.DEBUG if _SDK_INFO_NOISE.search(text) else logging.INFO
+        self._logger.log(level, text, *args)
+
+    def warn(self, message: str, *args: object) -> None:
+        self._logger.warning(message, *args)
+
+    def error(self, message: str, *args: object) -> None:
+        self._logger.error(message, *args)
+
+
+def sdk_logger() -> _SdkLogger:
+    """给 wecom-aibot SDK 用的 logger，走 vxbot 日志管道。"""
+    return _SdkLogger(logging.getLogger("vxbot.sdk"))
+
+
+def normalize_log_level(value: str | None, default: str = "INFO") -> str:
+    level = str(value or default).strip().upper()
+    if level == "WARN":
+        level = "WARNING"
+    if level not in LOG_LEVELS:
+        raise SystemExit(f"log_level 必须是 {'/'.join(LOG_LEVELS)} 之一，收到：{value!r}")
+    return level
+
+
+def setup_logging(level: str = "INFO", log_dir: Path | None = None) -> None:
+    """配置 vxbot 根 logger：stderr 镜像 + 可选落盘 `.vxbot/logs/`。
+
+    落盘失败不影响主流程；密钥在消息进 handler 前由调用方 `redact_secrets` 处理。
+    """
+    level_name = normalize_log_level(level)
+    root = logging.getLogger("vxbot")
+    root.setLevel(level_name)
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+        handler.close()
+
+    formatter = logging.Formatter(_LOG_FORMAT, datefmt=_DATE_FORMAT)
+    stream = logging.StreamHandler(sys.stderr)
+    stream.setFormatter(formatter)
+    root.addHandler(stream)
+
+    if log_dir is not None:
+        try:
+            log_dir = Path(log_dir)
+            log_dir.mkdir(parents=True, exist_ok=True)
+            file_handler = RotatingFileHandler(
+                log_dir / "vxbot.log",
+                maxBytes=10 * 1024 * 1024,
+                backupCount=5,
+                encoding="utf-8",
+            )
+            file_handler.setFormatter(formatter)
+            root.addHandler(file_handler)
+        except OSError:
+            root.warning("日志文件不可写，仅输出到 stderr：log_dir=%s", log_dir)
 
 
 def as_dict(value) -> dict:

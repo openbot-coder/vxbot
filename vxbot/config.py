@@ -39,6 +39,9 @@ class Config(BaseModel):
     wecom_task_timeout: int = Field(default=0, ge=0)
     agent_shell: str = "auto"
     compaction_fraction: float = Field(default=0.85, gt=0, le=1)
+    # 自定义模型名（如 fast）无内置 profile 时，裁剪阈值按此窗口估算
+    context_window: int = Field(default=100_000_000, ge=1)
+    log_level: str = "INFO"
 
     @field_validator("provider_name")
     @classmethod
@@ -51,6 +54,12 @@ def env_int(name: str, default: int) -> int:
         return int(os.environ.get(name) or str(default))
     except ValueError as exc:  # pragma: no cover - 非整数环境变量，运行期配置错误
         raise SystemExit(f"{name} 必须是整数") from exc
+
+
+def _log_level(agent: dict) -> str:
+    from .util import normalize_log_level
+
+    return normalize_log_level(agent.get("log_level") or os.environ.get("AGENT_LOG_LEVEL") or "INFO")
 
 
 def load_config() -> Config:
@@ -66,6 +75,7 @@ def load_config() -> Config:
         compaction_fraction = float(os.environ.get("AGENT_COMPACTION_FRACTION") or "0.85")
     except ValueError as exc:  # pragma: no cover - 非数字阈值，运行期配置错误
         raise SystemExit("AGENT_COMPACTION_FRACTION 必须是数字") from exc
+    context_window = env_int("AGENT_CONTEXT_WINDOW", 100_000_000)
     return Config(
         api_key=api_key,
         base_url=os.environ.get("OPENAI_BASE_URL") or None,
@@ -88,6 +98,8 @@ def load_config() -> Config:
         wecom_task_timeout=env_int("WECOM_TASK_TIMEOUT", 0),
         agent_shell=os.environ.get("AGENT_SHELL") or "auto",
         compaction_fraction=compaction_fraction,
+        context_window=context_window,
+        log_level=_log_level({}),
     )
 
 
@@ -151,6 +163,17 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
     except ValueError as exc:  # pragma: no cover - 非数字阈值防御
         raise SystemExit("compaction_fraction 必须是数字") from exc
 
+    window_raw = agent.get("context_window")
+    if window_raw is not None and str(window_raw).strip() != "":
+        try:
+            context_window = int(window_raw)
+        except ValueError:
+            raise SystemExit("context_window 必须是正整数") from None
+        if context_window < 1:
+            raise SystemExit("context_window 必须是正整数")
+    else:
+        context_window = env_int("AGENT_CONTEXT_WINDOW", 100_000_000)
+
     return Config(
         api_key=str(provider.get("api_key")),
         base_url=str(provider.get("base_url") or "").strip() or None,
@@ -176,4 +199,6 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         wecom_task_timeout=section_int(wecom, "task_timeout", "WECOM_TASK_TIMEOUT", 0),
         agent_shell=str(agent.get("shell") or os.environ.get("AGENT_SHELL") or "auto"),
         compaction_fraction=compaction_fraction,
+        context_window=context_window,
+        log_level=_log_level(agent),
     )

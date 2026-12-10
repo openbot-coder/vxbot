@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -14,16 +16,17 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, SkipValidation
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, CompactionThreshold
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from ..config import Config
-from ..util import log
 from .compaction import make_compaction_result
 from .session import memory_message
 from .tools import SHELL_BASH, SHELL_CMD, SHELL_POWERSHELL, resolve_shell, run_command
+
+logger = logging.getLogger(__name__)
 
 SHELL_HINTS = {
     SHELL_BASH: "要执行的 bash 命令（支持管道、&&、head/grep/tail 等常用语法）。",
@@ -38,10 +41,8 @@ EMPTY_NUDGE = (
 )
 TRUNCATION_NUDGE = "[harness] 上一条输出达到长度上限被截断，请从中断处继续，不要重复已输出的内容。"
 
-
 class EmptyReplyExceeded(Exception):
     """模型连续空回复超过上限，任务终止（run_agent 转成诊断文本）。"""
-
 
 class AgentDeps(BaseModel):
     """注入工具/钩子的运行依赖：配置、进度回调、steer 队列与计费状态。
@@ -60,7 +61,7 @@ class AgentDeps(BaseModel):
     output_tokens: int = 0
     empty_replies: int = 0
     last_tool: dict[str, str] = Field(default_factory=dict)
-
+    last_thinking: str = ""
 
 def notify_progress(callback, **event: Any) -> None:
     """把进度事件交给回调；回调出错不能影响 Agent 主循环。"""
@@ -69,12 +70,10 @@ def notify_progress(callback, **event: Any) -> None:
     try:
         callback(event)
     except Exception as exc:  # pragma: no cover - 回调异常隔离
-        log(f"进度回调异常：{type(exc).__name__}: {exc}")
-
+        logger.warning(f"进度回调异常：{type(exc).__name__}: {exc}")
 
 def status_line(step: int, chars: int, started: float) -> str:
     return f"[harness] turn {step} | context {chars:,} chars | {(time.monotonic() - started) / 60:.1f} min elapsed"
-
 
 class VxHarness(AbstractCapability[Any]):
     """v0.4 循环语义的框架挂点：steer 注入、状态行、空回复/截断 nudge、进度与计费。
@@ -104,6 +103,7 @@ class VxHarness(AbstractCapability[Any]):
             input_tokens=deps.input_tokens,
             cached_tokens=deps.cached_tokens,
             output_tokens=deps.output_tokens,
+            thinking=deps.last_thinking,
             **deps.last_tool,
         )
         return request_context
@@ -118,9 +118,12 @@ class VxHarness(AbstractCapability[Any]):
         deps.output_tokens += int(usage.output_tokens or 0)
         calls = [p for p in response.parts if isinstance(p, ToolCallPart)]
         text = "".join(p.content for p in response.parts if isinstance(p, TextPart)).strip()
+        thinking = "".join(p.content for p in response.parts if isinstance(p, ThinkingPart)).strip()
+        if thinking:
+            deps.last_thinking = thinking
         if not calls and not text:
             deps.empty_replies += 1
-            log(f"[harness] 模型空回复 {deps.empty_replies}/{EMPTY_LIMIT}（finish_reason={response.finish_reason}）")
+            logger.warning(f"[harness] 模型空回复 {deps.empty_replies}/{EMPTY_LIMIT}（finish_reason={response.finish_reason}）")
             if deps.empty_replies >= EMPTY_LIMIT:
                 raise EmptyReplyExceeded(f"模型连续 {EMPTY_LIMIT} 轮空回复")
             notify_progress(
@@ -134,7 +137,7 @@ class VxHarness(AbstractCapability[Any]):
             )
             raise ModelRetry(EMPTY_NUDGE)
         if not calls and response.finish_reason == "length":
-            log("[harness] 输出被截断（finish_reason=length），提示模型继续")
+            logger.debug("[harness] 输出被截断（finish_reason=length），提示模型继续")
             notify_progress(
                 deps.on_progress,
                 phase="truncated_retry",
@@ -150,7 +153,6 @@ class VxHarness(AbstractCapability[Any]):
         limit = max(4000, ctx.deps.cfg.output_limit * 3)
         mem = memory_message(ctx.deps.mem_path) if ctx.deps.mem_path else None
         return make_compaction_result(request, limit, extra=mem)
-
 
 def build_model(cfg: Config):
     """按 provider_name 分发：anthropic / google 走原生 SDK，其余按 OpenAI 兼容端点。
@@ -171,7 +173,6 @@ def build_model(cfg: Config):
     provider = OpenAIProvider(base_url=cfg.base_url, api_key=cfg.api_key)
     return OpenAIChatModel(cfg.model, provider=provider)
 
-
 def build_instructions(shell: str, mem_path: Path | None = None) -> str:
     memory_clause = ""
     if mem_path is not None:
@@ -191,23 +192,24 @@ def build_instructions(shell: str, mem_path: Path | None = None) -> str:
 {memory_clause}
 任务完成时不要调用工具，直接用文本回复（这是结束信号）。完成时说明产出了什么、放在哪里。"""
 
-
 def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) -> Agent[AgentDeps, str]:
     shell = resolve_shell(cfg)
     fraction = float(getattr(cfg, "compaction_fraction", 0) or 0.85)
+    window = int(getattr(cfg, "context_window", 0) or 100_000_000)
     agent: Agent[AgentDeps, str] = Agent(
         model or build_model(cfg),
         instructions=build_instructions(shell, mem_path),
         deps_type=AgentDeps,
         # CompactionThreshold 只负责按上下文占比喊裁剪，算法在 VxHarness.compact_history
-        capabilities=[CompactionThreshold(fraction=fraction), VxHarness()],
+        # context_window：自定义模型名（如 fast）无 profile 时的窗口，默认 100M tokens
+        capabilities=[CompactionThreshold(fraction=fraction, context_window=window), VxHarness()],
         # 空回复/截断 nudge 走 ModelRetry：预算放开到步数上限，真正的上限由
         # UsageLimits(request_limit) 与 VxHarness 的空回复计数负责
         retries={"output": max(EMPTY_LIMIT, int(cfg.max_steps or 1))},
     )
 
     @agent.tool
-    def bash(ctx: RunContext[AgentDeps], command: str, description: str) -> str:
+    async def bash(ctx: RunContext[AgentDeps], command: str, description: str) -> str:
         """在容器当前工作目录执行 shell 命令，返回合并的 stdout/stderr 和退出码。
 
         需要长时间运行的任务请自行后台化并写日志，再分步查看。
@@ -226,9 +228,11 @@ def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) ->
             output_tokens=deps.output_tokens,
             description=description,
             command=command,
+            thinking=deps.last_thinking,
         )
         output_path = Path(deps.cfg.state_dir) / "outputs" / f"{uuid4().hex[:12]}.txt"
-        result = run_command(command, deps.cfg, output_path)
+        # 放到线程池：长命令不堵事件循环（企微进度/stream 换流仍可推进）
+        result = await asyncio.to_thread(run_command, command, deps.cfg, output_path)
         notify_progress(
             deps.on_progress,
             phase="tool_done",
@@ -239,6 +243,7 @@ def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) ->
             description=description,
             command=command,
             output=result,
+            thinking=deps.last_thinking,
         )
         deps.last_tool = {"description": description, "command": command, "output": result}
         return result

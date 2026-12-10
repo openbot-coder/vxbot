@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable
 
 from pyee.asyncio import AsyncIOEventEmitter
 
-from .util import log
+logger = logging.getLogger(__name__)
 
 # 事件主题：IM 与 Agent 之间只通过这几条事件交流
 TOPIC_IM_MESSAGE = "im.message"  # 载荷 InboundMessage：用户消息进 Agent
 TOPIC_AGENT_PROGRESS = "agent.progress"  # 载荷 AgentEvent：执行进度回 IM
 TOPIC_AGENT_RESULT = "agent.result"  # 载荷 AgentResult：最终结果回 IM
-
 
 class MessageBus:
     """进程内事件总线（pyee.AsyncIOEventEmitter 内核）。
@@ -27,7 +27,7 @@ class MessageBus:
 
     @staticmethod
     def _on_error(exc: Exception) -> None:
-        log(f"消息总线 handler 异常：{type(exc).__name__}: {exc}")
+        logger.error(f"消息总线 handler 异常：{type(exc).__name__}: {exc}")
 
     def on(self, topic: str, handler: Callable[..., Any]) -> Callable[..., Any]:
         self._emitter.on(topic, handler)
