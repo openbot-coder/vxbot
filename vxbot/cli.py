@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 import sys
 import time
@@ -15,8 +16,9 @@ from .agent.runner import TaskRunner
 from .bus import MessageBus
 from .config import CONFIG_NAME, config_from_config_json, load_config, read_config_json
 from .im.wecom.bridge import WeComBridge
-from .util import log
+from .util import normalize_log_level, setup_logging
 
+logger = logging.getLogger(__name__)
 
 def read_task(argv: list[str]) -> str:  # pragma: no cover - TTY/stdin 读取
     if argv:
@@ -24,7 +26,6 @@ def read_task(argv: list[str]) -> str:  # pragma: no cover - TTY/stdin 读取
     if sys.stdin.isatty():
         return input("任务> ").strip()
     return sys.stdin.read().strip()
-
 
 async def supervise(name: str, factory) -> None:  # pragma: no cover - 常驻重启循环
     """常驻任务失败后指数退避重启，一个 job 挂掉不会拖垮另一个。"""
@@ -36,14 +37,13 @@ async def supervise(name: str, factory) -> None:  # pragma: no cover - 常驻重
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log(f"{name} 异常退出：{type(exc).__name__}: {exc}")
+            logger.error(f"{name} 异常退出：{type(exc).__name__}: {exc}")
         else:
             if time.monotonic() - started >= 60:
                 delay = 1
-        log(f"{name} 将在 {delay}s 后重启")
+        logger.info(f"{name} 将在 {delay}s 后重启")
         await asyncio.sleep(delay)
         delay = min(delay * 2, 60)
-
 
 async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
     """运行企业微信长连接（异常自动重启）。"""
@@ -54,7 +54,6 @@ async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
     bridge = WeComBridge(cfg, bus)
     await supervise("WeCom 长连接", bridge.run)
 
-
 def _force_exit(code: int) -> None:  # pragma: no cover - os._exit 会杀死测试进程
     """跳过线程池 / atexit 等待直接退出（Ctrl+C 兜底）。"""
     for stream in (sys.stdout, sys.stderr):
@@ -63,7 +62,6 @@ def _force_exit(code: int) -> None:  # pragma: no cover - os._exit 会杀死测�
         except Exception:
             pass
     os._exit(code)
-
 
 def _run_service(coro) -> None:
     """运行服务协程；Ctrl+C 时先取消任务做清理，然后立即强制退出。
@@ -79,10 +77,10 @@ def _run_service(coro) -> None:
     try:
         loop.run_until_complete(task)
     except KeyboardInterrupt:
-        log("收到 Ctrl+C，正在停止…")
+        logger.info("收到 Ctrl+C，正在停止…")
     except BaseException as exc:  # noqa: BLE001 - 退出路径要把真实原因打出来  # pragma: no cover - 非 Ctrl+C 异常退出
         code = 1
-        log(f"服务异常退出：{type(exc).__name__}: {exc}")
+        logger.error(f"服务异常退出：{type(exc).__name__}: {exc}")
         traceback.print_exc()
     finally:
         if not task.done():
@@ -92,9 +90,8 @@ def _run_service(coro) -> None:
         except BaseException:  # pragma: no cover - 清理阶段再次 Ctrl+C
             pass  # 清理阶段再次 Ctrl+C 也直接退出
         loop.close()
-        log("已手动停止" if code == 0 else "服务已退出（异常）")
+        logger.info("已手动停止" if code == 0 else "服务已退出（异常）")
         _force_exit(code)
-
 
 USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器人长连接
 
@@ -102,14 +99,12 @@ USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器�
   vxbot init [--workspace DIR] [--config PATH] [--force]
                                     交互式初始化：绑定大模型提供商与企业微信，写入配置文件
                                     （--force 重新绑定并覆盖已有配置；--config 指定配置文件，默认 <workspace>/config.json）
-  vxbot [--workspace DIR] [--config PATH]   常驻服务（config.json 优先，否则环境变量）
-  vxbot [--workspace DIR] --once "任务"      一次性执行任务
+  vxbot [--workspace DIR] [--config PATH] [--log-level LEVEL]   常驻服务（config.json 优先，否则环境变量）
+  vxbot [--workspace DIR] --once "任务" [--log-level LEVEL]      一次性执行任务
   vxbot serve                           常驻服务的兼容别名（等价于不带子命令的 vxbot）
   vxbot --help                              显示本帮助
 
-
 config.json 结构见 README；未提供 config.json 时从环境变量读取（OPENAI_API_KEY 等）。"""
-
 
 def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令测试与 code review 承担
     argv = sys.argv[1:]
@@ -131,6 +126,7 @@ def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令�
     parser = argparse.ArgumentParser(prog="vxbot", add_help=False)
     parser.add_argument("--workspace", default=".", help="workspace 目录（默认当前目录）")
     parser.add_argument("--config", default=None, help="配置文件路径（默认 <workspace>/config.json）")
+    parser.add_argument("--log-level", default=None, help="日志级别 DEBUG/INFO/WARNING/ERROR（默认 INFO）")
     parser.add_argument("task", nargs="*", help="任务描述（仅 --once 使用）")
     args = parser.parse_args(argv)
 
@@ -138,6 +134,10 @@ def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令�
     config_path = Path(args.config).expanduser().resolve() if args.config else workspace / CONFIG_NAME
     data = read_config_json(config_path)
     cfg = config_from_config_json(data, workspace) if data else load_config()
+    setup_logging(
+        normalize_log_level(args.log_level or getattr(cfg, "log_level", "INFO")),
+        log_dir=Path(cfg.state_dir) / "logs",
+    )
 
     if once:
         task = read_task(args.task)
@@ -148,5 +148,5 @@ def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令�
     if args.task:
         raise SystemExit("常驻模式不接受任务参数；一次性任务请用 --once '任务描述'")
 
-    log(f"vxbot 启动：config={config_path}, workspace={workspace}")
+    logger.info(f"vxbot 启动：config={config_path}, workspace={workspace}")
     _run_service(serve(cfg))

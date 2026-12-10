@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .agent.session import SQLiteConversationStore
 from .config import CONFIG_NAME, read_config_json
+from .util import normalize_log_level, setup_logging
 
 USAGE = """bot-cli：vxbot 管理命令行
 
@@ -116,16 +117,19 @@ def main(argv: list[str] | None = None) -> None:
     common = argparse.ArgumentParser(prog="bot-cli", add_help=True)
     common.add_argument("--workspace", default=".")
     common.add_argument("--state-dir", default=None)
+    common.add_argument("--log-level", default=None, help="日志级别 DEBUG/INFO/WARNING/ERROR（默认 INFO）")
 
     if command == "session-search":
         common.add_argument("query", nargs="*")
         common.add_argument("--session", default=None, help="限定 session：conversation_id 或 task scope")
         common.add_argument("--limit", type=int, default=20)
         args = common.parse_args(rest)
+        setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
         raise SystemExit(cmd_session_search(args))
     if command == "session-list":
         common.add_argument("--limit", type=int, default=20)
         args = common.parse_args(rest)
+        setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
         raise SystemExit(cmd_session_list(args))
 
     print(USAGE)

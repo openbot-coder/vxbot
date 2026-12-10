@@ -102,7 +102,7 @@ uv run vxbot init
 | 命令 | 说明 |
 | --- | --- |
 | `vxbot init [--workspace DIR] [--config PATH] [--force]` | 交互式初始化：绑定提供商与模型、扫码创建企微机器人、验证管理员、写配置文件；`--force` 重新绑定并覆盖已有配置（更新模式），`--config` 指定配置文件（默认 `<workspace>/config.json`） |
-| `vxbot [--workspace DIR] [--config PATH]` | 常驻服务；`config.json` 优先，缺失时回落环境变量 |
+| `vxbot [--workspace DIR] [--config PATH] [--log-level LEVEL]` | 常驻服务；`config.json` 优先，缺失时回落环境变量；日志级别 `DEBUG`/`INFO`/`WARNING`/`ERROR`（默认 `INFO`） |
 | `vxbot [--workspace DIR] --once "任务"` | 一次性执行任务 |
 | `vxbot serve` | 常驻服务的兼容别名（0.3.0 起可省略，等价于不带子命令的 `vxbot`） |
 | `vxbot --help` | 帮助 |
@@ -161,12 +161,13 @@ uv run vxbot init
 | `AGENT_PROVIDER` | 模型提供商：`anthropic` / `google`（原生 SDK），其余按 OpenAI 兼容端点 | `openai` |
 | `AGENT_COMPACTION_FRACTION` | 上下文裁剪触发阈值（占上下文窗比例，`config.json` 的 `agent.compaction_fraction` 优先） | `0.85` |
 | `AGENT_CONTEXT_WINDOW` | 裁剪阈值参照的上下文窗 tokens（`config.json` 的 `agent.context_window` 优先） | `100000000` |
+| `AGENT_LOG_LEVEL` | 日志级别 `DEBUG`/`INFO`/`WARNING`/`ERROR`（`config.json` 的 `agent.log_level` / `--log-level` 优先） | `INFO` |
 | `AGENT_MAX_STEPS` | Agent 最大轮数（每轮可含多个工具调用） | `1000` |
 | `AGENT_SHELL` | 命令执行 shell：`bash` / `cmd` / `powershell` / `auto` | `auto` |
 | `BASH_TIMEOUT` | 单条命令超时（秒） | `60` |
 | `AGENT_OUTPUT_LIMIT` | 单次工具结果截断字符数 | `8000` |
 | `BASH_WORKDIR` | 命令执行工作目录 | 进程当前目录 |
-| `AGENT_STATE_DIR` | 会话 / memory / 完整输出目录 | `<工作目录>/.vxbot` |
+| `AGENT_STATE_DIR` | 会话 / memory / 日志 / 完整输出目录 | `<工作目录>/.vxbot` |
 | `WECOM_AIBOT_ID` | 企业微信智能机器人 Bot ID；配置后启用长连接 | 无 |
 | `WECOM_AIBOT_SECRET` | 长连接专用 Secret | 无 |
 | `WECOM_WS_URL` | 长连接地址 | `wss://openws.work.weixin.qq.com` |
@@ -223,6 +224,7 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：`bash` 工具用类型化函数签名定义（签名即 schema），`VxHarness` 能力把 v0.4 的 harness 语义挂进框架钩子。
 
 - **会话（append-only）**：每个任务按文本哈希对应 `scope`，消息日志存 `.vxbot/sessions.db`（SQLite：`conversations` + `entries` + FTS5 全文索引），落盘走 `ConversationStore` 语义——存储只增不改，上下文裁剪只影响发给模型的视图。同任务复跑自动续上下文；任何失败路径（含步数上限）都把已捕获回合保底落盘，复跑可续。
+- **日志**：标准 `logging` 直调，落盘 `<state_dir>/logs/vxbot.log`（10MB×5 轮转）并镜像 stderr；级别 `agent.log_level` / `AGENT_LOG_LEVEL` / `--log-level`（默认 `INFO`）。企微 SDK 日志接入同一管道，默认压掉回执/队列等 DEBUG 噪音。
 - **memory（模型可写笔记）**：`memory.md` 由模型用 bash 自由读写，记录长程任务的关键事实；上下文裁剪触发时框架把它的当前内容注入回上下文（compaction 在前、memory 在后），笔记独立于会话、跨裁剪存活。
 - **裁剪**：`CompactionThreshold`（默认占上下文窗 85%）触发，`compact_messages` 保头部 + 尾部（含工具交换），中间以 `CompactionPart` 摘要（`[已省略 N 条历史消息…]`）替代；切口只落安全边界，绝不拆散工具调用与其结果；模型超窗时框架自动压缩并重试一次。
 - **steer**：同会话后续消息在工具间隙注入当前对话（`enqueue`），已并入的随主任务收口，收尾 race 窗口里未消费的转成新任务，不丢消息。
@@ -248,8 +250,8 @@ uv run ruff format --check .  # 格式检查（ruff format . 自动修正）
 
 ```bash
 # 1. 确认 pyproject.toml 的 version 与要发布的版本一致
-git tag -a v0.5.0 -m "v0.5.0"
-git push origin v0.5.0
+git tag -a v0.5.1 -m "v0.5.1"
+git push origin v0.5.1
 ```
 
 随后在 Gitea 上基于该 tag **发布 Release**（`release: published`）即触发 `.gitea/workflows/release-publish-pypi.yml`：校验 `tag` 与 `version` 一致（`v0.5.0` 或 `0.5.0` 均可），`python -m build` 后 `twine upload`（需仓库 secret `PYPI_API_TOKEN`）。也可以在 Actions 页面手动 `workflow_dispatch` 触发。
@@ -293,4 +295,6 @@ docker run -d --name vxbot --restart unless-stopped \
 
 ## 当前状态
 
-v0.5.0：Agent 迁移 pydantic-ai（类型化 bash 工具 + 框架驱动循环），会话语义改造——append-only session（`ConversationStore`/JSONL）+ 模型可写 `memory.md`（裁剪时注入，长程任务不丢事实），废除 transcript 模型自编辑（长程幻觉温床）；上下文裁剪自写 `compact_messages`（切口不拆 tool 配对，`CompactionPart` 摘要）；失败保底落盘可续跑；多模型提供商（`anthropic` / `google` 原生 SDK，其余 OpenAI 兼容）。v0.4.0 的入站多媒体与 steer 会话语义保留。暂无人工确认机制；出站多媒体工具开发中（GitHub #1）。设计与迁移记录见 [docs/v0.5.0-upgrade-plan.md](docs/v0.5.0-upgrade-plan.md)。
+v0.5.1：会话存储改为 SQLite（`.vxbot/sessions.db` + FTS5，JSONL 会话下线），新增 `bot-cli session-search` / `session-list`；进度播报展示模型思考链（`ThinkingPart`）；日志落盘 `.vxbot/logs/`（级别可配，默认 INFO）并压掉企微 SDK 噪音；裁剪阈值默认 `context_window` 100M；bash 子进程 stdin 接 DEVNULL 并移出事件循环（修「卡住要按回车」）。v0.5.0 的 pydantic-ai 会话/memory、多 provider 语义保留。设计记录见 [docs/v0.5.0-upgrade-plan.md](docs/v0.5.0-upgrade-plan.md)。
+
+v0.5.0：Agent 迁移 pydantic-ai（类型化 bash 工具 + 框架驱动循环），会话语义改造——append-only session（`ConversationStore`/JSONL）+ 模型可写 `memory.md`（裁剪时注入，长程任务不丢事实），废除 transcript 模型自编辑（长程幻觉温床）；上下文裁剪自写 `compact_messages`（切口不拆 tool 配对，`CompactionPart` 摘要）；失败保底落盘可续跑；多模型提供商（`anthropic` / `google` 原生 SDK，其余 OpenAI 兼容）。v0.4.0 的入站多媒体与 steer 会话语义保留。暂无人工确认机制；出站多媒体工具开发中（GitHub #1）。

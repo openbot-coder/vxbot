@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import suppress
 from typing import Any
 
@@ -10,11 +11,11 @@ from pydantic import BaseModel
 
 from ..bus import TOPIC_AGENT_PROGRESS, TOPIC_AGENT_RESULT, TOPIC_IM_MESSAGE, MessageBus
 from ..config import Config
-from ..util import log
 from .core import Steer, run_agent
 
-STEER_NOTICE = "已并入进行中的任务：补充内容已注入当前对话，结果将随当前任务的回复送达。"
+logger = logging.getLogger(__name__)
 
+STEER_NOTICE = "已并入进行中的任务：补充内容已注入当前对话，结果将随当前任务的回复送达。"
 
 class AgentEvent(BaseModel):
     """一次进度回调：msgid 关联到发起消息，event 是 run_agent 的进度字典。"""
@@ -22,13 +23,11 @@ class AgentEvent(BaseModel):
     msgid: str
     event: dict[str, Any]
 
-
 class AgentResult(BaseModel):
     """任务终态：msgid 关联到发起消息。"""
 
     msgid: str
     text: str
-
 
 class TaskRunner:
     """消费 im.message：同一会话的后续消息 steer 并入进行中的任务，不同会话并行（受全局并发上限）。
@@ -71,7 +70,7 @@ class TaskRunner:
             agent_task.cancel()
             with suppress(asyncio.CancelledError):
                 await agent_task  # 等取消收尾完成（run_agent 的保底落盘）
-            log(f"[harness] 任务超过最长执行时间（{self.cfg.wecom_task_timeout}s），已终止")
+            logger.warning(f"[harness] 任务超过最长执行时间（{self.cfg.wecom_task_timeout}s），已终止")
             return "任务超过最长执行时间，已终止。"
         try:
             return str(agent_task.result())

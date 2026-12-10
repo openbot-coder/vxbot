@@ -41,6 +41,7 @@ class Config(BaseModel):
     compaction_fraction: float = Field(default=0.85, gt=0, le=1)
     # 自定义模型名（如 fast）无内置 profile 时，裁剪阈值按此窗口估算
     context_window: int = Field(default=100_000_000, ge=1)
+    log_level: str = "INFO"
 
     @field_validator("provider_name")
     @classmethod
@@ -53,6 +54,12 @@ def env_int(name: str, default: int) -> int:
         return int(os.environ.get(name) or str(default))
     except ValueError as exc:  # pragma: no cover - 非整数环境变量，运行期配置错误
         raise SystemExit(f"{name} 必须是整数") from exc
+
+
+def _log_level(agent: dict) -> str:
+    from .util import normalize_log_level
+
+    return normalize_log_level(agent.get("log_level") or os.environ.get("AGENT_LOG_LEVEL") or "INFO")
 
 
 def load_config() -> Config:
@@ -92,6 +99,7 @@ def load_config() -> Config:
         agent_shell=os.environ.get("AGENT_SHELL") or "auto",
         compaction_fraction=compaction_fraction,
         context_window=context_window,
+        log_level=_log_level({}),
     )
 
 
@@ -192,4 +200,5 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         agent_shell=str(agent.get("shell") or os.environ.get("AGENT_SHELL") or "auto"),
         compaction_fraction=compaction_fraction,
         context_window=context_window,
+        log_level=_log_level(agent),
     )

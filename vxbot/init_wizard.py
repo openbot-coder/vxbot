@@ -7,6 +7,7 @@ import asyncio
 import getpass
 import io
 import json
+import logging
 import secrets
 import sys
 import time
@@ -22,7 +23,9 @@ from rich.table import Table
 
 from .config import CONFIG_NAME, read_config_json, write_config_json
 from .im.wecom.bridge import wecom_text
-from .util import CONSOLE, as_dict, log
+from .util import CONSOLE, as_dict
+
+logger = logging.getLogger(__name__)
 
 WECOM_QR_GENERATE_URL = "https://work.weixin.qq.com/ai/qc/generate"
 WECOM_QR_POLL_URL = "https://work.weixin.qq.com/ai/qc/query_result"
@@ -30,7 +33,6 @@ WECOM_QR_TTL = 300
 WECOM_QR_POLL_INTERVAL = 3
 ADMIN_WAIT_TIMEOUT = 300
 VERIFY_CODE_TIMEOUT = 300
-
 
 def http_get_json(url: str) -> dict:  # pragma: no cover - 真实 HTTP，集成边界
     request = urllib.request.Request(url, headers={"accept": "application/json"})
@@ -40,7 +42,6 @@ def http_get_json(url: str) -> dict:  # pragma: no cover - 真实 HTTP，集成�
     except Exception as exc:
         raise RuntimeError(f"企微接口请求失败：{exc}") from exc
 
-
 def render_qr(url: str) -> str:
     qr = qrcode.QRCode(border=1)
     qr.add_data(url)
@@ -48,7 +49,6 @@ def render_qr(url: str) -> str:
     buffer = io.StringIO()
     qr.print_ascii(out=buffer, invert=True)
     return buffer.getvalue()
-
 
 def wecom_qr_start(source: str = "vxbot") -> tuple[str, str]:  # pragma: no cover - 企微扫码 HTTP
     """向企微申请扫码会话，返回 (scode, 授权链接)。"""
@@ -61,10 +61,8 @@ def wecom_qr_start(source: str = "vxbot") -> tuple[str, str]:  # pragma: no cove
         raise RuntimeError("企微扫码接口返回数据不完整，请重试")
     return scode, auth_url
 
-
 def wecom_qr_poll(scode: str) -> dict:  # pragma: no cover - 企微扫码 HTTP
     return as_dict(as_dict(http_get_json(f"{WECOM_QR_POLL_URL}?scode={scode}")).get("data"))
-
 
 def wecom_scan_bind(timeout: int = WECOM_QR_TTL) -> tuple[str, str]:  # pragma: no cover - 扫码 TTY + HTTP
     """扫码创建并绑定智能机器人，轮询直到拿到 bot_id / secret。"""
@@ -90,7 +88,6 @@ def wecom_scan_bind(timeout: int = WECOM_QR_TTL) -> tuple[str, str]:  # pragma: 
             time.sleep(WECOM_QR_POLL_INTERVAL)
     raise RuntimeError("扫码绑定超时（5 分钟），请重新运行 init")
 
-
 def choose_model(models: list[str], raw: str) -> str:
     raw = raw.strip()
     if not raw:
@@ -101,11 +98,9 @@ def choose_model(models: list[str], raw: str) -> str:
         return raw
     raise ValueError(f"无效选择：{raw}")
 
-
 def list_provider_models(api_key: str, base_url: str | None) -> list[str]:  # pragma: no cover - 真实 HTTP
     client = OpenAI(api_key=api_key, base_url=base_url or None, timeout=30.0)
     return sorted({m.id for m in client.models.list().data if getattr(m, "id", None)})
-
 
 def _is_auth_error(exc: Exception) -> bool:
     """判断模型接口错误是否为认证失败（401/403 等），是则应重新输入 api_key。"""
@@ -114,7 +109,6 @@ def _is_auth_error(exc: Exception) -> bool:
         return True
     name = type(exc).__name__
     return "Authentication" in name or "Permission" in name
-
 
 def _ask_text(
     message: str, default: str = "", secret: bool = False, required: bool = False
@@ -151,7 +145,6 @@ def _ask_text(
             continue
         return ""
 
-
 async def _ask_text_async(
     message: str, default: str = "", required: bool = False
 ) -> str:  # pragma: no cover - TTY 交互
@@ -177,7 +170,6 @@ async def _ask_text_async(
             CONSOLE.print("[yellow]输入不能为空（可按 Ctrl+C 取消）[/]")
             continue
         return ""
-
 
 def _ask_select(message: str, choices: list[str]) -> str:  # pragma: no cover - TTY 交互
     """交互式选择（questionary）；不可用时回落编号/名称输入。"""
@@ -205,7 +197,6 @@ def _ask_select(message: str, choices: list[str]) -> str:  # pragma: no cover - 
         except ValueError as exc:
             CONSOLE.print(f"[yellow]{exc}，请重新选择[/]")
 
-
 def select_model_interactive(api_key: str, base_url: str | None) -> tuple[str, str]:  # pragma: no cover - TTY + HTTP
     """拉取可用模型供选择，返回 (api_key, model)；认证失败时提示重新输入 api_key。"""
     while True:
@@ -216,7 +207,7 @@ def select_model_interactive(api_key: str, base_url: str | None) -> tuple[str, s
                 CONSOLE.print(f"[red]认证失败：[/]{exc}")
                 api_key = _ask_text("api_key 不正确，请重新输入（输入不回显）：", secret=True, required=True)
                 continue
-            log(f"获取模型列表失败：{type(exc).__name__}: {exc}")
+            logger.warning(f"获取模型列表失败：{type(exc).__name__}: {exc}")
             model = _ask_text("无法获取模型列表，请直接输入模型名：", required=True)
             return api_key, model
         if not models:
@@ -224,7 +215,6 @@ def select_model_interactive(api_key: str, base_url: str | None) -> tuple[str, s
             return api_key, model
         model = _ask_select("选择模型：", models)
         return api_key, choose_model(models, model)
-
 
 def prompt_provider() -> dict:  # pragma: no cover - TTY 交互
     provider_name = _ask_text(
@@ -234,7 +224,6 @@ def prompt_provider() -> dict:  # pragma: no cover - TTY 交互
     api_key = _ask_text("api_key（输入不回显）：", secret=True, required=True)
     api_key, model = select_model_interactive(api_key, base_url or None)
     return {"provider_name": provider_name, "base_url": base_url, "api_key": api_key, "model": model}
-
 
 async def _wait_admin(events: asyncio.Queue, timeout: float) -> tuple[str, str]:
     """等待第一个用户消息/入会话事件，返回 (userid, 发送目标)。"""
@@ -249,16 +238,14 @@ async def _wait_admin(events: asyncio.Queue, timeout: float) -> tuple[str, str]:
             continue
         return user, str(body.get("chatid") or "") or user
 
-
 async def _safe_send(client: WSClient, target: str, content: str) -> bool:
     """主动发送企微消息（markdown）；回执失败只记日志，不中断 init 流程。"""
     try:
         await client.send_message(target, {"msgtype": "markdown", "markdown": {"content": content}})
         return True
     except Exception as exc:
-        log(f"企微消息发送失败（不影响流程）：{type(exc).__name__}: {exc}")
+        logger.warning(f"企微消息发送失败（不影响流程）：{type(exc).__name__}: {exc}")
         return False
-
 
 async def _ensure_connected(client: WSClient) -> None:
     """建立企微长连接并确认握手成功；失败给出可操作的错误提示。"""
@@ -268,7 +255,6 @@ async def _ensure_connected(client: WSClient) -> None:
         raise RuntimeError(f"连接企业微信长连接失败：{type(exc).__name__}: {exc}，请检查网络或代理后重试") from exc
     if not client.is_connected:
         raise RuntimeError("连接企业微信长连接失败（多次重试后仍未连上），请检查网络或代理后重试")
-
 
 async def _wait_code(client: WSClient, events: asyncio.Queue, code: str, target: str, timeout: float) -> None:
     """等待用户在企微回复与终端一致的验证码。"""
@@ -287,7 +273,6 @@ async def _wait_code(client: WSClient, events: asyncio.Queue, code: str, target:
             return
         await _safe_send(client, target, "验证码不正确，请重新输入。")
 
-
 async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxbot") -> dict:
     """连接企业微信完成管理员验证、授权范围与机器人命名，返回 admin/allow/name 信息。"""
     client = WSClient(WSClientOptions(bot_id=bot_id, secret=secret))
@@ -301,7 +286,7 @@ async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxb
 
     def on_error(exc) -> None:
         # 必须注册 error 监听：SDK 的 emit("error") 在无监听时会把异常直接抛出，导致 init 退出
-        log(f"企微连接错误（SDK 自动重连）：{type(exc).__name__}: {exc}")  # pragma: no cover - SDK 错误回调
+        logger.warning(f"企微连接错误（SDK 自动重连）：{type(exc).__name__}: {exc}")  # pragma: no cover - SDK 错误回调
 
     def on_kicked(frame) -> None:  # pragma: no cover - 平台事件回调
         CONSOLE.print(
@@ -339,7 +324,6 @@ async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxb
         return {"admin_userid": admin_userid, "allow_from": allow_from, "bot_name": bot_name}
     finally:
         client.disconnect()
-
 
 def cmd_init(argv: list[str]) -> int:  # pragma: no cover - TTY 交互向导
     parser = argparse.ArgumentParser(

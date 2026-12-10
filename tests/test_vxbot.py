@@ -344,6 +344,13 @@ def test_run_command_uses_platform_shell(tmp_path):
     assert "vxbot-shell-ok" in result
 
 
+def test_run_command_stdin_not_inherited(tmp_path):
+    """子进程 stdin 接 DEVNULL：读 stdin 的命令立刻 EOF，不会卡住等终端回车。"""
+    code = "import sys; data=sys.stdin.read(); print('eof' if data=='' else 'got:'+data[:8])"
+    result = tools_mod.run_command(f'python -c "{code}"', make_cfg(tmp_path, bash_timeout=5))
+    assert "eof" in result
+
+
 def test_prompt_follows_shell_and_memory(tmp_path):
     prompt = pai_mod.build_instructions("powershell", mem_path=tmp_path / "memory.md")
     assert "PowerShell 命令" in prompt and "bash 语法" in prompt

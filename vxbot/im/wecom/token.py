@@ -5,16 +5,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import secrets
 import time
 import urllib.request
 from pathlib import Path
 
-from ...util import log
+logger = logging.getLogger(__name__)
 
 TOKEN_URL = "https://qyapi.weixin.qq.com/cgi-bin/aibot/get_token"
 TOKEN_REFRESH_MARGIN = 300
-
 
 class WeComTokenManager:
     """获取并缓存机器人 OpenAPI Token；有效期 1 天，失败时强制刷新。"""
@@ -51,7 +51,7 @@ class WeComTokenManager:
             except OSError:  # pragma: no cover - Windows 等平台 chmod 限制
                 pass
         except OSError as exc:  # pragma: no cover - 缓存写失败不影响运行
-            log(f"WeCom token 缓存写入失败（不影响使用）：{exc}")
+            logger.warning(f"WeCom token 缓存写入失败（不影响使用）：{exc}")
 
     def _fetch(self) -> str:
         now = int(time.time())

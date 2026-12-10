@@ -7,6 +7,7 @@ steer 队列、附件内容构建、步数/计费页脚。
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from pathlib import Path
@@ -18,10 +19,10 @@ from pydantic_ai.messages import BinaryContent, UserPromptPart
 from pydantic_ai.usage import UsageLimits
 
 from ..config import Config
-from ..util import log
 from .pai import EMPTY_LIMIT, AgentDeps, EmptyReplyExceeded, build_agent
 from .session import SQLiteConversationStore, load_latest, memory_path, task_key
 
+logger = logging.getLogger(__name__)
 
 class Steer:
     """运行中任务的对话补充：run_agent 每轮模型请求前消费，追加为 user 消息（steer 语义）。
@@ -50,7 +51,6 @@ class Steer:
             pending, self._pending = self._pending, []
         return pending
 
-
 def build_user_content(task: str, attachments: list | None = None) -> str | list[Any]:
     """图片附件以 BinaryContent 视觉内容随消息传给模型；文件只在 task 文本里带路径。"""
     images = [ref for ref in (attachments or []) if getattr(ref, "kind", "") == "image"]
@@ -64,7 +64,6 @@ def build_user_content(task: str, attachments: list | None = None) -> str | list
             continue
         parts.append(BinaryContent(data=data, media_type=getattr(ref, "mime", None) or "image/png"))
     return parts
-
 
 def steer_user_content(msg: Any) -> UserPromptPart:
     """把 steer 消息转成 user 消息：文本 + 附件引用（图片仍以视觉内容进入对话）。"""
@@ -80,7 +79,6 @@ def steer_user_content(msg: Any) -> UserPromptPart:
         lines.append(f"[{label}] {ref.path}（{ref.filename}）")
     return UserPromptPart(content=build_user_content("\n".join(lines), attachments))
 
-
 def _caused_by(exc: BaseException, kind: type[BaseException]) -> bool:
     seen = 0
     while exc is not None and seen < 10:
@@ -90,7 +88,6 @@ def _caused_by(exc: BaseException, kind: type[BaseException]) -> bool:
         seen += 1
     return False
 
-
 async def _save_captured(store: SQLiteConversationStore, captured, scope: str) -> None:
     """失败路径保底：把已产生的回合 append 落盘，同任务复跑可续。"""
     conv = getattr(captured, "conversation", None)
@@ -99,8 +96,7 @@ async def _save_captured(store: SQLiteConversationStore, captured, scope: str) -
     try:
         await store.save(conv, scope=scope)
     except Exception as exc:  # pragma: no cover - 落盘失败不影响诊断返回
-        log(f"会话保底落盘失败：{type(exc).__name__}: {exc}")
-
+        logger.warning(f"会话保底落盘失败：{type(exc).__name__}: {exc}")
 
 async def run_agent(
     task: str,
@@ -133,7 +129,7 @@ async def run_agent(
                 await _save_captured(store, captured, scope)
                 if _caused_by(exc, EmptyReplyExceeded):
                     return f"模型连续 {EMPTY_LIMIT} 轮空回复，任务未完成。"
-                log(f"LLM 调用终止：{type(exc).__name__}: {exc}")
+                logger.error(f"LLM 调用终止：{type(exc).__name__}: {exc}")
                 return f"LLM 调用失败，任务未完成：{type(exc).__name__}: {exc}"
             except BaseException:
                 # 取消/中断（CancelledError 不是 Exception）：保底落盘后原样抛出

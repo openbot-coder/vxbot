@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import mimetypes
 import time
 from collections import deque
@@ -13,10 +14,11 @@ from aibot import WSClient, WSClientOptions, generate_req_id
 
 from ...bus import TOPIC_AGENT_PROGRESS, TOPIC_AGENT_RESULT, TOPIC_IM_MESSAGE, MessageBus
 from ...config import Config
-from ...util import as_dict, as_list, clip, log, redact_secrets
+from ...util import as_dict, as_list, clip, redact_secrets, sdk_logger
 from ..base import IMAdapter, InboundMessage, MediaRef
 from .token import WeComTokenManager
 
+logger = logging.getLogger(__name__)
 
 def wecom_text(body: dict) -> str:
     """从消息回调 body 中提取用户文本（text / mixed / voice）。"""
@@ -35,7 +37,6 @@ def wecom_text(body: dict) -> str:
         return " ".join(parts).strip()
     return ""  # pragma: no cover - 其他消息类型
 
-
 def wecom_allow_match(allow: str, userid: str) -> bool:
     """allow_from 匹配：* 表示所有人，否则支持逗号分隔的 userid 白名单。"""
     raw = (allow or "*").strip()
@@ -43,21 +44,17 @@ def wecom_allow_match(allow: str, userid: str) -> bool:
         return True
     return userid in {part.strip() for part in raw.split(",") if part.strip()}
 
-
 MEDIA_KINDS = ("image", "file")
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
-
 
 def sanitize_filename(name: str, fallback: str = "media") -> str:
     """去掉目录成分与危险字符，防止 ../ 穿越或绝对路径落盘。"""
     base = Path(str(name or "").replace("\\", "/")).name.strip().replace("\x00", "")
     return base if base not in ("", ".", "..") else fallback
 
-
 def guess_mime(filename: str, kind: str) -> str:
     guessed, _ = mimetypes.guess_type(filename)
     return guessed or ("image/png" if kind == "image" else "application/octet-stream")
-
 
 def extract_media_items(body: dict) -> list[dict]:
     """从消息 body 提取媒体条目（image / file / mixed 里的媒体分片），容忍平台字段差异。"""
@@ -88,13 +85,11 @@ def extract_media_items(body: dict) -> list[dict]:
             add(ptype, part.get(ptype))
     return items
 
-
 def wecom_truncate(text: str, limit: int = 20000) -> str:
     data = text.encode("utf-8")
     if len(data) <= limit:
         return text
     return data[:limit].decode("utf-8", "ignore") + "\n... [回复已截断]"  # pragma: no cover - 超长回复截断
-
 
 PROGRESS_PHASES = {
     "waiting_model": "等待模型根据上一步结果决定下一步",
@@ -104,7 +99,6 @@ PROGRESS_PHASES = {
     "truncated_retry": "输出被截断，提示继续",
     "steered": "收到补充消息，已并入当前任务",
 }
-
 
 def format_progress(event: dict[str, Any], started: float) -> str:
     """把 run_agent 的进度事件渲染成一条可读的企微 markdown 摘要。"""
@@ -155,7 +149,6 @@ def format_progress(event: dict[str, Any], started: float) -> str:
             lines.append(f"- 最近输出：{output}")
     return "\n".join(lines)[:1500]
 
-
 class StreamSession:
     """一次任务的流式消息会话：单个 stream id 到期前收口换新，任务时长不再被它限制。"""
 
@@ -170,7 +163,6 @@ class StreamSession:
         self.progress_task: asyncio.Task | None = None
         self.pending_progress = ""
         self.last_progress_at = 0.0
-
 
 class WeComBridge(IMAdapter):
     """用官方 wecom-aibot-python-sdk 承载连接；这里只做消息路由、并发隔离与流式回复生命周期。"""
@@ -199,6 +191,7 @@ class WeComBridge(IMAdapter):
                 max_reconnect_attempts=-1,
                 heartbeat_interval=max(5, cfg.wecom_heartbeat) * 1000,
                 ws_url=cfg.wecom_ws_url,
+                logger=sdk_logger(),
             )
         )
         self.token_manager = WeComTokenManager(cfg.wecom_bot_id, cfg.wecom_secret, cfg.state_dir / "wecom_token.json")
@@ -232,10 +225,10 @@ class WeComBridge(IMAdapter):
     async def run(self) -> None:  # pragma: no cover - 长连接生命周期，依赖真实 SDK 事件循环
         try:
             await self.token_manager.get()
-            log("WeCom OpenAPI Token 已就绪（带缓存与过期刷新）")
+            logger.info("WeCom OpenAPI Token 已就绪（带缓存与过期刷新）")
         except Exception as exc:
-            log(f"WeCom Token 预热失败（不影响长连接）：{exc}")
-        log(f"WeCom 长连接启动：{self.cfg.wecom_ws_url}")
+            logger.warning(f"WeCom Token 预热失败（不影响长连接）：{exc}")
+        logger.info(f"WeCom 长连接启动：{self.cfg.wecom_ws_url}")
         await self.sdk.connect()
         cancelled = False
         try:
@@ -245,7 +238,7 @@ class WeComBridge(IMAdapter):
         try:
             self.sdk.disconnect()
         except Exception as exc:
-            log(f"WeCom 断开异常：{type(exc).__name__}: {exc}")
+            logger.error(f"WeCom 断开异常：{type(exc).__name__}: {exc}")
         if cancelled:
             raise asyncio.CancelledError()
 
@@ -269,17 +262,17 @@ class WeComBridge(IMAdapter):
                 self._send_failures = 0
                 return True
             except TimeoutError:  # pragma: no cover - 假死连接重建/重发路径
-                log(f"WeCom 发送超时（{self.SEND_TIMEOUT:.0f}s 内未回执），连接可能已假死")
+                logger.warning(f"WeCom 发送超时（{self.SEND_TIMEOUT:.0f}s 内未回执），连接可能已假死")
                 await self._recover_connection()
             except Exception as exc:
-                log(f"WeCom 回复失败：{type(exc).__name__}: {exc}")
+                logger.error(f"WeCom 回复失败：{type(exc).__name__}: {exc}")
                 await self._recover_connection()
             if attempt + 1 >= attempts:
                 return False
             if not self.sdk.is_connected:  # pragma: no cover - 断线等待重连
-                log("WeCom 长连接断开，等待自动重连后重发…")
+                logger.warning("WeCom 长连接断开，等待自动重连后重发…")
                 if not await self._wait_connected(60.0):
-                    log("WeCom 长连接 60 秒内未恢复，放弃本次发送")
+                    logger.error("WeCom 长连接 60 秒内未恢复，放弃本次发送")
                     return False
             await asyncio.sleep(2.0)  # pragma: no cover
         return False  # pragma: no cover
@@ -302,17 +295,17 @@ class WeComBridge(IMAdapter):
         if self._send_failures < self.SEND_FAILURES_BEFORE_RECOVER:  # pragma: no cover - 未达重建阈值
             return
         self._send_failures = 0
-        log("WeCom 长连接连续发送无响应，判定连接假死，正在重建…")
+        logger.warning("WeCom 长连接连续发送无响应，判定连接假死，正在重建…")
         try:
             self.sdk.disconnect()
         except Exception as exc:  # pragma: no cover - 断开异常
-            log(f"WeCom 断开异常：{type(exc).__name__}: {exc}")
+            logger.error(f"WeCom 断开异常：{type(exc).__name__}: {exc}")
         await asyncio.sleep(1.0)
         try:
             await asyncio.wait_for(self.sdk.connect(), timeout=self.RECONNECT_TIMEOUT)
-            log("WeCom 长连接已重建")
+            logger.info("WeCom 长连接已重建")
         except Exception as exc:  # pragma: no cover - 重建失败
-            log(f"WeCom 长连接重建失败：{type(exc).__name__}: {exc}")
+            logger.error(f"WeCom 长连接重建失败：{type(exc).__name__}: {exc}")
 
     def _note_send_failure(self) -> None:
         """进度发送失败时只安排一次后台重建，避免被进度任务收尾时取消。"""
@@ -335,7 +328,7 @@ class WeComBridge(IMAdapter):
                 timeout=10,
             )
         except Exception as exc:  # pragma: no cover - 收口失败继续切换
-            log(f"WeCom stream 收口失败（继续切换）：{type(exc).__name__}: {exc}")
+            logger.warning(f"WeCom stream 收口失败（继续切换）：{type(exc).__name__}: {exc}")
 
     async def _rotate_if_due(self, session: StreamSession) -> bool:
         """距上次开流超过 STREAM_TTL 时收口旧 id 并换新 id。"""
@@ -345,7 +338,7 @@ class WeComBridge(IMAdapter):
         session.stream_id = generate_req_id("stream")
         session.opened_at = self._now()
         session.switches += 1
-        log(f"[harness] WeCom stream 已切换第 {session.switches} 次，继续推送进度")
+        logger.debug(f"[harness] WeCom stream 已切换第 {session.switches} 次，继续推送进度")
         return True
 
     def _progress(self, session: StreamSession, text: str) -> None:
@@ -353,7 +346,7 @@ class WeComBridge(IMAdapter):
         session.pending_progress = wecom_truncate(text)
         task = session.progress_task
         if task is not None and not task.done():
-            log("[harness] WeCom 进度已合并（上一条回执未完成）")
+            logger.debug("[harness] WeCom 进度已合并（上一条回执未完成）")
             return
         if self._now() - session.last_progress_at < self.PROGRESS_MIN_INTERVAL:  # pragma: no cover - 节流
             return
@@ -369,7 +362,7 @@ class WeComBridge(IMAdapter):
             try:
                 await self._send_stream(session.frame, session.stream_id, text, finish=False)
             except TimeoutError:
-                log(f"WeCom 进度发送超时（{self.SEND_TIMEOUT:.0f}s 内未回执）")
+                logger.warning(f"WeCom 进度发送超时（{self.SEND_TIMEOUT:.0f}s 内未回执）")
                 self._note_send_failure()
                 raise
 
@@ -381,7 +374,7 @@ class WeComBridge(IMAdapter):
             return
         exc = task.exception()
         if exc is not None:
-            log(f"WeCom 进度刷新失败：{type(exc).__name__}: {exc}")
+            logger.error(f"WeCom 进度刷新失败：{type(exc).__name__}: {exc}")
         if session.pending_progress:  # pragma: no cover - 补发合并进度
             self._start_progress_send(session)
 
@@ -412,8 +405,8 @@ class WeComBridge(IMAdapter):
             # 旧 stream 可能已被服务端作废：换一个新 id 再发一次，保证结果至少落在一个气泡里
             session.stream_id = generate_req_id("stream")  # pragma: no cover - 换新 stream 兜底
             if not await self._reply(session.frame, payload.text, session.stream_id, True, retry=1):
-                log("WeCom 最终结果发送失败（换新 stream 后仍未送达），用户可能只看到执行中提示")  # pragma: no cover
-        log(f"WeCom 任务完成：msgid={payload.msgid}")
+                logger.error("WeCom 最终结果发送失败（换新 stream 后仍未送达），用户可能只看到执行中提示")  # pragma: no cover
+        logger.info(f"WeCom 任务完成：msgid={payload.msgid}")
 
     async def _drain_progress(self, session: StreamSession) -> None:
         """收尾前把在途的进度发送等完，避免 finish=True 之后又冒出 finish=False。"""
@@ -436,10 +429,10 @@ class WeComBridge(IMAdapter):
             try:
                 data, download_name = await self.sdk.download_file(item["url"], item["aes_key"] or None)
             except Exception as exc:
-                log(f"WeCom 媒体下载失败（已跳过）：{item['kind']} {type(exc).__name__}: {exc}")
+                logger.warning(f"WeCom 媒体下载失败（已跳过）：{item['kind']} {type(exc).__name__}: {exc}")
                 continue
             if len(data) > MAX_MEDIA_BYTES:
-                log(f"WeCom 媒体超过 {MAX_MEDIA_BYTES} 字节上限（已跳过）：{item['kind']}")
+                logger.warning(f"WeCom 媒体超过 {MAX_MEDIA_BYTES} 字节上限（已跳过）：{item['kind']}")
                 continue
             filename = sanitize_filename(item["filename"] or download_name or f"{item['kind']}_{index}")
             mime = guess_mime(filename, item["kind"])
@@ -448,7 +441,7 @@ class WeComBridge(IMAdapter):
                 media_dir.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
             except OSError as exc:  # pragma: no cover - 落盘失败
-                log(f"WeCom 媒体落盘失败（已跳过）：{type(exc).__name__}: {exc}")
+                logger.warning(f"WeCom 媒体落盘失败（已跳过）：{type(exc).__name__}: {exc}")
                 continue
             refs.append(MediaRef(kind=item["kind"], path=str(target), filename=filename, mime=mime, size=len(data)))
         return refs
@@ -491,7 +484,7 @@ class WeComBridge(IMAdapter):
             user = str(as_dict(body.get("from")).get("userid") or "unknown")
             chat = str(body.get("chatid") or "") or f"{chattype}:{user}"
             if not wecom_allow_match(self.cfg.wecom_allow_from, user):  # pragma: no cover - 白名单拒绝
-                log(f"WeCom 拒绝未授权用户：user={user}, msgid={msgid}")
+                logger.warning(f"WeCom 拒绝未授权用户：user={user}, msgid={msgid}")
                 await self._reply(frame, "抱歉，您没有使用该机器人的权限。", session.stream_id, True)
                 return
             task = self._build_task(chattype, chat, user, text, attachments)
@@ -509,7 +502,7 @@ class WeComBridge(IMAdapter):
         except asyncio.CancelledError:  # pragma: no cover - 取消透传
             raise
         except Exception as exc:  # pragma: no cover - 回调异常兜底
-            log(f"WeCom 回调异常：{type(exc).__name__}: {exc}")
+            logger.error(f"WeCom 回调异常：{type(exc).__name__}: {exc}")
 
     async def _on_enter(self, frame) -> None:  # pragma: no cover - 入会话欢迎语，依赖真实 SDK 事件
         try:
@@ -519,26 +512,26 @@ class WeComBridge(IMAdapter):
                 {"msgtype": "text", "text": {"content": f"您好！我是{name}，请直接发送任务，我会执行后回复结果。"}},
             )
         except Exception as exc:
-            log(f"WeCom 欢迎语失败：{type(exc).__name__}: {exc}")
+            logger.warning(f"WeCom 欢迎语失败：{type(exc).__name__}: {exc}")
 
     async def _on_kicked(self, frame) -> None:  # pragma: no cover - 被踢事件，依赖真实 SDK 事件
-        log("WeCom 收到 disconnected_event：另一个实例接管了本机器人，本实例停止重连")
+        logger.warning("WeCom 收到 disconnected_event：另一个实例接管了本机器人，本实例停止重连")
         try:
             self.sdk.disconnect()
         except Exception as exc:
-            log(f"WeCom 停止重连失败：{type(exc).__name__}: {exc}")
+            logger.warning(f"WeCom 停止重连失败：{type(exc).__name__}: {exc}")
 
     async def _on_connected(self) -> None:  # pragma: no cover - 连接状态日志
-        log("WeCom WebSocket 已连接")
+        logger.info("WeCom WebSocket 已连接")
 
     async def _on_authenticated(self) -> None:  # pragma: no cover - 连接状态日志
-        log("WeCom 订阅认证成功")
+        logger.info("WeCom 订阅认证成功")
 
     async def _on_disconnected(self, reason: str = "") -> None:  # pragma: no cover - 连接状态日志
-        log(f"WeCom 连接断开：{reason}")
+        logger.warning(f"WeCom 连接断开：{reason}")
 
     async def _on_reconnecting(self, attempt: int) -> None:  # pragma: no cover - 连接状态日志
-        log(f"WeCom 正在重连（第 {attempt} 次）")
+        logger.info(f"WeCom 正在重连（第 {attempt} 次）")
 
     async def _on_error(self, error: Exception) -> None:  # pragma: no cover - SDK 错误日志
-        log(f"WeCom 错误：{type(error).__name__}: {error}")
+        logger.error(f"WeCom 错误：{type(error).__name__}: {error}")
