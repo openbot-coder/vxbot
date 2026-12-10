@@ -13,10 +13,12 @@ vxbot/
 ├── config.py            # config.json 与环境变量 → 统一 Config
 ├── util.py              # 日志、截断、脱敏
 ├── agent/
-│   ├── core.py          # function calling 主循环、模型调用与分层重试、提示词
-│   ├── runner.py        # TaskRunner：消费 im.message，串行/限流/超时执行
-│   ├── tools.py         # 命令执行：bash / cmd / powershell
-│   └── transcript.py    # 会话持久化、上下文裁剪、tool 配对归一化
+│   ├── core.py          # 任务编排：run_agent（会话恢复/落盘、steer、页脚）
+│   ├── pai.py           # pydantic-ai 适配：Agent 构造、VxHarness 能力（steer/nudge/进度/计费/裁剪钩子）
+│   ├── compaction.py    # 上下文裁剪：compact_messages（切口不拆 tool 配对）+ memory 注入
+│   ├── session.py       # append-only 会话存储（ConversationStore/JSONL）+ memory.md 机制
+│   ├── runner.py        # TaskRunner：消费 im.message，同会话 steer 并入、不同会话并行
+│   └── tools.py         # 命令执行：bash / cmd / powershell
 └── im/
     ├── base.py          # IMAdapter 抽象 + InboundMessage
     └── wecom/           # bridge（长连接/流式/换流）· token（OpenAPI 凭据缓存）
@@ -33,6 +35,31 @@ flowchart LR
     BUS -->|progress / result| IM
 ```
 
+v0.5.0 的模块依赖（Agent 层内部）：
+
+```mermaid
+flowchart LR
+    subgraph IM["im/"]
+        bridge["wecom/bridge · token"]
+    end
+    subgraph AGENT["agent/"]
+        runner["runner.py<br/>调度 · steer 并入"]
+        core["core.py<br/>run_agent 编排"]
+        pai["pai.py<br/>Agent · VxHarness"]
+        session["session.py<br/>append-only + memory"]
+        compaction["compaction.py<br/>裁剪算法"]
+    end
+    framework["pydantic-ai<br/>模型循环 · provider 分发"]
+    bridge <-->|消息事件| BUS((bus.py))
+    BUS <--> runner
+    runner --> core
+    core --> pai
+    core --> session
+    pai --> compaction
+    pai --> session
+    pai --> framework
+```
+
 - `im.message`（`InboundMessage`）：用户消息进 Agent，`msgid` 是关联键；
 - `agent.progress` / `agent.result`：进度与最终结果回 IM，由 IM 渲染成流式回复。
 
@@ -41,7 +68,8 @@ flowchart LR
 ## 技术栈
 
 - Python 3.13（见 `.python-version`）+ [uv](https://docs.astral.sh/uv/)
-- `openai` SDK：兼容 OpenAI 官方及任何 OpenAI-style 接口（如 vLLM、One API 等）
+- [pydantic-ai](https://ai.pydantic.dev/)：Agent 框架（类型化工具、多模型提供商、上下文裁剪原语）
+- `openai` SDK：OpenAI 兼容端点底层（含 vLLM、One API 等）；Anthropic / Gemini 走 pydantic-ai 原生 provider
 - [pyee](https://github.com/jfhbrook/pyee)（`AsyncIOEventEmitter`）：消息总线内核
 - [wecom-aibot-python-sdk](https://pypi.org/project/wecom-aibot-python-sdk/)（官方 WecomTeam SDK，import 名 `aibot`）：企业微信长连接底座
 - [rich](https://github.com/Textualize/rich) + [questionary](https://github.com/tmbo/questionary)：init 向导交互渲染
@@ -60,7 +88,7 @@ uv run --env-file .env vxbot
 # 一次性任务：跑完就退出
 uv run --env-file .env vxbot --once "列出当前目录的文件"
 
-# 交互式初始化：绑定大模型与企业微信，写 config.json
+# 交互式初始化/更新配置：绑定大模型与企业微信，写配置文件（--force 重新绑定覆盖）
 uv run vxbot init
 ```
 
@@ -70,13 +98,13 @@ uv run vxbot init
 
 | 命令 | 说明 |
 | --- | --- |
-| `vxbot init [WORKSPACE]` | 交互式初始化：绑定提供商与模型、扫码创建企微机器人、验证管理员、写 `config.json` |
+| `vxbot init [--workspace DIR] [--config PATH] [--force]` | 交互式初始化：绑定提供商与模型、扫码创建企微机器人、验证管理员、写配置文件；`--force` 重新绑定并覆盖已有配置（更新模式），`--config` 指定配置文件（默认 `<workspace>/config.json`） |
 | `vxbot [--workspace DIR] [--config PATH]` | 常驻服务；`config.json` 优先，缺失时回落环境变量 |
 | `vxbot [--workspace DIR] --once "任务"` | 一次性执行任务 |
 | `vxbot serve` | 常驻服务的兼容别名（0.3.0 起可省略，等价于不带子命令的 `vxbot`） |
 | `vxbot --help` | 帮助 |
 
-`init` 向导流程：读取/创建 `config.json` → 输入 `provider_name` / `base_url` / `api_key`（不回显）并从接口拉取模型列表选择（认证失败会提示重新输入 api_key）→ 企微扫码绑定（终端二维码，5 分钟有效，自动写入 `bot_id` / `secret`）→ 通过长连接识别管理员并在企微回复验证码比对 → 输入机器人名称与 `allow_from` 授权 → 欢迎消息 + 配置落盘。全程可 `Ctrl+C` 取消；瞬时网络故障由 SDK 自动重连，发送失败只记日志不中断。
+`init` 向导流程：读取/创建配置文件 → 输入 `provider_name` / `base_url` / `api_key`（不回显）并从接口拉取模型列表选择（认证失败会提示重新输入 api_key）→ 企微扫码绑定（终端二维码，5 分钟有效，自动写入 `bot_id` / `secret`）→ 通过长连接识别管理员并在企微回复验证码比对 → 输入机器人名称与 `allow_from` 授权 → 欢迎消息 + 配置落盘。全程可 `Ctrl+C` 取消；瞬时网络故障由 SDK 自动重连，发送失败只记日志不中断。已绑定的提供商/企微默认跳过复用；`--force` 重新绑定并覆盖（更新配置）。
 
 ## 配置
 
@@ -110,6 +138,8 @@ uv run vxbot init
 
 `provider` 与 `wecom`（`bot_id` / `secret`）为必填，缺失时服务拒绝启动并提示先 `vxbot init`；`agent` 段可选，缺省回落到对应环境变量 / 默认值。`wecom` 段还支持 `ws_url`、`heartbeat`、`reconnect_delay`、`max_concurrency`、`task_timeout`（单任务最长秒数，0 = 不限）。
 
+`provider.provider_name` 选择模型提供商：`anthropic` / `google`（`gemini`）走对应原生 SDK（`model` 填各自模型名，如 `claude-sonnet-4-5` / `gemini-2.5-pro`）；`openai` 及任何其他名字（`deepseek`、`moonshot`、`vllm`…）按 OpenAI 兼容端点处理（`base_url` 指向兼容接口）。缺省为 `openai`。`agent.compaction_fraction`（或 `AGENT_COMPACTION_FRACTION`）控制上下文裁剪触发阈值（占模型上下文窗比例，缺省 `0.85`）。
+
 `allow_from` 控制谁可以命令机器人：`*` 表示所有人（缺省），否则为逗号分隔的 userid 白名单，白名单外的用户收到「没有使用权限」回复。`admin_userid` 仅记录 init 验证通过的管理员。
 
 ### 环境变量
@@ -122,12 +152,14 @@ uv run vxbot init
 | `OPENAI_BASE_URL` | 兼容接口的 base URL，例如 `http://127.0.0.1:8000/v1` | 官方 API |
 | `OPENAI_MODEL` | 模型名 | `gpt-4o-mini` |
 | `OPENAI_TEMPERATURE` | 采样温度 | `0` |
+| `AGENT_PROVIDER` | 模型提供商：`anthropic` / `google`（原生 SDK），其余按 OpenAI 兼容端点 | `openai` |
+| `AGENT_COMPACTION_FRACTION` | 上下文裁剪触发阈值（占上下文窗比例，`config.json` 的 `agent.compaction_fraction` 优先） | `0.85` |
 | `AGENT_MAX_STEPS` | Agent 最大轮数（每轮可含多个工具调用） | `1000` |
 | `AGENT_SHELL` | 命令执行 shell：`bash` / `cmd` / `powershell` / `auto` | `auto` |
 | `BASH_TIMEOUT` | 单条命令超时（秒） | `60` |
 | `AGENT_OUTPUT_LIMIT` | 单次工具结果截断字符数 | `8000` |
 | `BASH_WORKDIR` | 命令执行工作目录 | 进程当前目录 |
-| `AGENT_STATE_DIR` | transcript / 完整输出目录 | `<工作目录>/.vxbot` |
+| `AGENT_STATE_DIR` | 会话 / memory / 完整输出目录 | `<工作目录>/.vxbot` |
 | `WECOM_AIBOT_ID` | 企业微信智能机器人 Bot ID；配置后启用长连接 | 无 |
 | `WECOM_AIBOT_SECRET` | 长连接专用 Secret | 无 |
 | `WECOM_WS_URL` | 长连接地址 | `wss://openws.work.weixin.qq.com` |
@@ -179,16 +211,17 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 用户发送的图片/文件会被下载（含 aeskey 解密）并落盘到 `.vxbot/media/`：**图片以视觉内容（base64 `image_url`）直接传给模型**，文件以路径 + 元信息进上下文，图文混排（mixed）会拆开处理；单个媒体超过 20MB、下载失败或文件名含路径穿越时安全降级（跳过该条 / 只保留文件名）。Agent 主动发送图片/文件的工具在开发中（见 [GitHub #1](https://github.com/openbot-coder/vxbot/issues/1)）。
 
-## Agent 上下文管理（参考 FreeHand）
+## Agent 会话与上下文管理（v0.5.0）
 
-- 工具调用走原生 function calling：`bash` 工具要求 `command` 与 `description` 两个字段，执行结果以 `role: tool` + `tool_call_id` 结构化回传。
-- 每个任务按文本哈希对应一份 `.vxbot/transcripts/<hash>.json`，每轮原子写回，并同步 `.last_good.json` 作为损坏兜底。
-- 模型可直接编辑 transcript 删除、缩短或重组历史；编辑在本轮写回**之前**被采纳，框架只接受结构合法且首条为 `system` 的编辑。
-- 裁剪（上下文超限 / LLM 失败压缩）会经 `enforce_tool_pairs` 归一化：丢弃孤儿 `tool` 结果、剥掉无结果的 `tool_calls`，切口绝不拆散配对，避免 API 400。
-- 每轮追加 `[harness] turn N | context X chars | Y min elapsed` 状态行；超限时保头尾、中间摘要。
-- 空回复会追加提示重试（连续 3 次才以诊断结束）；输出被截断（`finish_reason=length`）会提示从中断处继续，**提示消息用后即弃、不进 transcript**。
-- 最终答复末尾附统计尾巴：`已完成，共 N 步，X.X 分钟，tokens: 输入 X.XX 万，缓存 Y.YY 万，输出 Z.ZZ 万`（不写入 transcript）。
-- LLM 调用按错误类型分层重试：认证/配额/上下文长度等不可重试错误直接放弃，其余最多 3 次退避重试。
+Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：`bash` 工具用类型化函数签名定义（签名即 schema），`VxHarness` 能力把 v0.4 的 harness 语义挂进框架钩子。
+
+- **会话（append-only）**：每个任务按文本哈希对应 `.vxbot/sessions/<hash>/`（`entries.jsonl` 只追加 + `record.json` 元数据），落盘走 `ConversationStore` 语义——存储只增不改，上下文裁剪只影响发给模型的视图。同任务复跑自动续上下文；任何失败路径（含步数上限）都把已捕获回合保底落盘，复跑可续。
+- **memory（模型可写笔记）**：`memory.md` 由模型用 bash 自由读写，记录长程任务的关键事实；上下文裁剪触发时框架把它的当前内容注入回上下文（compaction 在前、memory 在后），笔记独立于会话、跨裁剪存活。
+- **裁剪**：`CompactionThreshold`（默认占上下文窗 85%）触发，`compact_messages` 保头部 + 尾部（含工具交换），中间以 `CompactionPart` 摘要（`[已省略 N 条历史消息…]`）替代；切口只落安全边界，绝不拆散工具调用与其结果；模型超窗时框架自动压缩并重试一次。
+- **steer**：同会话后续消息在工具间隙注入当前对话（`enqueue`），已并入的随主任务收口，收尾 race 窗口里未消费的转成新任务，不丢消息。
+- **nudge**：空回复（连续 3 次以诊断结束）与输出截断以 retry feedback 提示模型重试；每轮追加 `[harness] turn N | context X chars | Y min elapsed` 状态行。
+- **多 provider**：`provider.provider_name` 选 `anthropic` / `google` 走原生 SDK，其余按 OpenAI 兼容端点。
+- 最终答复末尾附统计尾巴：`已完成，共 N 步，X.X 分钟，tokens: 输入 X.XX 万，缓存 Y.YY 万，输出 Z.ZZ 万`（不写入会话）。
 
 ## 测试与检查
 
@@ -198,7 +231,7 @@ uv run ruff check .           # lint，规则集见 pyproject.toml [tool.ruff.li
 uv run ruff format --check .  # 格式检查（ruff format . 自动修正）
 ```
 
-测试不需要网络也不需要 Docker：模型客户端按脚本回放，企微 WS / 扫码 HTTP 全部用假对象，覆盖 Agent 主循环（transcript 编辑采纳、空回复重试、截断续跑、tool 配对归一化）、消息总线、TaskRunner（超时、异常包装）、多 shell 命令执行、配置解析、企微桥接（进度节流、换流、断线重发）与 init 交互。
+测试不需要网络也不需要 Docker：模型按脚本回放（pydantic-ai `FunctionModel` / `TestModel`），企微 WS / 扫码 HTTP 全部用假对象，覆盖 Agent 主循环（steer 注入、空回复/截断 nudge、会话恢复与失败保底、上下文裁剪与 memory 注入）、消息总线、TaskRunner（超时、异常包装）、多 shell 命令执行、配置解析、企微桥接（进度节流、换流、断线重发）与 init 交互。
 
 **覆盖率 100% 约定**：TTY 交互向导、真实 HTTP、长连接生命周期、进程退出等不可单测路径用 `# pragma: no cover` 标注并经 code review 代替测试；其余行必须被用例打到。CI（`.gitea/workflows/ci.yml`）在 push / PR 上跑同样的检查，`main` 分支保护要求 `CI / ci*` 检查通过才能合并。
 
@@ -208,11 +241,11 @@ uv run ruff format --check .  # 格式检查（ruff format . 自动修正）
 
 ```bash
 # 1. 确认 pyproject.toml 的 version 与要发布的版本一致
-git tag -a v0.4.0 -m "v0.4.0"
-git push origin v0.4.0
+git tag -a v0.5.0 -m "v0.5.0"
+git push origin v0.5.0
 ```
 
-随后在 Gitea 上基于该 tag **发布 Release**（`release: published`）即触发 `.gitea/workflows/release-publish-pypi.yml`：校验 `tag` 与 `version` 一致（`v0.4.0` 或 `0.4.0` 均可），`python -m build` 后 `twine upload`（需仓库 secret `PYPI_API_TOKEN`）。也可以在 Actions 页面手动 `workflow_dispatch` 触发。
+随后在 Gitea 上基于该 tag **发布 Release**（`release: published`）即触发 `.gitea/workflows/release-publish-pypi.yml`：校验 `tag` 与 `version` 一致（`v0.5.0` 或 `0.5.0` 均可），`python -m build` 后 `twine upload`（需仓库 secret `PYPI_API_TOKEN`）。也可以在 Actions 页面手动 `workflow_dispatch` 触发。
 
 ## Docker 运行
 
@@ -253,4 +286,4 @@ docker run -d --name vxbot --restart unless-stopped \
 
 ## 当前状态
 
-v0.4.0：在 v0.3.0 三层架构之上新增——入站多媒体（图片/文件下载解密落盘，图片以视觉内容进模型，mixed 拆分与安全降级）、会话语义 steer（同会话补充消息并入执行中任务、不同 chatid 并行、收尾 race 不丢消息转新任务）；另含 init 向导、多 shell 命令工具、token 三项计量（输入/缓存/输出）。暂无人工确认机制；出站多媒体工具开发中（GitHub #1）。
+v0.5.0：Agent 迁移 pydantic-ai（类型化 bash 工具 + 框架驱动循环），会话语义改造——append-only session（`ConversationStore`/JSONL）+ 模型可写 `memory.md`（裁剪时注入，长程任务不丢事实），废除 transcript 模型自编辑（长程幻觉温床）；上下文裁剪自写 `compact_messages`（切口不拆 tool 配对，`CompactionPart` 摘要）；失败保底落盘可续跑；多模型提供商（`anthropic` / `google` 原生 SDK，其余 OpenAI 兼容）。v0.4.0 的入站多媒体与 steer 会话语义保留。暂无人工确认机制；出站多媒体工具开发中（GitHub #1）。设计与迁移记录见 [docs/v0.5.0-upgrade-plan.md](docs/v0.5.0-upgrade-plan.md)。

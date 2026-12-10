@@ -227,7 +227,9 @@ def select_model_interactive(api_key: str, base_url: str | None) -> tuple[str, s
 
 
 def prompt_provider() -> dict:  # pragma: no cover - TTY 交互
-    provider_name = _ask_text("provider_name：", required=True)
+    provider_name = _ask_text(
+        "provider_name（openai / anthropic / google，或任意 OpenAI 兼容端点的标识）：", required=True
+    )
     base_url = _ask_text("base_url（OpenAI 兼容接口，如 https://api.openai.com/v1，可留空用官方）：")
     api_key = _ask_text("api_key（输入不回显）：", secret=True, required=True)
     api_key, model = select_model_interactive(api_key, base_url or None)
@@ -301,12 +303,22 @@ async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxb
         # 必须注册 error 监听：SDK 的 emit("error") 在无监听时会把异常直接抛出，导致 init 退出
         log(f"企微连接错误（SDK 自动重连）：{type(exc).__name__}: {exc}")  # pragma: no cover - SDK 错误回调
 
+    def on_kicked(frame) -> None:  # pragma: no cover - 平台事件回调
+        CONSOLE.print(
+            "[red]警告[/]：检测到另一路连接（同一 bot_id）把本连接顶掉了。"
+            "如果有 vxbot serve 正在运行，请先停止它，再重新运行 init。"
+        )
+
     client.on("message.text", on_text)
     client.on("event.enter_chat", on_enter)
+    client.on("event.disconnected_event", on_kicked)
     client.on("error", on_error)
     try:
         await _ensure_connected(client)
-        CONSOLE.print("[green]已连接企业微信[/]。请在企业微信中找到该机器人进入会话（发送任意消息可更快完成识别）…")
+        CONSOLE.print(
+            "[green]已连接企业微信[/]。请在企业微信中找到该机器人进入会话并发送任意消息，"
+            "识别后验证码会显示在本终端（等待中，5 分钟超时）…"
+        )
         admin_userid, target = await _wait_admin(events, ADMIN_WAIT_TIMEOUT)
         CONSOLE.print(f"识别到管理员用户：[bold]{admin_userid}[/]")
         code = secrets.token_hex(3).upper()
@@ -332,23 +344,27 @@ async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxb
 def cmd_init(argv: list[str]) -> int:  # pragma: no cover - TTY 交互向导
     parser = argparse.ArgumentParser(
         prog="vxbot init",
-        description="初始化 workspace：绑定大模型提供商与企业微信，验证管理员并配置机器人名称",
+        description="初始化 workspace：绑定大模型提供商与企业微信，验证管理员并配置机器人名称（--force 重新绑定并覆盖已有配置）",
     )
-    parser.add_argument("workspace", nargs="?", default=".", help="workspace 目录（默认当前目录）")
+    parser.add_argument("--workspace", default=".", help="workspace 目录（默认当前目录）")
+    parser.add_argument("--config", default=None, help="配置文件路径（默认 <workspace>/config.json）")
+    parser.add_argument("--force", action="store_true", help="重新绑定提供商与企业微信，覆盖已有配置（更新模式）")
     args = parser.parse_args(argv)
     if not sys.stdin.isatty():
         raise SystemExit("init 需要在交互式终端中运行")
     workspace = Path(args.workspace).expanduser().resolve()
     workspace.mkdir(parents=True, exist_ok=True)
-    config_path = workspace / CONFIG_NAME
+    config_path = Path(args.config).expanduser().resolve() if args.config else workspace / CONFIG_NAME
     config = read_config_json(config_path)
     CONSOLE.rule("[bold]vxbot init[/]")
     if not config_path.exists():
         CONSOLE.print(f"未找到 {config_path}，将创建新的配置文件。")
+    if args.force:
+        CONSOLE.print("[yellow]--force[/]：将重新绑定并覆盖已有配置。")
 
     provider = as_dict(config.get("provider"))
     # base_url 可为空（官方 OpenAI）；绑定判定只看 provider_name + api_key
-    if provider.get("provider_name") and provider.get("api_key"):
+    if provider.get("provider_name") and provider.get("api_key") and not args.force:
         CONSOLE.print(f"[green]✓[/] 大模型提供商已绑定：{provider.get('provider_name')}")
         if not provider.get("model"):
             provider["api_key"], provider["model"] = select_model_interactive(
@@ -357,17 +373,17 @@ def cmd_init(argv: list[str]) -> int:  # pragma: no cover - TTY 交互向导
             config["provider"] = provider
             write_config_json(config_path, config)
     else:
-        CONSOLE.print("大模型提供商未绑定，请输入：")
+        CONSOLE.print("请输入大模型提供商：" if args.force else "大模型提供商未绑定，请输入：")
         provider = prompt_provider()
         config["provider"] = provider
         write_config_json(config_path, config)
     CONSOLE.print(f"[green]✓[/] 已绑定提供商 {provider['provider_name']}，模型：[bold]{provider['model']}[/]")
 
     wecom = as_dict(config.get("wecom"))
-    if wecom.get("bot_id") and wecom.get("secret"):
+    if wecom.get("bot_id") and wecom.get("secret") and not args.force:
         CONSOLE.print(f"[green]✓[/] 企业微信已绑定：{wecom.get('bot_id')}")
     else:
-        CONSOLE.print("企业微信未绑定，开始扫码绑定…")
+        CONSOLE.print("开始扫码绑定企业微信…" if args.force else "企业微信未绑定，开始扫码绑定…")
         bot_id, secret = wecom_scan_bind()
         wecom["bot_id"] = bot_id
         wecom["secret"] = secret

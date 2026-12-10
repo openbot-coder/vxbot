@@ -3,24 +3,24 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from typing import Literal
+
+from pydantic import BaseModel, Field
 
 from ..bus import MessageBus
 
 
-@dataclass
-class MediaRef:
+class MediaRef(BaseModel):
     """一条入站媒体：字节已由 IM 层落盘，Agent 拿到的是路径与元信息。"""
 
-    kind: str  # image / file
+    kind: Literal["image", "file"]
     path: str  # 落盘路径（绝对路径）
     filename: str
     mime: str | None = None
     size: int = 0
 
 
-@dataclass
-class InboundMessage:
+class InboundMessage(BaseModel):
     """一条进来的用户消息；msgid 是与进度/结果事件对齐的关联键。"""
 
     chat: str
@@ -28,7 +28,7 @@ class InboundMessage:
     text: str
     task: str
     msgid: str
-    attachments: list[MediaRef] = field(default_factory=list)
+    attachments: list[MediaRef] = Field(default_factory=list)
 
 
 class IMAdapter(ABC):

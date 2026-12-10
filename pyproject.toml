@@ -1,7 +1,7 @@
 [project]
 name = "vxbot"
-version = "0.4.0"
-description = "IM 接入 + 消息总线 + Agent 的模块化机器人：OpenAI 兼容接口 + bash 工具 + 企业微信长连接"
+version = "0.5.0"
+description = "IM 接入 + 消息总线 + Agent 的模块化机器人：pydantic-ai 驱动、多模型提供商、bash 工具 + 企业微信长连接"
 readme = "README.md"
 authors = [
     { name = "openbot-coder", email = "openbot@vxquant.com" }
@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "openai>=3.66.0",
+    "pydantic-ai==2.80.0",
     "qrcode>=7.4",
     "questionary>=2.1.1",
     "rich>=15.0.0",
@@ -33,6 +34,11 @@ packages = ["vxbot"]
 [tool.uv]
 # 容器镜像自带 Python；优先使用系统解释器，避免再下载管理版解释器
 python-preference = "system"
+
+# 国内网络走清华 PyPI 镜像
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
 
 [dependency-groups]
 dev = [

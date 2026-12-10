@@ -12,13 +12,24 @@ from types import SimpleNamespace
 
 import pytest
 from aibot import WSClient
+from pydantic import ValidationError
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.usage import RequestUsage
 
 from vxbot import cli as cli_mod
 from vxbot import init_wizard as wizard
 from vxbot.agent import core as agent_core
+from vxbot.agent import pai as pai_mod
 from vxbot.agent import runner as runner_mod
 from vxbot.agent import tools as tools_mod
-from vxbot.agent import transcript as transcript_mod
 from vxbot.agent.runner import TaskRunner
 from vxbot.bus import MessageBus
 from vxbot.cli import _run_service
@@ -61,49 +72,34 @@ def make_cfg(state_dir, **overrides):
     return SimpleNamespace(**values)
 
 
-class FakeCompletions:
-    """按脚本回放响应；每次请求都深拷贝 messages，便于断言当时的对话历史。"""
+class ScriptModel:
+    """按脚本回放 ModelResponse；记录每轮收到的消息历史（FunctionModel 内核）。"""
 
-    def __init__(self, script):
-        self.script = script
-        self.calls = []
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls: list[list[ModelMessage]] = []
+        self.model = FunctionModel(function=self._next)
 
-    def create(self, **kwargs):
-        self.calls.append({**kwargs, "messages": json.loads(json.dumps(kwargs["messages"], default=str))})
-        index = min(len(self.calls) - 1, len(self.script) - 1)
-        entry = dict(self.script[index])
-        usage = entry.pop("usage", None)
-        return SimpleNamespace(choices=[SimpleNamespace(**entry)], usage=usage)
-
-
-class FakeClient:
-    def __init__(self, script):
-        self.completions = FakeCompletions(script)
-        self.chat = SimpleNamespace(completions=self.completions)
+    def _next(self, messages, info):
+        self.calls.append(list(messages))
+        index = min(len(self.calls) - 1, len(self.responses) - 1)
+        return self.responses[index]
 
 
-def reply(content="", tool_calls=None, finish_reason="stop", prompt=0, output=0, cached=0):
-    return {
-        "message": {"role": "assistant", "content": content, "tool_calls": tool_calls},
-        "finish_reason": finish_reason,
-        "usage": SimpleNamespace(
-            prompt_tokens=prompt,
-            completion_tokens=output,
-            total_tokens=prompt + output,
-            prompt_tokens_details=SimpleNamespace(cached_tokens=cached),
-        ),
-    }
+def model_reply(content="", tool_calls=None, finish_reason="stop", prompt=0, output=0, cached=0):
+    parts = []
+    if content:
+        parts.append(TextPart(content=content))
+    parts.extend(tool_calls or [])
+    return ModelResponse(
+        parts=parts,
+        finish_reason=finish_reason,
+        usage=RequestUsage(input_tokens=prompt, output_tokens=output, cache_read_tokens=cached),
+    )
 
 
-def tool_call(call_id, command, description):
-    return {
-        "id": call_id,
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "arguments": json.dumps({"command": command, "description": description}),
-        },
-    }
+def tool_part(call_id, command, description):
+    return ToolCallPart(tool_name="bash", args={"command": command, "description": description}, tool_call_id=call_id)
 
 
 # ---------------------------------------------------------------------------
@@ -113,31 +109,23 @@ def tool_call(call_id, command, description):
 
 def test_function_calling_flow(tmp_path):
     progress = []
-    client = FakeClient(
+    script = ScriptModel(
         [
-            reply(
-                "", [tool_call("c1", "echo hello", "打印问候")], "tool_calls", prompt=25000, output=5000, cached=8000
-            ),
-            reply("已完成：打印了 hello", prompt=10000, output=5000, cached=2000),
+            model_reply(tool_calls=[tool_part("c1", "echo hello", "打印问候")], prompt=25000, output=5000, cached=8000),
+            model_reply("已完成：打印了 hello", prompt=10000, output=5000, cached=2000),
         ]
     )
 
-    result = agent_core.run_agent("测试任务", make_cfg(tmp_path), client, on_progress=progress.append)
+    result = asyncio.run(
+        agent_core.run_agent("测试任务", make_cfg(tmp_path), on_progress=progress.append, model=script.model)
+    )
 
     assert result.startswith("已完成：打印了 hello\n\n————————————\n已完成，共 2 步")
     assert "tokens: 输入 3.50 万，缓存 1.00 万，输出 1.00 万" in result
-    first = client.completions.calls[0]
-    assert "tools" in first and first["tool_choice"] == "auto"
-    second = client.completions.calls[1]
-    assert "tools" in second
-    assert any(m.get("role") == "assistant" and m.get("tool_calls") for m in second["messages"])
-    assert any(
-        m.get("role") == "tool" and m.get("tool_call_id") == "c1" and "hello" in m["content"]
-        for m in second["messages"]
-    )
-    assert any(
-        m.get("role") == "user" and str(m.get("content", "")).startswith("[harness] turn") for m in second["messages"]
-    )
+    assert len(script.calls) == 2
+    history_text = "\n".join(str(m) for m in script.calls[1])
+    assert "hello" in history_text  # 工具结果回填进第二轮上下文
+    assert "[harness] turn" in history_text  # 状态行照旧逐轮注入
     phases = [event["phase"] for event in progress]
     assert phases[:3] == ["waiting_model", "running_tool", "tool_done"]
     assert progress[1]["turn"] == 1 and progress[1]["command"] == "echo hello"
@@ -149,288 +137,165 @@ def test_function_calling_flow(tmp_path):
     assert progress[2]["input_tokens"] == 25000 and progress[3]["output_tokens"] == 5000
 
 
-def test_parse_tool_args():
-    args, error = agent_core.parse_tool_args({"function": {"arguments": "{}"}})
-    assert error and not args
+def test_run_agent_resumes_session_and_wraps_model_errors(tmp_path):
+    """同任务复跑续上下文（load_latest）+ 模型异常转诊断文本。"""
+    script = ScriptModel([model_reply("第一轮完成")])
+    first = asyncio.run(agent_core.run_agent("续跑任务", make_cfg(tmp_path), model=script.model))
+    assert first.startswith("第一轮完成")
 
-    args, error = agent_core.parse_tool_args(
-        {"function": {"arguments": json.dumps({"command": "echo hi", "description": "说明"})}}
-    )
-    assert not error and args["command"] == "echo hi"
+    script2 = ScriptModel([model_reply("第二轮完成")])
+    second = asyncio.run(agent_core.run_agent("续跑任务", make_cfg(tmp_path), model=script2.model))
+    assert second.startswith("第二轮完成")
+    history_text = "\n".join(str(m) for m in script2.calls[0])
+    assert "第一轮完成" in history_text  # 旧会话恢复进上下文
 
+    def boom(messages, info):
+        raise RuntimeError("model exploded")
 
-def test_repair_tool_pairs_and_valid_messages():
-    messages = [{"role": "assistant", "content": "", "tool_calls": [{"id": "orphan"}]}]
-    transcript_mod.repair_tool_pairs(messages)
-    assert messages[1]["role"] == "tool" and messages[1]["tool_call_id"] == "orphan"
-
-    assert transcript_mod.valid_messages(
-        [
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}]},
-            {"role": "tool", "tool_call_id": "a", "content": "x"},
-        ]
-    )
+    result = asyncio.run(agent_core.run_agent("失败任务", make_cfg(tmp_path), model=FunctionModel(function=boom)))
+    assert result.startswith("LLM 调用失败，任务未完成")
 
 
-def test_message_content_parts_are_joined():
-    message = {
-        "role": "assistant",
-        "content": [{"type": "text", "text": "a"}, {"text": {"content": "b"}}],
-    }
-    assert agent_core.message_to_dict(message)["content"] == "ab"
+def test_run_agent_saves_partial_conversation_on_failure(tmp_path):
+    """失败回合保底落盘：已执行的工具回合不丢，同任务复跑续上。"""
+    seen = []
+
+    def flaky(messages, info):
+        seen.append(len(messages))
+        if len(seen) == 1:
+            return model_reply(tool_calls=[tool_part("c1", "echo saved", "跑一下")])
+        raise RuntimeError("model exploded")
+
+    result = asyncio.run(agent_core.run_agent("保底任务", make_cfg(tmp_path), model=FunctionModel(function=flaky)))
+    assert result.startswith("LLM 调用失败，任务未完成")
+
+    script = ScriptModel([model_reply("复跑完成")])
+    second = asyncio.run(agent_core.run_agent("保底任务", make_cfg(tmp_path), model=script.model))
+    assert second.startswith("复跑完成")
+    history_text = "\n".join(str(m) for m in script.calls[0])
+    assert "saved" in history_text  # 失败前的工具回合仍在会话里
 
 
-def test_transcript_edit_is_adopted_before_save(tmp_path):
-    transcript = transcript_mod.Transcript(tmp_path, "编辑测试")
-    transcript.save(
-        [
-            {"role": "system", "content": "S"},
-            {"role": "user", "content": "编辑测试"},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{"id": "old", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
-            },
-            {"role": "tool", "tool_call_id": "old", "content": "OLD"},
-            {"role": "user", "content": "[harness] turn 0 | OLD"},
-        ]
-    )
-    helper = tmp_path / "trim.py"
-    helper.write_text(
-        "import json,sys\n"
-        "p=sys.argv[1]\n"
-        "d=json.load(open(p,encoding='utf-8'))\n"
-        "d['items']=d['items'][:2]\n"
-        "json.dump(d,open(p,'w',encoding='utf-8'),ensure_ascii=False)\n",
-        encoding="utf-8",
-    )
-    command = f'"{sys.executable}" "{helper}" "{transcript.path}"'
-    client = FakeClient(
-        [
-            reply("", [tool_call("c1", command, "精简历史")], "tool_calls"),
-            reply("完成"),
-        ]
-    )
-    cfg = make_cfg(tmp_path, agent_shell=("cmd" if os.name == "nt" else "bash"))
+def test_run_agent_cancel_saves_partial(tmp_path):
+    """取消（超时路径）也保底落盘：CancelledError 不是 Exception，走 BaseException 分支。"""
 
-    result = agent_core.run_agent("编辑测试", cfg, client)
+    def cancelled(messages, info):
+        raise asyncio.CancelledError
 
-    assert result.startswith("完成")
-    second = client.completions.calls[1]["messages"]
-    # 模型把历史裁到 2 条，框架只补回本轮新增的 assistant + tool
-    assert [m["role"] for m in second] == ["system", "user", "assistant", "tool", "user"]
-    assert not any((m.get("content") or "") == "OLD" for m in second)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(agent_core.run_agent("取消任务", make_cfg(tmp_path), model=FunctionModel(function=cancelled)))
+
+    entries_text = "\n".join(p.read_text(encoding="utf-8") for p in (tmp_path / "sessions").glob("*/entries.jsonl"))
+    assert "取消任务" in entries_text
+
+
+def test_task_timeout_awaits_cancel_cleanup(tmp_path, monkeypatch):
+    """超时取消后要 await 收尾完成（保底落盘/清理），不能撒手不管 cancelled task。"""
+    cleaned = []
+
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+        try:
+            await asyncio.sleep(1)
+        finally:
+            cleaned.append(task)
+        return "x"
+
+    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
+
+    async def scenario():
+        cfg = make_cfg(tmp_path, wecom_task_timeout=0.05)
+        bus = MessageBus()
+        TaskRunner(cfg, bus)
+        results = []
+        bus.on("agent.result", lambda payload: results.append(payload.text))
+        bus.emit("im.message", InboundMessage(chat="c", user="u", text="t", task="t", msgid="m"))
+        await bus.drain()
+        return results
+
+    assert asyncio.run(scenario()) == ["任务超过最长执行时间，已终止。"]
+    assert cleaned == ["t"]  # finally 跑完了才算收尾完成
+
+
+def test_progress_callback_survives_worker_thread(tmp_path, monkeypatch):
+    """工具进度回调从 AnyIO 工作线程发起：必须经 call_soon_threadsafe 回到事件循环上总线。"""
+
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+        def emit_from_worker_thread():
+            on_progress({"phase": "running_tool", "turn": 1, "description": "跑一下", "command": "echo hi"})
+            return "ok"
+
+        await asyncio.to_thread(emit_from_worker_thread)  # 模拟同步工具的工作线程环境
+        return "done"
+
+    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
+
+    async def scenario():
+        cfg = make_cfg(tmp_path)
+        bus = MessageBus()
+        TaskRunner(cfg, bus)
+        events = []
+        bus.on("agent.progress", lambda payload: events.append(payload.event))
+        bus.emit("im.message", InboundMessage(chat="c", user="u", text="t", task="t", msgid="m"))
+        await bus.drain()
+        return events
+
+    events = asyncio.run(scenario())
+    assert events and events[0]["phase"] == "running_tool"  # 不是被"进度回调异常"吞掉
+
+
+def test_run_agent_hits_step_limit_without_fresh_session(tmp_path):
+    """步数上限：返回诊断文本；已捕获的回合（至少用户请求）保底落盘。"""
+    script = ScriptModel([model_reply("不该到这")])
+    cfg = make_cfg(tmp_path, max_steps=0)
+
+    result = asyncio.run(agent_core.run_agent("步数上限", cfg, model=script.model))
+
+    assert result.startswith("已达最大步数")
+    entries_text = "\n".join(p.read_text(encoding="utf-8") for p in (tmp_path / "sessions").glob("*/entries.jsonl"))
+    assert "步数上限" in entries_text  # 用户请求已保底，复跑可续
 
 
 def test_empty_reply_nudges_then_recovers(tmp_path):
-    cfg = make_cfg(tmp_path)
-    client = FakeClient([reply("", finish_reason="length"), reply("好的")])
+    script = ScriptModel([model_reply(""), model_reply("好的")])
 
-    assert agent_core.run_agent("空回复恢复", cfg, client).startswith("好的")
-    assert any("不要留空" in (m.get("content") or "") for m in client.completions.calls[1]["messages"])
-    payload = transcript_mod.Transcript(cfg.state_dir, "空回复恢复").path.read_text(encoding="utf-8")
-    assert "不要留空" not in payload  # nudge 用后即弃，不进 transcript
+    result = asyncio.run(agent_core.run_agent("空回复恢复", make_cfg(tmp_path), model=script.model))
+
+    assert result.startswith("好的")
+    # nudge 以 retry feedback 随重试请求送达模型（request-scoped，不再永久留在 user 历史）
+    assert any("不要留空" in str(m) for m in script.calls[1])
 
 
 def test_empty_reply_limit_returns_diagnostic(tmp_path):
-    client = FakeClient([reply("  ", finish_reason="length")])
+    script = ScriptModel([model_reply("  ")])
 
-    result = agent_core.run_agent("空回复终止", make_cfg(tmp_path), client)
+    result = asyncio.run(agent_core.run_agent("空回复终止", make_cfg(tmp_path), model=script.model))
 
-    assert "3 轮空回复" in result and "finish_reason=length" in result
-    assert len(client.completions.calls) == agent_core.EMPTY_LIMIT
-
-
-def test_prune_keeps_tool_pairs():
-    messages = [
-        {"role": "system", "content": "S"},
-        {"role": "user", "content": "T"},
-    ]
-    messages += [{"role": "user", "content": f"filler{i}" + "y" * 100} for i in range(20)]
-    messages += [
-        {"role": "assistant", "content": "x" * 100, "tool_calls": [{"id": "a"}, {"id": "b"}, {"id": "c"}]},
-        {"role": "tool", "tool_call_id": "a", "content": "A" * 100},
-        {"role": "tool", "tool_call_id": "b", "content": "B" * 100},
-        {"role": "tool", "tool_call_id": "c", "content": "C" * 100},
-        {"role": "user", "content": "[harness] turn 1"},
-    ]
-
-    transcript_mod.prune_messages(messages, 600)
-
-    seen = set()
-    for message in messages:
-        if message.get("role") == "assistant":
-            seen.update(call.get("id") for call in message.get("tool_calls") or [])
-        elif message.get("role") == "tool":
-            assert message.get("tool_call_id") in seen, "出现孤儿 tool 结果"
-    assert (messages[2].get("content") or "").startswith("[已省略 ")
-    assert messages[-5]["role"] == "assistant"
-
-
-def assert_tool_pairs_intact(messages, label):
-    seen, answered = set(), set()
-    for message in messages:
-        if message.get("role") == "assistant":
-            seen.update(call.get("id") for call in message.get("tool_calls") or [])
-        elif message.get("role") == "tool":
-            assert message.get("tool_call_id") in seen, f"{label}: 孤儿 tool 结果"
-            answered.add(message.get("tool_call_id"))
-    for call_id in seen:
-        assert call_id in answered, f"{label}: 孤儿 tool_calls"
-
-
-def test_prune_keeps_partial_middle_within_budget():
-    messages = [
-        {"role": "system", "content": "S"},
-        {"role": "user", "content": "T"},
-        {"role": "user", "content": "big1" + "y" * 400},
-        {"role": "user", "content": "big2" + "y" * 400},
-        {"role": "user", "content": "recent"},
-        {"role": "user", "content": "tail"},
-    ]
-
-    transcript_mod.prune_messages(messages, 600)  # 预算放得下 big2 + 最近尾部，放不下 big1
-
-    assert (messages[2].get("content") or "").startswith("[已省略 ")
-    assert messages[3]["content"].startswith("big2")
-
-
-def test_prune_never_splits_tool_pairs():
-    for limit in (30, 50, 150, 200):
-        messages = [{"role": "system", "content": "SYS"}]
-        for i in range(30):
-            messages.append({"role": "user", "content": f"u{i}"})
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": f"让我处理第 {i} 个任务。",
-                    "tool_calls": [
-                        {"id": f"call_{i}", "type": "function", "function": {"name": "read", "arguments": "{}"}}
-                    ],
-                }
-            )
-            messages.append({"role": "tool", "tool_call_id": f"call_{i}", "content": f"r{i}"})
-
-        transcript_mod.prune_messages(messages, limit)
-
-        assert_tool_pairs_intact(messages, f"limit={limit}")
-
-
-def test_prune_head_boundary_keeps_pairs_legal():
-    messages = [
-        {"role": "system", "content": "SYS"},
-        {
-            "role": "assistant",
-            "content": "先读文件",
-            "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "read", "arguments": "{}"}}],
-        },
-        {"role": "tool", "tool_call_id": "call_0", "content": "r0"},
-    ]
-    for i in range(1, 30):
-        messages.append({"role": "user", "content": f"u{i}"})
-        messages.append(
-            {
-                "role": "assistant",
-                "content": f"处理 {i}。",
-                "tool_calls": [
-                    {"id": f"call_{i}", "type": "function", "function": {"name": "read", "arguments": "{}"}}
-                ],
-            }
-        )
-        messages.append({"role": "tool", "tool_call_id": f"call_{i}", "content": f"r{i}"})
-
-    transcript_mod.prune_messages(messages, 60)
-
-    # 头部 assistant 的 call_0 结果可能被省略：要么整对保留，要么剥掉 tool_calls
-    assert_tool_pairs_intact(messages, "head")
-    assert not (messages[1].get("tool_calls") or []) or messages[2].get("tool_call_id") == "call_0"
-
-
-def test_enforce_tool_pairs_normalizes_cut_boundaries():
-    # 孤儿 tool 结果（assistant 被切口省略）→ 丢弃
-    messages = [
-        {"role": "user", "content": "u"},
-        {"role": "tool", "tool_call_id": "gone", "content": "r"},
-        {"role": "user", "content": "v"},
-    ]
-    transcript_mod.enforce_tool_pairs(messages)
-    assert [m["role"] for m in messages] == ["user", "user"]
-
-    # 部分未答：剥掉未答调用，已答的保留
-    messages = [
-        {"role": "assistant", "content": "hi", "tool_calls": [{"id": "b"}, {"id": "c"}]},
-        {"role": "tool", "tool_call_id": "c", "content": "r"},
-        {"role": "user", "content": "u"},
-    ]
-    transcript_mod.enforce_tool_pairs(messages)
-    assert messages[0]["tool_calls"] == [{"id": "c"}]
-
-    # 全部未答且无内容 → 整条丢弃
-    messages = [
-        {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}]},
-        {"role": "user", "content": "u"},
-    ]
-    transcript_mod.enforce_tool_pairs(messages)
-    assert [m["role"] for m in messages] == ["user"]
-
-    # 全部未答但有内容 → 保留文字，剥掉 tool_calls；列表尾部同样收口
-    messages = [
-        {"role": "assistant", "content": "hi", "tool_calls": [{"id": "b"}]},
-        {"role": "user", "content": "u"},
-        {"role": "assistant", "content": "tail", "tool_calls": [{"id": "x"}]},
-    ]
-    transcript_mod.enforce_tool_pairs(messages)
-    assert "tool_calls" not in messages[0]
-    assert "tool_calls" not in messages[2]
-    assert_tool_pairs_intact(messages, "mixed")
+    assert "3 轮空回复" in result
+    assert len(script.calls) == pai_mod.EMPTY_LIMIT
 
 
 def test_truncated_reply_continues_instead_of_returning(tmp_path):
-    cfg = make_cfg(tmp_path)
-    client = FakeClient([reply("答案写到一半", finish_reason="length"), reply("完整的最终答案")])
+    script = ScriptModel([model_reply("答案写到一半", finish_reason="length"), model_reply("完整的最终答案")])
 
-    assert agent_core.run_agent("截断任务", cfg, client).startswith("完整的最终答案")
+    result = asyncio.run(agent_core.run_agent("截断任务", make_cfg(tmp_path), model=script.model))
 
-    second = client.completions.calls[1]["messages"]
-    assert any(m.get("role") == "assistant" and "答案写到一半" in (m.get("content") or "") for m in second)
-    assert any(m.get("content") == agent_core.TRUNCATION_NUDGE for m in second)
-    payload = transcript_mod.Transcript(cfg.state_dir, "截断任务").path.read_text(encoding="utf-8")
-    assert agent_core.TRUNCATION_NUDGE not in payload
-    assert "完整的最终答案" in payload
-
-
-def test_usage_input_output_tokens_accept_object_dict_and_none():
-    usage = SimpleNamespace(prompt_tokens=12, completion_tokens=3)
-    assert agent_core.usage_input_tokens(usage) == 12
-    assert agent_core.usage_output_tokens(usage) == 3
-    assert agent_core.usage_input_tokens({"prompt_tokens": 7}) == 7
-    assert agent_core.usage_output_tokens({"completion_tokens": 2}) == 2
-    assert agent_core.usage_input_tokens(None) == 0
-    assert agent_core.usage_output_tokens(None) == 0
-    assert agent_core.usage_input_tokens(SimpleNamespace()) == 0
-    assert agent_core.usage_output_tokens(SimpleNamespace()) == 0
-
-
-def test_usage_cached_tokens_from_details_or_fallback():
-    assert agent_core.usage_cached_tokens(SimpleNamespace(prompt_tokens_details=SimpleNamespace(cached_tokens=9))) == 9
-    assert agent_core.usage_cached_tokens({"prompt_tokens_details": {"cached_tokens": 4}}) == 4
-    assert agent_core.usage_cached_tokens({"cached_tokens": 6}) == 6
-    assert agent_core.usage_cached_tokens(SimpleNamespace(cached_tokens=5)) == 5
-    assert agent_core.usage_cached_tokens(None) == 0
-    assert agent_core.usage_cached_tokens(SimpleNamespace()) == 0
+    assert result.startswith("完整的最终答案")
+    history_text = "\n".join(str(m) for m in script.calls[1])
+    assert "答案写到一半" in history_text  # 半截内容保留在上下文里
+    assert "被截断" in history_text  # 截断提示送达模型
+    entries_text = "\n".join(p.read_text(encoding="utf-8") for p in (tmp_path / "sessions").glob("*/entries.jsonl"))
+    assert "完整的最终答案" in entries_text  # session 落盘含最终答复
 
 
 def test_result_footer_reports_steps_time_tokens(tmp_path):
-    client = FakeClient(
+    script = ScriptModel(
         [
-            reply(
-                "", [tool_call("c1", "echo hi", "跑一下")], "tool_calls", prompt=250_000, output=5_000, cached=40_000
-            ),
-            reply("干完了", prompt=1_000_000, output=10_000, cached=10_000),
+            model_reply(tool_calls=[tool_part("c1", "echo hi", "跑一下")], prompt=250_000, output=5_000, cached=40_000),
+            model_reply("干完了", prompt=1_000_000, output=10_000, cached=10_000),
         ]
     )
 
-    result = agent_core.run_agent("尾巴测试", make_cfg(tmp_path), client)
+    result = asyncio.run(agent_core.run_agent("尾巴测试", make_cfg(tmp_path), model=script.model))
 
     assert result.startswith("干完了\n\n————————————\n已完成，共 2 步")
     assert "tokens: 输入 125.00 万，缓存 5.00 万，输出 1.50 万" in result
@@ -464,14 +329,13 @@ def test_run_command_uses_platform_shell(tmp_path):
     assert "vxbot-shell-ok" in result
 
 
-def test_tool_specs_and_prompt_follow_shell():
-    spec = agent_core.build_tool_specs("cmd")[0]["function"]
-    assert "cmd 命令" in spec["description"]
-    assert "cmd 命令" in spec["parameters"]["properties"]["command"]["description"]
-    assert "PowerShell" in agent_core.build_tool_specs("powershell")[0]["function"]["description"]
-    prompt = agent_core.build_system_prompt("/tmp/t.json", "powershell")
-    assert "PowerShell 命令" in prompt and "bash 语法" in prompt and "/tmp/t.json" in prompt
-    prompt = agent_core.build_system_prompt("/tmp/t.json", "bash")
+def test_prompt_follows_shell_and_memory(tmp_path):
+    prompt = pai_mod.build_instructions("powershell", mem_path=tmp_path / "memory.md")
+    assert "PowerShell 命令" in prompt and "bash 语法" in prompt
+    assert "memory.md" in prompt and "记忆文件" in prompt
+    prompt = pai_mod.build_instructions("cmd")
+    assert "cmd 命令" in prompt and "记忆文件" not in prompt
+    prompt = pai_mod.build_instructions("bash")
     assert "bash 命令" in prompt
 
 
@@ -487,6 +351,7 @@ def test_load_config_defaults(monkeypatch):
         "OPENAI_TEMPERATURE",
         "AGENT_MAX_STEPS",
         "AGENT_SHELL",
+        "AGENT_PROVIDER",
         "WECOM_WS_URL",
         "AGENT_STATE_DIR",
         "BASH_WORKDIR",
@@ -496,6 +361,7 @@ def test_load_config_defaults(monkeypatch):
     cfg = load_config()
 
     assert cfg.model == "gpt-4o-mini"
+    assert cfg.provider_name == "openai"
     assert cfg.temperature == 0
     assert cfg.max_steps == 1000
     assert cfg.agent_shell == "auto"
@@ -535,11 +401,21 @@ def test_config_from_config_json(tmp_path):
     cfg = config_from_config_json(data, workspace)
 
     assert cfg.model == "fast" and cfg.api_key == "sk-x"
+    assert cfg.provider_name == "openai"
     assert cfg.wecom_bot_id == "ww1" and cfg.wecom_bot_name == "小助"
     assert cfg.wecom_allow_from == "u1,u2"
     assert cfg.max_steps == 1000 and cfg.temperature == 0.2
     assert cfg.workdir == str(workspace) and cfg.state_dir == workspace / ".vxbot"
     assert cfg.agent_shell == "auto"
+
+    data["provider"]["provider_name"] = "Anthropic"
+    assert config_from_config_json(data, workspace).provider_name == "anthropic"
+    data["provider"].pop("provider_name")
+    assert config_from_config_json(data, workspace).provider_name == "openai"
+
+    assert config_from_config_json(data, workspace).compaction_fraction == 0.85  # 默认值
+    data["agent"]["compaction_fraction"] = 0.5
+    assert config_from_config_json(data, workspace).compaction_fraction == 0.5
 
     data["agent"]["shell"] = "cmd"
     assert config_from_config_json(data, workspace).agent_shell == "cmd"
@@ -556,6 +432,11 @@ def test_config_from_config_json(tmp_path):
 def test_allow_from_matching():
     assert wecom_allow_match("*", "anyone")
     assert wecom_allow_match("", "anyone")
+
+
+def test_media_ref_validates_kind():
+    with pytest.raises(ValidationError):
+        MediaRef(kind="video", path="p", filename="f")
     assert wecom_allow_match("u1,u2", "u1")
     assert not wecom_allow_match("u1,u2", "u3")
 
@@ -566,7 +447,7 @@ def test_allow_from_matching():
 
 
 def test_bridge_builds_official_sdk_client(tmp_path):
-    bridge = WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path))
 
     assert isinstance(bridge.sdk, WSClient)
     options = bridge.sdk._options
@@ -605,7 +486,7 @@ def test_sdk_reply_signatures():
 
 
 def test_progress_merges_until_previous_ack(tmp_path):
-    bridge = WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path))
     bridge.PROGRESS_MIN_INTERVAL = 0.0
     session = StreamSession({"headers": {"req_id": "r"}}, "stream_1", 0.0)
     sent = []
@@ -630,7 +511,7 @@ def test_progress_merges_until_previous_ack(tmp_path):
 
 
 def test_stream_rotation_closes_old_id_and_renews(tmp_path):
-    bridge = WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path))
     clock = {"now": 100.0}
     bridge._now = lambda: clock["now"]
     session = StreamSession({"headers": {"req_id": "r"}}, "stream_1", clock["now"])
@@ -661,8 +542,8 @@ def test_stream_rotation_closes_old_id_and_renews(tmp_path):
 def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path)
     bus = MessageBus()
-    bridge = WeComBridge(cfg, None, bus=bus)
-    TaskRunner(cfg, None, bus)
+    bridge = WeComBridge(cfg, bus=bus)
+    TaskRunner(cfg, bus)
     bridge.STREAM_REFRESH_INTERVAL = 0.02
     bridge.STREAM_TTL = 0.02
     bridge.PROGRESS_MIN_INTERVAL = 0.0
@@ -671,10 +552,10 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
     async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
         sent.append((stream_id, content, finish))
 
-    def fake_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
         if on_progress:
             on_progress({"phase": "running_tool", "turn": 1, "description": "跑长任务", "command": "sleep 100"})
-        time.sleep(0.15)
+        await asyncio.sleep(0.15)
         return "任务完成"
 
     monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
@@ -700,8 +581,8 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
 
 
 def test_task_timeout_is_optional(tmp_path, monkeypatch):
-    def slow_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
-        time.sleep(0.2)
+    async def slow_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+        await asyncio.sleep(0.2)
         return "跑完了"
 
     monkeypatch.setattr(runner_mod, "run_agent", slow_agent)
@@ -710,7 +591,7 @@ def test_task_timeout_is_optional(tmp_path, monkeypatch):
         async def scenario():
             cfg = make_cfg(tmp_path, wecom_task_timeout=timeout)
             bus = MessageBus()
-            TaskRunner(cfg, None, bus)
+            TaskRunner(cfg, bus)
             results = []
             bus.on("agent.result", lambda payload: results.append(payload.text))
             bus.emit("im.message", InboundMessage(chat="c", user="u", text="t", task="t", msgid="m"))
@@ -724,7 +605,7 @@ def test_task_timeout_is_optional(tmp_path, monkeypatch):
 
 
 def test_runner_wraps_agent_exception(tmp_path, monkeypatch):
-    def boom_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
+    async def boom_agent(task, cfg, on_progress=None, attachments=None, steer=None):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(runner_mod, "run_agent", boom_agent)
@@ -732,7 +613,7 @@ def test_runner_wraps_agent_exception(tmp_path, monkeypatch):
     async def scenario():
         cfg = make_cfg(tmp_path)
         bus = MessageBus()
-        TaskRunner(cfg, None, bus)
+        TaskRunner(cfg, bus)
         results = []
         bus.on("agent.result", lambda payload: results.append(payload.text))
         bus.emit("im.message", InboundMessage(chat="c", user="u", text="t", task="t", msgid="m"))
@@ -815,7 +696,7 @@ def test_format_progress_renders_and_redacts():
 
 
 def test_reply_retries_after_reconnect(tmp_path):
-    bridge = WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path))
     calls = []
 
     class FakeSdk:
@@ -852,7 +733,7 @@ def test_reply_retries_after_reconnect(tmp_path):
 
 def test_reply_timeout_never_hangs(tmp_path):
     """SDK 发送卡住（半开连接）时必须靠自己的超时返回，不能把整个回复流程拖死。"""
-    bridge = WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path))
     bridge.SEND_TIMEOUT = 0.05
     bridge.SEND_FAILURES_BEFORE_RECOVER = 99  # 本用例只验证超时返回
     calls = []
@@ -881,7 +762,7 @@ def test_reply_timeout_never_hangs(tmp_path):
 
 
 def test_progress_timeout_schedules_connection_recovery(tmp_path):
-    bridge = WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path))
     bridge.SEND_TIMEOUT = 0.05
     bridge.PROGRESS_MIN_INTERVAL = 0.0
     bridge.SEND_FAILURES_BEFORE_RECOVER = 1
@@ -914,8 +795,8 @@ def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
     """最终帧在旧 stream 上一直失败时，换新 stream id 再发一次，结果不能丢。"""
     cfg = make_cfg(tmp_path)
     bus = MessageBus()
-    bridge = WeComBridge(cfg, None, bus=bus)
-    TaskRunner(cfg, None, bus)
+    bridge = WeComBridge(cfg, bus=bus)
+    TaskRunner(cfg, bus)
     bridge.SEND_FAILURES_BEFORE_RECOVER = 99
     sent = []
     first = {}
@@ -929,9 +810,10 @@ def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
                 raise RuntimeError("Reply ack error: errcode=40001, errmsg=invalid stream")
             sent.append((stream_id, content, finish))
 
-    monkeypatch.setattr(
-        runner_mod, "run_agent", lambda task, cfg, client, on_progress=None, attachments=None, steer=None: "最终结果"
-    )
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+        return "最终结果"
+
+    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
     bridge.sdk = PickySdk()
     frame = {
         "body": {"msgid": "m9", "chattype": "single", "msgtype": "text", "text": {"content": "任务"}},
@@ -988,6 +870,27 @@ def test_main_rejects_stray_task_without_once(monkeypatch):
 
     with pytest.raises(SystemExit, match="常驻模式不接受任务参数"):
         cli_mod.main()
+
+
+def test_main_dispatches_init_flags_to_cmd_init(monkeypatch):
+    """init 的 --config/--force/-h 必须进 cmd_init，不能被顶层 -h 拦截吞掉。"""
+    captured = {}
+
+    def fake_cmd_init(argv):
+        captured["argv"] = argv
+        return 0
+
+    monkeypatch.setattr(wizard, "cmd_init", fake_cmd_init)
+
+    monkeypatch.setattr(sys, "argv", ["vxbot", "init", "--workspace", "ws", "--config", "xiaoming.json", "--force"])
+    with pytest.raises(SystemExit):
+        cli_mod.main()
+    assert captured["argv"] == ["--workspace", "ws", "--config", "xiaoming.json", "--force"]
+
+    monkeypatch.setattr(sys, "argv", ["vxbot", "init", "-h"])
+    with pytest.raises(SystemExit):
+        cli_mod.main()
+    assert captured["argv"] == ["-h"]  # 顶层 USAGE 不再吞掉 init 帮助
 
 
 def test_run_service_exits_on_first_sigint(monkeypatch):
@@ -1362,8 +1265,8 @@ def test_sanitize_filename_strips_path_components():
 def test_media_message_downloads_and_attaches(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path)
     bus = MessageBus()
-    bridge = WeComBridge(cfg, None, bus=bus)
-    TaskRunner(cfg, None, bus)
+    bridge = WeComBridge(cfg, bus=bus)
+    TaskRunner(cfg, bus)
     captured = []
 
     async def fake_download(url, aes_key=None):
@@ -1377,7 +1280,7 @@ def test_media_message_downloads_and_attaches(tmp_path, monkeypatch):
 
     bridge.sdk.reply_stream = fake_reply
 
-    def fake_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
         captured.append((task, list(attachments or [])))
         return "看完"
 
@@ -1409,7 +1312,7 @@ def test_media_message_downloads_and_attaches(tmp_path, monkeypatch):
 def test_oversized_media_is_skipped_with_text_notice(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path)
     bus = MessageBus()
-    bridge = WeComBridge(cfg, None, bus=bus)
+    bridge = WeComBridge(cfg, bus=bus)
     sent = []
 
     async def fake_download(url, aes_key=None):
@@ -1437,43 +1340,28 @@ def test_image_attachment_becomes_vision_content(tmp_path):
     img = tmp_path / "photo.png"
     img.write_bytes(b"\x89PNG-fake")
     ref = MediaRef(kind="image", path=str(img), filename="photo.png", mime="image/png", size=8)
-    client = FakeClient([reply("看过了")])
+    script = ScriptModel([model_reply("看过了")])
 
-    result = agent_core.run_agent("看图", make_cfg(tmp_path), client, attachments=[ref])
+    result = asyncio.run(agent_core.run_agent("看图", make_cfg(tmp_path), attachments=[ref], model=script.model))
 
     assert result.startswith("看过了")
-    first_user = client.completions.calls[0]["messages"][1]
-    assert isinstance(first_user["content"], list)
-    image_part = next(p for p in first_user["content"] if p.get("type") == "image_url")
-    assert image_part["image_url"]["url"].startswith("data:image/png;base64,")
+    first_user = next(p for m in script.calls[0] for p in getattr(m, "parts", []) if isinstance(p, UserPromptPart))
+    assert isinstance(first_user.content, list)
+    image_part = next(p for p in first_user.content if isinstance(p, BinaryContent))
+    assert image_part.media_type == "image/png"
+    assert image_part.data == b"\x89PNG-fake"
 
 
-def test_file_attachment_stays_text_and_transcript_keeps_parts(tmp_path):
+def test_file_attachment_stays_text(tmp_path):
     doc = tmp_path / "report.pdf"
     doc.write_bytes(b"%PDF-fake")
     ref = MediaRef(kind="file", path=str(doc), filename="report.pdf", mime="application/pdf", size=9)
-    client = FakeClient([reply("读完了")])
+    script = ScriptModel([model_reply("读完了")])
 
-    agent_core.run_agent("读文档", make_cfg(tmp_path), client, attachments=[ref])
+    asyncio.run(agent_core.run_agent("读文档", make_cfg(tmp_path), attachments=[ref], model=script.model))
 
-    first_user = client.completions.calls[0]["messages"][1]
-    assert isinstance(first_user["content"], str)
-
-    # 多模态 content 也要能过 transcript 校验与持久化
-    messages = [
-        {"role": "system", "content": "S"},
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "t"},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
-            ],
-        },
-    ]
-    assert transcript_mod.valid_messages(messages)
-    tr = transcript_mod.Transcript(tmp_path, "parts")
-    tr.save(messages)
-    assert transcript_mod.Transcript(tmp_path, "parts").load([]) == messages
+    first_user = next(p for m in script.calls[0] for p in getattr(m, "parts", []) if isinstance(p, UserPromptPart))
+    assert isinstance(first_user.content, str)  # 文件附件只以路径文本进对话
 
 
 def test_extract_media_items_handles_mixed_and_missing_url():
@@ -1496,8 +1384,8 @@ def test_extract_media_items_handles_mixed_and_missing_url():
 def test_media_download_failure_skips_item_but_keeps_text(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path)
     bus = MessageBus()
-    bridge = WeComBridge(cfg, None, bus=bus)
-    TaskRunner(cfg, None, bus)
+    bridge = WeComBridge(cfg, bus=bus)
+    TaskRunner(cfg, bus)
     captured = []
 
     async def fake_download(url, aes_key=None):
@@ -1509,7 +1397,7 @@ def test_media_download_failure_skips_item_but_keeps_text(tmp_path, monkeypatch)
     bridge.sdk.download_file = fake_download
     bridge.sdk.reply_stream = fake_reply
 
-    def fake_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
         captured.append((task, list(attachments or [])))
         return "ok"
 
@@ -1541,7 +1429,7 @@ def test_media_download_failure_skips_item_but_keeps_text(tmp_path, monkeypatch)
 
 
 def test_unparseable_message_receives_notice(tmp_path):
-    bridge = WeComBridge(make_cfg(tmp_path), None)
+    bridge = WeComBridge(make_cfg(tmp_path))
     sent = []
 
     async def fake_reply(frame, stream_id, content, finish=False, **kwargs):
@@ -1569,17 +1457,17 @@ def test_unparseable_message_receives_notice(tmp_path):
 def test_second_message_in_same_chat_steers_running_task(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path)
     bus = MessageBus()
-    TaskRunner(cfg, None, bus)
+    TaskRunner(cfg, bus)
     results = {}
     bus.on("agent.result", lambda payload: results.setdefault(payload.msgid, payload.text))
 
-    def fake_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
         deadline = time.time() + 2.0
         while time.time() < deadline:
             extra = steer.drain()
             if extra:
                 return f"收到补充：{extra}"
-            time.sleep(0.01)
+            await asyncio.sleep(0.01)
         return "超时没收到"
 
     monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
@@ -1599,12 +1487,12 @@ def test_second_message_in_same_chat_steers_running_task(tmp_path, monkeypatch):
 def test_different_chats_run_in_parallel(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path, wecom_max_concurrency=2)
     bus = MessageBus()
-    TaskRunner(cfg, None, bus)
+    TaskRunner(cfg, bus)
     timeline = []
 
-    def fake_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
         timeline.append(("start", task))
-        time.sleep(0.15)
+        await asyncio.sleep(0.15)
         timeline.append(("end", task))
         return task
 
@@ -1624,22 +1512,25 @@ def test_different_chats_run_in_parallel(tmp_path, monkeypatch):
 def test_steer_user_content_includes_media_reference(tmp_path):
     ref = MediaRef(kind="file", path=str(tmp_path / "a.pdf"), filename="a.pdf", mime="application/pdf", size=1)
     msg = InboundMessage(chat="c", user="u", text="看看", task="t", msgid="m", attachments=[ref])
-    content = agent_core.steer_user_content(msg)
-    assert "看看" in content and "a.pdf" in content
+    text = str(agent_core.steer_user_content(msg).content)
+    assert "看看" in text and "a.pdf" in text
 
     silent = InboundMessage(chat="c", user="u", text="", task="t", msgid="m2")
-    assert "补充消息" in agent_core.steer_user_content(silent)
+    assert "补充消息" in str(agent_core.steer_user_content(silent).content)
+
+    ready = UserPromptPart(content="已就绪")
+    assert agent_core.steer_user_content(ready) is ready  # 已是 user 消息则直通
 
 
 def test_steer_drains_into_agent_conversation(tmp_path):
     steer = agent_core.Steer()
     steer.add("补充要求：输出用中文")
-    client = FakeClient([reply("好的")])
+    script = ScriptModel([model_reply("好的")])
 
-    agent_core.run_agent("基础任务", make_cfg(tmp_path), client, steer=steer)
+    asyncio.run(agent_core.run_agent("基础任务", make_cfg(tmp_path), steer=steer, model=script.model))
 
-    sent = client.completions.calls[0]["messages"]
-    assert any(m.get("role") == "user" and "补充要求" in (m.get("content") or "") for m in sent)
+    history_text = "\n".join(str(m) for m in script.calls[0])
+    assert "补充要求" in history_text
     assert steer.drain() == []
 
 
@@ -1647,13 +1538,13 @@ def test_unconsumed_steer_promotes_to_new_task(tmp_path, monkeypatch):
     """收尾 race 窗口里未被消费的补充消息：转成新任务执行，不丢消息。"""
     cfg = make_cfg(tmp_path)
     bus = MessageBus()
-    TaskRunner(cfg, None, bus)
+    TaskRunner(cfg, bus)
     results = {}
     bus.on("agent.result", lambda payload: results.setdefault(payload.msgid, payload.text))
 
-    def fake_agent(task, cfg, client, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
         if task == "任务A":
-            time.sleep(0.1)  # 不消费 steer，模拟 race 窗口
+            await asyncio.sleep(0.1)  # 不消费 steer，模拟 race 窗口
             return "A完成"
         return f"新任务：{task}"
 

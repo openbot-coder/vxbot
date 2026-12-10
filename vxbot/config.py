@@ -4,35 +4,46 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
 from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .util import as_dict
 
 CONFIG_NAME = "config.json"
 
 
-@dataclass(frozen=True)
-class Config:
+class Config(BaseModel):
+    """统一配置（pydantic 模型）：构造即校验类型与取值约束，frozen 不可变。"""
+
+    model_config = ConfigDict(frozen=True)
+
     api_key: str
-    base_url: str | None
+    base_url: str | None = None
     model: str
-    temperature: float
-    max_steps: int
-    bash_timeout: int
-    output_limit: int
+    provider_name: str = "openai"
+    temperature: float = 0
+    max_steps: int = Field(default=1000, ge=1)
+    bash_timeout: int = Field(default=60, ge=1)
+    output_limit: int = Field(default=8000, ge=1)
     workdir: str
     state_dir: Path
-    wecom_bot_id: str
-    wecom_secret: str
-    wecom_ws_url: str
-    wecom_heartbeat: int
-    wecom_reconnect_delay: int
-    wecom_max_concurrency: int
-    wecom_bot_name: str
-    wecom_allow_from: str
-    wecom_task_timeout: int
-    agent_shell: str
+    wecom_bot_id: str = ""
+    wecom_secret: str = ""
+    wecom_ws_url: str = "wss://openws.work.weixin.qq.com"
+    wecom_heartbeat: int = Field(default=30, ge=1)
+    wecom_reconnect_delay: int = Field(default=5, ge=1)
+    wecom_max_concurrency: int = Field(default=2, ge=1)
+    wecom_bot_name: str = "vxbot"
+    wecom_allow_from: str = "*"
+    wecom_task_timeout: int = Field(default=0, ge=0)
+    agent_shell: str = "auto"
+    compaction_fraction: float = Field(default=0.85, gt=0, le=1)
+
+    @field_validator("provider_name")
+    @classmethod
+    def _normalize_provider(cls, value: str) -> str:
+        return (value or "openai").strip().lower() or "openai"
 
 
 def env_int(name: str, default: int) -> int:
@@ -51,10 +62,15 @@ def load_config() -> Config:
         temperature = float(os.environ.get("OPENAI_TEMPERATURE") or "0")
     except ValueError as exc:  # pragma: no cover - 非数字温度，运行期配置错误
         raise SystemExit("OPENAI_TEMPERATURE 必须是数字") from exc
+    try:
+        compaction_fraction = float(os.environ.get("AGENT_COMPACTION_FRACTION") or "0.85")
+    except ValueError as exc:  # pragma: no cover - 非数字阈值，运行期配置错误
+        raise SystemExit("AGENT_COMPACTION_FRACTION 必须是数字") from exc
     return Config(
         api_key=api_key,
         base_url=os.environ.get("OPENAI_BASE_URL") or None,
         model=os.environ.get("OPENAI_MODEL") or "gpt-4o-mini",
+        provider_name=os.environ.get("AGENT_PROVIDER") or "openai",
         temperature=temperature,
         max_steps=env_int("AGENT_MAX_STEPS", 1000),
         bash_timeout=env_int("BASH_TIMEOUT", 60),
@@ -71,6 +87,7 @@ def load_config() -> Config:
         wecom_allow_from=os.environ.get("WECOM_ALLOW_FROM") or "*",
         wecom_task_timeout=env_int("WECOM_TASK_TIMEOUT", 0),
         agent_shell=os.environ.get("AGENT_SHELL") or "auto",
+        compaction_fraction=compaction_fraction,
     )
 
 
@@ -125,10 +142,20 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
     except ValueError as exc:  # pragma: no cover - 非数字温度防御
         raise SystemExit("temperature 必须是数字") from exc
 
+    fraction_raw = agent.get("compaction_fraction")
+    try:
+        if fraction_raw is not None and str(fraction_raw).strip() != "":
+            compaction_fraction = float(fraction_raw)
+        else:
+            compaction_fraction = float(os.environ.get("AGENT_COMPACTION_FRACTION") or "0.85")
+    except ValueError as exc:  # pragma: no cover - 非数字阈值防御
+        raise SystemExit("compaction_fraction 必须是数字") from exc
+
     return Config(
         api_key=str(provider.get("api_key")),
         base_url=str(provider.get("base_url") or "").strip() or None,
         model=str(provider.get("model")),
+        provider_name=str(provider.get("provider_name") or "openai"),
         temperature=temperature,
         max_steps=section_int(agent, "max_steps", "AGENT_MAX_STEPS", 1000),
         bash_timeout=section_int(agent, "bash_timeout", "BASH_TIMEOUT", 60),
@@ -148,4 +175,5 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         wecom_allow_from=str(wecom.get("allow_from") or os.environ.get("WECOM_ALLOW_FROM") or "*"),
         wecom_task_timeout=section_int(wecom, "task_timeout", "WECOM_TASK_TIMEOUT", 0),
         agent_shell=str(agent.get("shell") or os.environ.get("AGENT_SHELL") or "auto"),
+        compaction_fraction=compaction_fraction,
     )

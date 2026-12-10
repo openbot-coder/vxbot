@@ -10,7 +10,7 @@ import time
 import traceback
 from pathlib import Path
 
-from .agent.core import create_client, run_agent
+from .agent.core import run_agent
 from .agent.runner import TaskRunner
 from .bus import MessageBus
 from .config import CONFIG_NAME, config_from_config_json, load_config, read_config_json
@@ -50,8 +50,8 @@ async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
     if not (cfg.wecom_bot_id and cfg.wecom_secret):
         raise SystemExit("未配置 wecom.bot_id / wecom.secret，无法启动企业微信长连接")
     bus = MessageBus()
-    runner = TaskRunner(cfg, create_client(cfg), bus)
-    bridge = WeComBridge(cfg, runner.client, bus)
+    TaskRunner(cfg, bus)  # 构造即注册 im.message 处理器
+    bridge = WeComBridge(cfg, bus)
     await supervise("WeCom 长连接", bridge.run)
 
 
@@ -99,7 +99,9 @@ def _run_service(coro) -> None:
 USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器人长连接
 
 用法：
-  vxbot init [WORKSPACE]                交互式初始化：绑定大模型提供商与企业微信，写入 config.json
+  vxbot init [--workspace DIR] [--config PATH] [--force]
+                                    交互式初始化：绑定大模型提供商与企业微信，写入配置文件
+                                    （--force 重新绑定并覆盖已有配置；--config 指定配置文件，默认 <workspace>/config.json）
   vxbot [--workspace DIR] [--config PATH]   常驻服务（config.json 优先，否则环境变量）
   vxbot [--workspace DIR] --once "任务"      一次性执行任务
   vxbot serve                           常驻服务的兼容别名（等价于不带子命令的 vxbot）
@@ -111,16 +113,17 @@ config.json 结构见 README；未提供 config.json 时从环境变量读取（
 
 def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令测试与 code review 承担
     argv = sys.argv[1:]
-    if any(arg in ("-h", "--help") for arg in argv):
-        print(USAGE)
-        return
     if argv and argv[0] == "init":
+        # 先派发 init：-h/--help 与 --config/--force 由它的 parser 处理，顶层拦截会吞掉子命令帮助
         from .init_wizard import cmd_init
 
         try:
             raise SystemExit(cmd_init(argv[1:]))
         except KeyboardInterrupt:
             raise SystemExit("\n已取消")
+    if any(arg in ("-h", "--help") for arg in argv):
+        print(USAGE)
+        return
     if argv and argv[0] == "serve":
         argv = argv[1:]  # serve 是常驻服务的兼容别名，0.3.0 起可省略
     once = "--once" in argv
@@ -140,7 +143,7 @@ def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令�
         task = read_task(args.task)
         if not task:
             raise SystemExit("请提供任务：vxbot --once '任务描述'")
-        print(run_agent(task, cfg))
+        print(asyncio.run(run_agent(task, cfg)))
         return
     if args.task:
         raise SystemExit("常驻模式不接受任务参数；一次性任务请用 --once '任务描述'")

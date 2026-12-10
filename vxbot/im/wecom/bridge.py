@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 from aibot import WSClient, WSClientOptions, generate_req_id
-from openai import OpenAI
 
 from ...bus import TOPIC_AGENT_PROGRESS, TOPIC_AGENT_RESULT, TOPIC_IM_MESSAGE, MessageBus
 from ...config import Config
@@ -181,10 +180,9 @@ class WeComBridge(IMAdapter):
     SEND_FAILURES_BEFORE_RECOVER = 2
     RECONNECT_TIMEOUT = 30.0
 
-    def __init__(self, cfg: Config, client: OpenAI, bus: MessageBus | None = None):
+    def __init__(self, cfg: Config, bus: MessageBus | None = None):
         super().__init__(bus or MessageBus())
         self.cfg = cfg
-        self.client = client
         self.sessions: dict[str, StreamSession] = {}
         self.bus.on(TOPIC_AGENT_PROGRESS, self._on_agent_progress)
         self.bus.on(TOPIC_AGENT_RESULT, self._on_agent_result)
