@@ -33,12 +33,11 @@ jobs:
           python3 -m venv .ci-venv
           .ci-venv/bin/python -m pip install --upgrade pip \
             -i https://pypi.tuna.tsinghua.edu.cn/simple || .ci-venv/bin/python -m pip install --upgrade pip
-          # 项目代码依赖（兼容当前已提交版与 hatchling 新版），保证测试可 import vxbot
-          .ci-venv/bin/python -m pip install ruff pytest pytest-cov pytest-timeout \
-            openai qrcode questionary rich wecom-aibot-python-sdk \
+          # 从项目元数据装运行依赖（pyproject [project.dependencies]），避免硬编码清单漏包；
+          # runner 的系统 Python 3.11 低于 requires-python（>=3.13），用 --ignore-requires-python 放行
+          .ci-venv/bin/python -m pip install --ignore-requires-python -e . ruff pytest pytest-cov pytest-timeout \
             -i https://pypi.tuna.tsinghua.edu.cn/simple \
-            || .ci-venv/bin/python -m pip install ruff pytest pytest-cov pytest-timeout \
-              openai qrcode questionary rich wecom-aibot-python-sdk
+            || .ci-venv/bin/python -m pip install --ignore-requires-python -e . ruff pytest pytest-cov pytest-timeout
 
       - name: Lint
         run: |
