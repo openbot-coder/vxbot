@@ -119,14 +119,18 @@ def test_harness_captures_thinking_into_progress(tmp_path):
             return ModelResponse(
                 parts=[
                     ThinkingPart(content=script_thinking),
-                    ToolCallPart(tool_name="bash", args={"command": "echo hi", "description": "跑一下"}, tool_call_id="c1"),
+                    ToolCallPart(
+                        tool_name="bash", args={"command": "echo hi", "description": "跑一下"}, tool_call_id="c1"
+                    ),
                 ]
             )
         return ModelResponse(parts=[TextPart(content="完成")])
 
     cfg = make_cfg(tmp_path)
     result = asyncio.run(
-        build_agent(cfg, model=FunctionModel(function=scripted)).run("任务", deps=AgentDeps(cfg=cfg, on_progress=events.append))
+        build_agent(cfg, model=FunctionModel(function=scripted)).run(
+            "任务", deps=AgentDeps(cfg=cfg, on_progress=events.append)
+        )
     )
     assert result.output
     thinking_events = [e for e in events if e.get("thinking")]
@@ -134,6 +138,7 @@ def test_harness_captures_thinking_into_progress(tmp_path):
 
 
 # ── wiki 工具（阶段 1） ───────────────────────────────────────────────────
+
 
 def _wiki_cfg(state_dir, **overrides):
     base = {
@@ -162,9 +167,7 @@ def test_wiki_tool_registration_and_disabled(tmp_path):
 
     cfg_on = _wiki_cfg(tmp_path)
     agent_on = build_agent(cfg_on, model=FunctionModel(function=lambda m, i: None))
-    assert set(agent_on._function_toolset.tools) == {
-        "bash", "wiki_ingest", "wiki_query", "wiki_lint", "wiki_graph"
-    }
+    assert set(agent_on._function_toolset.tools) == {"bash", "wiki_ingest", "wiki_query", "wiki_lint", "wiki_graph"}
     # wiki_dir 显式路径分支
     custom = tmp_path / "custom-wiki"
     cfg_custom = _wiki_cfg(tmp_path, wiki_dir=str(custom), wiki_stale_days=0)
@@ -197,10 +200,19 @@ def _run_tool_script(tool_name: str, args: dict, tmp_path, cfg=None):
 
 
 def test_wiki_ingest_tool_writes_page(tmp_path):
-    out, texts = _run_tool_script("wiki_ingest", {
-        "title": "工具写入的知识", "content": "这是工具写入的正文内容。", "t": "lesson",
-        "description": "测试", "tags": ["tool"], "source": "raw/x.md", "verified_by": "human:vex",
-    }, tmp_path)
+    out, texts = _run_tool_script(
+        "wiki_ingest",
+        {
+            "title": "工具写入的知识",
+            "content": "这是工具写入的正文内容。",
+            "t": "lesson",
+            "description": "测试",
+            "tags": ["tool"],
+            "source": "raw/x.md",
+            "verified_by": "human:vex",
+        },
+        tmp_path,
+    )
     assert out == "完成" and "[新建]" in texts
     assert (tmp_path / "wiki" / "lessons" / "工具写入的知识.md").exists()
 
@@ -209,8 +221,9 @@ def test_wiki_query_tool_returns_hits(tmp_path):
     cfg = _wiki_cfg(tmp_path)
     from vxbot.agent import wiki as wiki_mod
 
-    wiki_mod.write_page(wiki_mod.wiki_root(tmp_path), "fact", "查询目标", "正文",
-                        description="关键词 alpha", tags=["alpha"])
+    wiki_mod.write_page(
+        wiki_mod.wiki_root(tmp_path), "fact", "查询目标", "正文", description="关键词 alpha", tags=["alpha"]
+    )
     out, texts = _run_tool_script("wiki_query", {"question": "alpha"}, tmp_path, cfg=cfg)
     assert out == "完成" and "查询目标" in texts
 

@@ -143,9 +143,13 @@ def cmd_wiki_ingest(args: argparse.Namespace) -> int:
     # 把原始资料落到 raw/，保证 sources[].resource 可追溯且 lint 不报断链
     wiki_mod.atomic_write(bundle / "raw" / src.name, content)
     path, created = wiki_mod.write_page(
-        bundle, args.type, src.stem, content,
+        bundle,
+        args.type,
+        src.stem,
+        content,
         description=content.strip().splitlines()[0][:80] if content.strip() else "",
-        tags=[args.type], source=f"raw/{src.name}",
+        tags=[args.type],
+        source=f"raw/{src.name}",
     )
     print(f"[{'新建' if created else '已存在'}] {path.relative_to(bundle).as_posix()}")
     return 0

@@ -42,8 +42,10 @@ EMPTY_NUDGE = (
 )
 TRUNCATION_NUDGE = "[harness] 上一条输出达到长度上限被截断，请从中断处继续，不要重复已输出的内容。"
 
+
 class EmptyReplyExceeded(Exception):
     """模型连续空回复超过上限，任务终止（run_agent 转成诊断文本）。"""
+
 
 class AgentDeps(BaseModel):
     """注入工具/钩子的运行依赖：配置、进度回调、steer 队列与计费状态。
@@ -64,6 +66,7 @@ class AgentDeps(BaseModel):
     last_tool: dict[str, str] = Field(default_factory=dict)
     last_thinking: str = ""
 
+
 def notify_progress(callback, **event: Any) -> None:
     """把进度事件交给回调；回调出错不能影响 Agent 主循环。"""
     if callback is None:
@@ -73,8 +76,10 @@ def notify_progress(callback, **event: Any) -> None:
     except Exception as exc:  # pragma: no cover - 回调异常隔离
         logger.warning(f"进度回调异常：{type(exc).__name__}: {exc}")
 
+
 def status_line(step: int, chars: int, started: float) -> str:
     return f"[harness] turn {step} | context {chars:,} chars | {(time.monotonic() - started) / 60:.1f} min elapsed"
+
 
 class VxHarness(AbstractCapability[Any]):
     """v0.4 循环语义的框架挂点：steer 注入、状态行、空回复/截断 nudge、进度与计费。
@@ -124,7 +129,9 @@ class VxHarness(AbstractCapability[Any]):
             deps.last_thinking = thinking
         if not calls and not text:
             deps.empty_replies += 1
-            logger.warning(f"[harness] 模型空回复 {deps.empty_replies}/{EMPTY_LIMIT}（finish_reason={response.finish_reason}）")
+            logger.warning(
+                f"[harness] 模型空回复 {deps.empty_replies}/{EMPTY_LIMIT}（finish_reason={response.finish_reason}）"
+            )
             if deps.empty_replies >= EMPTY_LIMIT:
                 raise EmptyReplyExceeded(f"模型连续 {EMPTY_LIMIT} 轮空回复")
             notify_progress(
@@ -155,6 +162,7 @@ class VxHarness(AbstractCapability[Any]):
         mem = memory_message(ctx.deps.mem_path) if ctx.deps.mem_path else None
         return make_compaction_result(request, limit, extra=mem)
 
+
 def build_model(cfg: Config):
     """按 provider_name 分发：anthropic / google 走原生 SDK，其余按 OpenAI 兼容端点。
 
@@ -174,9 +182,8 @@ def build_model(cfg: Config):
     provider = OpenAIProvider(base_url=cfg.base_url, api_key=cfg.api_key)
     return OpenAIChatModel(cfg.model, provider=provider)
 
-def build_instructions(
-    shell: str, mem_path: Path | None = None, wiki_enabled: bool = False
-) -> str:
+
+def build_instructions(shell: str, mem_path: Path | None = None, wiki_enabled: bool = False) -> str:
     memory_clause = ""
     if mem_path is not None:
         memory_clause = (
@@ -217,6 +224,7 @@ def build_instructions(
 命令和输出都要精简（例如用 head、grep、tail 截取）：每条工具结果都会留在上下文中并持续占用空间。收到结果后继续下一步。
 {memory_clause}{wiki_clause}
 任务完成时不要调用工具，直接用文本回复（这是结束信号）。完成时说明产出了什么、放在哪里。"""
+
 
 def _wiki_bundle(cfg: Config) -> Path | None:
     """按配置返回 wiki 根目录并按需初始化；未启用返回 None。"""
@@ -312,9 +320,16 @@ def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) ->
             """
             bundle = await asyncio.to_thread(_wiki_bundle, ctx.deps.cfg)
             path, created = await asyncio.to_thread(
-                wiki_mod.write_page, bundle, t, title, content,
-                description=description, tags=tags or [], source=source,
-                verified_by=verified_by, stale_days=stale_days,
+                wiki_mod.write_page,
+                bundle,
+                t,
+                title,
+                content,
+                description=description,
+                tags=tags or [],
+                source=source,
+                verified_by=verified_by,
+                stale_days=stale_days,
             )
             action = "新建" if created else "已存在（未改动）"
             return f"[{action}] {path.relative_to(bundle).as_posix()}"

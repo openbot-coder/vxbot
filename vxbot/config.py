@@ -44,9 +44,9 @@ class Config(BaseModel):
     log_level: str = "INFO"
     # LLM Wiki 知识库（阶段 1 新增）
     wiki_enabled: bool = False
-    wiki_dir: str = ""                      # 空则用 state_dir/wiki
+    wiki_dir: str = ""  # 空则用 state_dir/wiki
     wiki_stale_days: int = Field(default=90, ge=1)
-    wiki_min_trust: str = "unverified"      # unverified | machine-confirmed | human-reviewed
+    wiki_min_trust: str = "unverified"  # unverified | machine-confirmed | human-reviewed
 
     @field_validator("provider_name")
     @classmethod

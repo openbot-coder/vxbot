@@ -59,6 +59,7 @@ _WRITE_LOCK = threading.RLock()
 
 # ── 路径与写入 ────────────────────────────────────────────────────────────
 
+
 def wiki_root(state_dir: Path) -> Path:
     """wiki 根目录：<state_dir>/wiki/。"""
     return Path(state_dir) / "wiki"
@@ -81,6 +82,7 @@ def atomic_write(path: Path, text: str) -> None:
 
 
 # ── frontmatter（PyYAML 安全生成/解析） ───────────────────────────────────
+
 
 def _norm_yaml(v: Any) -> Any:
     if isinstance(v, dict):
@@ -112,18 +114,17 @@ def split_frontmatter(text: str) -> tuple[dict[str, Any] | None, str]:
     if fm is None:
         return None, text
     end = text.find("\n---", 4)
-    return fm, text[end + 4:].lstrip("\n")
+    return fm, text[end + 4 :].lstrip("\n")
 
 
 def render_frontmatter(fields: dict[str, Any]) -> str:
     """用 PyYAML 生成 frontmatter 块（禁止 f-string 手工拼接）。"""
-    dump = yaml.safe_dump(
-        _norm_yaml(fields), allow_unicode=True, sort_keys=False, default_flow_style=False
-    )
+    dump = yaml.safe_dump(_norm_yaml(fields), allow_unicode=True, sort_keys=False, default_flow_style=False)
     return "---\n" + dump + "---\n\n"
 
 
 # ── 类型/命名/路径 ────────────────────────────────────────────────────────
+
 
 def normalize_type(raw: Any) -> str:
     """大小写不敏感归一为小写类型名。"""
@@ -186,6 +187,7 @@ def resolve(value: str, base_dir: Path, bundle: Path) -> Path | None:
 
 # ── 页面扫描与链接 ────────────────────────────────────────────────────────
 
+
 def iter_pages(bundle: Path) -> Any:
     """遍历六类目录下的所有 .md 页面，产出 (path, frontmatter, text)。
 
@@ -226,6 +228,7 @@ def trust_tier_of(fm: dict[str, Any] | None) -> str:
 
 
 # ── 操作日志 ──────────────────────────────────────────────────────────────
+
 
 def append_log(bundle: Path, action: str, text: str) -> None:
     """按日期分组、最新在前追加一条操作日志（读旧内容 + 追加 + 原子替换）。"""
@@ -284,6 +287,7 @@ def _default_schema() -> str:
 
 # ── 页面写入与索引 ────────────────────────────────────────────────────────
 
+
 def _page_path(bundle: Path, t: str, slug: str) -> Path:
     """页面文件名只用 slug，类型由所在目录表达（facts/decisions/...）。"""
     return Path(bundle) / type_dir(t) / f"{slug}.md"
@@ -309,8 +313,10 @@ def find_duplicate(bundle: Path, t: str, title: str, tags: list[str]) -> Path | 
         if existing and str(existing.get("title") or "").strip().lower() == want:
             return path
         ex_slug = slugify(str(existing.get("title") if existing else path.stem)).lower()
-        if ex_slug and ex_slug != "untitled" and (
-            want_slug.startswith(ex_slug + "-") or ex_slug.startswith(want_slug + "-")
+        if (
+            ex_slug
+            and ex_slug != "untitled"
+            and (want_slug.startswith(ex_slug + "-") or ex_slug.startswith(want_slug + "-"))
         ):
             return path
     return None
@@ -371,8 +377,9 @@ def write_page(
         "title": title,
         "description": description or str(title),
         "tags": tags,
-        "sources": [{"id": source_title or "manual", "resource": source or "raw/",
-                     "title": source_title or "手工录入"}],
+        "sources": [
+            {"id": source_title or "manual", "resource": source or "raw/", "title": source_title or "手工录入"}
+        ],
         "generated": {"by": "agent/vxbot", "at": datetime.now().astimezone().isoformat(timespec="seconds")},
         "status": "stable",
         "stale_after": date.fromordinal(today.toordinal() + stale_days).isoformat(),
@@ -380,10 +387,12 @@ def write_page(
     if verified_by:
         fields["verified"] = [{"by": verified_by, "at": datetime.now().astimezone().isoformat(timespec="seconds")}]
 
-    body = f"## Trigger Conditions\n\n{description or '（待补：何时适用）'}\n\n" \
-           f"## Actions\n\n{content}\n\n" \
-           f"## Relationships\n\n（待补）\n\n" \
-           f"## Source\n\n{source or '（待补）'}\n"
+    body = (
+        f"## Trigger Conditions\n\n{description or '（待补：何时适用）'}\n\n"
+        f"## Actions\n\n{content}\n\n"
+        f"## Relationships\n\n（待补）\n\n"
+        f"## Source\n\n{source or '（待补）'}\n"
+    )
     text = render_frontmatter(fields) + body
 
     path = dup or _page_path(bundle, t, slugify(title))
@@ -403,8 +412,7 @@ def rebuild_index(bundle: Path) -> None:
         wanted = {t}
         if t == "entity":
             wanted.add("user_profile")
-        items = [(page_id(p, bundle), fm) for p, fm, _ in pages
-                 if fm and normalize_type(fm.get("type")) in wanted]
+        items = [(page_id(p, bundle), fm) for p, fm, _ in pages if fm and normalize_type(fm.get("type")) in wanted]
         lines.append(f"## {label}")
         lines.append("")
         if not items:
@@ -420,6 +428,7 @@ def rebuild_index(bundle: Path) -> None:
 
 
 # ── 单页校验 ──────────────────────────────────────────────────────────────
+
 
 def check_page(path: Path, fm: dict[str, Any] | None, text: str, bundle: Path) -> tuple[list[str], list[str]]:
     """校验单页：返回 (errors, warns)。确定性项为 ERROR，启发式为 WARN。"""
@@ -582,7 +591,7 @@ def query_pages(bundle: Path, question: str, top_k: int = 5) -> list[tuple[str, 
         if score > 0:
             scored.append((score, page_id(path, bundle), title, desc[:80]))
     scored.sort(key=lambda x: -x[0])
-    return [(pid, title, desc) for _s, pid, title, desc in scored[:max(0, top_k)]]
+    return [(pid, title, desc) for _s, pid, title, desc in scored[: max(0, top_k)]]
 
 
 def format_query(bundle: Path, question: str, top_k: int = 5) -> str:
@@ -596,6 +605,7 @@ def format_query(bundle: Path, question: str, top_k: int = 5) -> str:
 
 
 # ── 关系图（第一阶段实施） ────────────────────────────────────────────────
+
 
 def build_graph(bundle: Path) -> dict[str, Any]:
     """构建知识图谱 dict 并原子写入 graph.json。
@@ -692,20 +702,25 @@ def build_graph(bundle: Path) -> dict[str, Any]:
     # 推断边：共享 tag → COMPLEMENT（confidence 下调至 0.5，仅同类型页面对）
     tag_to_ids: dict[str, list[str]] = {}
     for pid, fm, _text in pages:
-        for tag in (fm.get("tags") or []):
+        for tag in fm.get("tags") or []:
             tag_to_ids.setdefault(str(tag), []).append(pid)
     inferred_seen: set[tuple[str, str]] = set()
     for ids in tag_to_ids.values():
         for i, a in enumerate(ids):
-            for b in ids[i + 1:]:
+            for b in ids[i + 1 :]:
                 pair = tuple(sorted((a, b)))
                 if pair in inferred_seen:
                     continue
                 inferred_seen.add(pair)
-                edges.append({
-                    "source": pair[0], "target": pair[1],
-                    "kind": "inferred", "label": "COMPLEMENT", "confidence": 0.5,
-                })
+                edges.append(
+                    {
+                        "source": pair[0],
+                        "target": pair[1],
+                        "kind": "inferred",
+                        "label": "COMPLEMENT",
+                        "confidence": 0.5,
+                    }
+                )
 
     linked_ids = {e["source"] for e in edges} | {e["target"] for e in edges}
     graph: dict[str, Any] = {

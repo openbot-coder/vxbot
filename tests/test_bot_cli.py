@@ -87,6 +87,7 @@ def test_bot_cli_short_query_like_fallback(tmp_path, capsys):
 
 # ── wiki 命令（阶段 1） ───────────────────────────────────────────────────
 
+
 def _wiki_args(tmp_path, **overrides):
     values = {"workspace": str(tmp_path), "state_dir": str(tmp_path), "log_level": None}
     values.update(overrides)

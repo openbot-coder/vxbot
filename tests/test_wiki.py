@@ -20,14 +20,20 @@ def bundle(tmp_path: Path) -> Path:
 
 def _page(bundle: Path, t: str = "lesson", title: str = "测试条目", **kw) -> Path:
     path, created = w.write_page(
-        bundle, t, title, "这是正文内容，足够长以满足空页检查。",
-        description="描述", tags=["tag-a", "tag-b"], **kw,
+        bundle,
+        t,
+        title,
+        "这是正文内容，足够长以满足空页检查。",
+        description="描述",
+        tags=["tag-a", "tag-b"],
+        **kw,
     )
     assert created
     return path
 
 
 # ── 路径与原子写入 ────────────────────────────────────────────────────────
+
 
 def test_wiki_root_and_init(bundle: Path, tmp_path: Path):
     assert bundle == tmp_path / "wiki"
@@ -54,6 +60,7 @@ def test_atomic_write_replaces_and_cleans_tmp(tmp_path: Path):
 
 # ── frontmatter ───────────────────────────────────────────────────────────
 
+
 def test_frontmatter_roundtrip():
     fm = w.render_frontmatter({"type": "lesson", "title": "中文标题", "tags": ["a", "b"]})
     assert fm.startswith("---\n")
@@ -78,6 +85,7 @@ def test_norm_yaml_variants():
 
 
 # ── 类型/命名/路径 ────────────────────────────────────────────────────────
+
 
 def test_type_helpers():
     assert w.normalize_type(" Fact ") == "fact"
@@ -116,6 +124,7 @@ def test_page_id(bundle: Path):
 
 # ── 迭代器 / 链接 / 信任 ──────────────────────────────────────────────────
 
+
 def test_iter_pages_dedup_entities(bundle: Path):
     _page(bundle, "entity", "实体A")
     _page(bundle, "user_profile", "用户画像A")
@@ -141,6 +150,7 @@ def test_trust_tier():
 
 # ── 日志 ──────────────────────────────────────────────────────────────────
 
+
 def test_append_log_groups_by_date_and_sorts(bundle: Path):
     w.append_log(bundle, "A", "first")
     w.append_log(bundle, "B", "second")
@@ -152,12 +162,12 @@ def test_append_log_groups_by_date_and_sorts(bundle: Path):
     w.append_log(bundle, "C", "third")
     lines = (bundle / "log.md").read_text(encoding="utf-8").splitlines()
     assert lines.index("## 2020-01-01") > next(
-        i for i, line_text in enumerate(lines)
-        if line_text.startswith("## 20") and line_text != "## 2020-01-01"
+        i for i, line_text in enumerate(lines) if line_text.startswith("## 20") and line_text != "## 2020-01-01"
     )
 
 
 # ── 写入与查重 ────────────────────────────────────────────────────────────
+
 
 def test_write_page_and_duplicate(bundle: Path):
     p1, created1 = w.write_page(bundle, "fact", "事实A", "正文", tags=["x"])
@@ -202,6 +212,7 @@ def test_index_standalone_and_overwrite(bundle: Path):
 
 # ── 单页校验 ──────────────────────────────────────────────────────────────
 
+
 def test_check_page_errors(bundle: Path):
     p = bundle / "facts" / "fact_bad.md"
     w.atomic_write(p, "无 frontmatter 正文")
@@ -220,8 +231,11 @@ def test_check_page_errors(bundle: Path):
 def test_check_page_warns_and_source_checks(bundle: Path):
     p = bundle / "facts" / "fact_x.md"
     base_fm = {
-        "type": "fact", "title": "T", "description": "D",
-        "tags": ["a"], "sources": [{"resource": "raw/x.md"}],
+        "type": "fact",
+        "title": "T",
+        "description": "D",
+        "tags": ["a"],
+        "sources": [{"resource": "raw/x.md"}],
         "generated": {"by": "agent/x", "at": "2026-01-01T00:00:00Z"},
     }
     e, warn = w.check_page(p, base_fm, "正文", bundle)
@@ -251,17 +265,39 @@ def test_check_page_warns_and_source_checks(bundle: Path):
 
 def test_check_page_outside_bundle_and_secret(bundle: Path, tmp_path: Path):
     outside = tmp_path / "outside.md"
-    e, _ = w.check_page(outside, {"type": "fact", "title": "T", "description": "D", "tags": ["a"],
-                                  "sources": [], "generated": {"by": "a", "at": "2026-01-01"}}, "", bundle)
+    e, _ = w.check_page(
+        outside,
+        {
+            "type": "fact",
+            "title": "T",
+            "description": "D",
+            "tags": ["a"],
+            "sources": [],
+            "generated": {"by": "a", "at": "2026-01-01"},
+        },
+        "",
+        bundle,
+    )
     assert any("缺 frontmatter" not in x for x in e)  # 相对路径失败走 str(path)
     secret = "token = abc123456789"
-    e, _ = w.check_page(bundle / "facts" / "fact_s.md",
-                        {"type": "fact", "title": "T", "description": "D", "tags": ["a"],
-                         "sources": [], "generated": {"by": "a", "at": "2026-01-01"}}, secret, bundle)
+    e, _ = w.check_page(
+        bundle / "facts" / "fact_s.md",
+        {
+            "type": "fact",
+            "title": "T",
+            "description": "D",
+            "tags": ["a"],
+            "sources": [],
+            "generated": {"by": "a", "at": "2026-01-01"},
+        },
+        secret,
+        bundle,
+    )
     assert any("敏感信息" in x for x in e)
 
 
 # ── 全局 lint ─────────────────────────────────────────────────────────────
+
 
 def test_run_lint_healthy(bundle: Path):
     p = _page(bundle)
@@ -277,7 +313,9 @@ def test_run_lint_healthy(bundle: Path):
     t = p.read_text(encoding="utf-8") + "\n[ext](https://x.com)\n"
     w.atomic_write(p, t)
     w.rebuild_index(bundle)  # 重建会覆盖上面的 index 改动，下面重新加
-    idx = (bundle / "index.md").read_text(encoding="utf-8") + "\n[ext](https://x.com) [none](justname) [ok](raw/src.md)\n"
+    idx = (bundle / "index.md").read_text(
+        encoding="utf-8"
+    ) + "\n[ext](https://x.com) [none](justname) [ok](raw/src.md)\n"
     w.atomic_write(bundle / "index.md", idx)
     report = w.run_lint(bundle)
     assert report["healthy"]
@@ -318,6 +356,7 @@ def test_run_lint_warns_expired_empty_sparse(bundle: Path):
 
 
 # ── graph ─────────────────────────────────────────────────────────────────
+
 
 def test_build_graph_full(bundle: Path):
     p1 = _page(bundle, "fact", "事实A")
@@ -366,8 +405,10 @@ def test_build_graph_defensive_branches(bundle: Path, tmp_path: Path):
     text = p.read_text(encoding="utf-8")
     # [[自身]] → add_edge 自环被跳过（545-546）；重复 [[自身]] → dedup（547-549）
     # 外部链接 → follow 的 URI 分支（579-580）；不存在但不可解析 → resolve None（582-583）
-    text += ("\n[[fact_图节点]] [[fact_图节点]] [ext](https://x.com) [bad](justname) [far](../outside.md)\n"
-             "[dup](raw/note.md) [dup](raw/note.md)\n")
+    text += (
+        "\n[[fact_图节点]] [[fact_图节点]] [ext](https://x.com) [bad](justname) [far](../outside.md)\n"
+        "[dup](raw/note.md) [dup](raw/note.md)\n"
+    )
     # sources 改成 dict 形态（610-612）+ 指向已有页面的 superseded_by（590-591）
     fm = w.parse_frontmatter(text)
     fm["sources"] = {"resource": "raw/note.md"}
@@ -388,10 +429,10 @@ def test_build_graph_defensive_branches(bundle: Path, tmp_path: Path):
 
 # ── 默认 schema ───────────────────────────────────────────────────────────
 
+
 def test_build_graph_follow_resolve_none(bundle: Path, monkeypatch: pytest.MonkeyPatch):
     """follow() 的 resolve 返回 None 分支（bundle 外不可达路径）。"""
-    p = w.write_page(bundle, "fact", "外部引用页", "正文", tags=["x"],
-                     source="raw/note.md")[0]
+    p = w.write_page(bundle, "fact", "外部引用页", "正文", tags=["x"], source="raw/note.md")[0]
     (bundle / "raw" / "note.md").write_text("src", encoding="utf-8")
     w.atomic_write(p, p.read_text(encoding="utf-8") + "\n[out](raw/out.md)\n")
     real_resolve = w.resolve
@@ -408,6 +449,7 @@ def test_build_graph_follow_resolve_none(bundle: Path, monkeypatch: pytest.Monke
 
 # ── query ─────────────────────────────────────────────────────────────────
 
+
 def test_slugify_strips_cjk_punctuation():
     assert w.slugify("用户 vex1023 当前所在地：深圳") == "用户-vex1023-当前所在地-深圳"
     assert w.slugify("a：b；c，d") == "a-b-c-d"
@@ -419,12 +461,25 @@ def test_write_page_merges_related_entity(tmp_path: Path):
     """同一实体的不同属性应并到一页，不拆成多页。"""
     bundle = tmp_path / "wiki"
     w.init_bundle(bundle)
-    p1, created1 = w.write_page(bundle, "user_profile", "用户 vex1023", "基本信息：vex1023",
-                                description="用户实体", tags=["user", "vex1023"], verified_by="human:vex1023")
+    p1, created1 = w.write_page(
+        bundle,
+        "user_profile",
+        "用户 vex1023",
+        "基本信息：vex1023",
+        description="用户实体",
+        tags=["user", "vex1023"],
+        verified_by="human:vex1023",
+    )
     assert created1
     # 同一实体的属性页：slug 是前缀关系，应并入原页而非新建
-    p2, created2 = w.write_page(bundle, "user_profile", "用户 vex1023 当前所在地：深圳",
-                                "当前所在地：深圳", description="所在地", tags=["location", "深圳"])
+    p2, created2 = w.write_page(
+        bundle,
+        "user_profile",
+        "用户 vex1023 当前所在地：深圳",
+        "当前所在地：深圳",
+        description="所在地",
+        tags=["location", "深圳"],
+    )
     assert not created2 and p2 == p1
     text = p1.read_text(encoding="utf-8")
     assert "当前所在地：深圳" in text
@@ -479,8 +534,10 @@ def test_build_graph_self_edge_and_wikilink_resolved(tmp_path: Path):
     g = w.build_graph(bundle)
     assert all(e["source"] != e["target"] for e in g["edges"])
     assert any(
-        e["kind"] == "link" and e.get("label") == "wikilink"
-        and e["source"].endswith("页二") and e["target"].endswith("页一")
+        e["kind"] == "link"
+        and e.get("label") == "wikilink"
+        and e["source"].endswith("页二")
+        and e["target"].endswith("页一")
         for e in g["edges"]
     )
 
