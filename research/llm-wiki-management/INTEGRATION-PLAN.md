@@ -202,7 +202,7 @@ bot-cli wiki-graph [--workspace DIR]               # 重建 graph.json 并打印
 
 ```python
 wiki_enabled: bool = False
-wiki_dir: str = ""                    # 空则用 state_dir/wiki
+wiki_dir: str = ""  # 空则用 state_dir/wiki
 wiki_stale_days: int = 90
 wiki_min_trust: str = "unverified"
 ```

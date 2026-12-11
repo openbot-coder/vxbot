@@ -189,7 +189,6 @@ def test_bot_cli_main_dispatch_and_help(capsys):
     assert "不存在" in capsys.readouterr().out
 
 
-
 def test_bot_cli_empty_list(tmp_path, capsys):
     store = SQLiteConversationStore(tmp_path / "sessions.db")
     store.close()

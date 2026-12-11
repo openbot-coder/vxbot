@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 TOKEN_URL = "https://qyapi.weixin.qq.com/cgi-bin/aibot/get_token"
 TOKEN_REFRESH_MARGIN = 300
 
+
 class WeComTokenManager:
     """获取并缓存机器人 OpenAPI Token；有效期 1 天，失败时强制刷新。"""
 

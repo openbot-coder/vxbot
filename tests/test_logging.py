@@ -77,7 +77,9 @@ def test_sdk_logger_levels_and_noise():
     finally:
         root.removeHandler(rec)
 
-    assert ("heartbeat" in [m for _, m in records]) and any(level == logging.DEBUG for level, m in records if m == "heartbeat")
+    assert ("heartbeat" in [m for _, m in records]) and any(
+        level == logging.DEBUG for level, m in records if m == "heartbeat"
+    )
     assert any(level == logging.DEBUG and "Reply message sent" in m for level, m in records)
     assert any(level == logging.INFO and m == "Authenticated" for level, m in records)
     assert any(level == logging.WARNING and m == "Client already connected" for level, m in records)

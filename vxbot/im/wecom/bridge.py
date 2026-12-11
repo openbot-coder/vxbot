@@ -20,6 +20,7 @@ from .token import WeComTokenManager
 
 logger = logging.getLogger(__name__)
 
+
 def wecom_text(body: dict) -> str:
     """从消息回调 body 中提取用户文本（text / mixed / voice）。"""
     body = as_dict(body)
@@ -37,6 +38,7 @@ def wecom_text(body: dict) -> str:
         return " ".join(parts).strip()
     return ""  # pragma: no cover - 其他消息类型
 
+
 def wecom_allow_match(allow: str, userid: str) -> bool:
     """allow_from 匹配：* 表示所有人，否则支持逗号分隔的 userid 白名单。"""
     raw = (allow or "*").strip()
@@ -44,17 +46,21 @@ def wecom_allow_match(allow: str, userid: str) -> bool:
         return True
     return userid in {part.strip() for part in raw.split(",") if part.strip()}
 
+
 MEDIA_KINDS = ("image", "file")
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
+
 
 def sanitize_filename(name: str, fallback: str = "media") -> str:
     """去掉目录成分与危险字符，防止 ../ 穿越或绝对路径落盘。"""
     base = Path(str(name or "").replace("\\", "/")).name.strip().replace("\x00", "")
     return base if base not in ("", ".", "..") else fallback
 
+
 def guess_mime(filename: str, kind: str) -> str:
     guessed, _ = mimetypes.guess_type(filename)
     return guessed or ("image/png" if kind == "image" else "application/octet-stream")
+
 
 def extract_media_items(body: dict) -> list[dict]:
     """从消息 body 提取媒体条目（image / file / mixed 里的媒体分片），容忍平台字段差异。"""
@@ -85,11 +91,13 @@ def extract_media_items(body: dict) -> list[dict]:
             add(ptype, part.get(ptype))
     return items
 
+
 def wecom_truncate(text: str, limit: int = 20000) -> str:
     data = text.encode("utf-8")
     if len(data) <= limit:
         return text
     return data[:limit].decode("utf-8", "ignore") + "\n... [回复已截断]"  # pragma: no cover - 超长回复截断
+
 
 PROGRESS_PHASES = {
     "waiting_model": "等待模型根据上一步结果决定下一步",
@@ -99,6 +107,7 @@ PROGRESS_PHASES = {
     "truncated_retry": "输出被截断，提示继续",
     "steered": "收到补充消息，已并入当前任务",
 }
+
 
 def format_progress(event: dict[str, Any], started: float) -> str:
     """把 run_agent 的进度事件渲染成一条可读的企微 markdown 摘要。"""
@@ -149,6 +158,7 @@ def format_progress(event: dict[str, Any], started: float) -> str:
             lines.append(f"- 最近输出：{output}")
     return "\n".join(lines)[:1500]
 
+
 class StreamSession:
     """一次任务的流式消息会话：单个 stream id 到期前收口换新，任务时长不再被它限制。"""
 
@@ -163,6 +173,7 @@ class StreamSession:
         self.progress_task: asyncio.Task | None = None
         self.pending_progress = ""
         self.last_progress_at = 0.0
+
 
 class WeComBridge(IMAdapter):
     """用官方 wecom-aibot-python-sdk 承载连接；这里只做消息路由、并发隔离与流式回复生命周期。"""
@@ -405,7 +416,9 @@ class WeComBridge(IMAdapter):
             # 旧 stream 可能已被服务端作废：换一个新 id 再发一次，保证结果至少落在一个气泡里
             session.stream_id = generate_req_id("stream")  # pragma: no cover - 换新 stream 兜底
             if not await self._reply(session.frame, payload.text, session.stream_id, True, retry=1):
-                logger.error("WeCom 最终结果发送失败（换新 stream 后仍未送达），用户可能只看到执行中提示")  # pragma: no cover
+                logger.error(
+                    "WeCom 最终结果发送失败（换新 stream 后仍未送达），用户可能只看到执行中提示"
+                )  # pragma: no cover
         logger.info(f"WeCom 任务完成：msgid={payload.msgid}")
 
     async def _drain_progress(self, session: StreamSession) -> None:

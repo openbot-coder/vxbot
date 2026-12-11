@@ -17,17 +17,20 @@ logger = logging.getLogger(__name__)
 
 STEER_NOTICE = "已并入进行中的任务：补充内容已注入当前对话，结果将随当前任务的回复送达。"
 
+
 class AgentEvent(BaseModel):
     """一次进度回调：msgid 关联到发起消息，event 是 run_agent 的进度字典。"""
 
     msgid: str
     event: dict[str, Any]
 
+
 class AgentResult(BaseModel):
     """任务终态：msgid 关联到发起消息。"""
 
     msgid: str
     text: str
+
 
 class TaskRunner:
     """消费 im.message：同一会话的后续消息 steer 并入进行中的任务，不同会话并行（受全局并发上限）。

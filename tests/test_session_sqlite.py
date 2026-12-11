@@ -168,7 +168,9 @@ def test_sqlite_write_record_and_details_conflicts(store):
 
         # write_record 不覆盖 title/metadata
         record2 = await store.read_record("c1")
-        await store.write_record(replace(record2, usage=RunUsage(input_tokens=10), revision="r3"), expected_revision=record2.revision)
+        await store.write_record(
+            replace(record2, usage=RunUsage(input_tokens=10), revision="r3"), expected_revision=record2.revision
+        )
         after2 = await store.read_record("c1")
         assert after2.title == "T" and after2.metadata == {"k": 1}
 
@@ -186,7 +188,9 @@ def test_sqlite_read_history_chain(store):
 
         record = await store.read_record("c1")
         history = await store.read_history(record.head_id)
-        texts = [p.content for e in history for p in e.message.parts if hasattr(p, "content") and isinstance(p.content, str)]
+        texts = [
+            p.content for e in history for p in e.message.parts if hasattr(p, "content") and isinstance(p.content, str)
+        ]
         assert texts == ["任务", "开始", "第二轮"]
 
         limited = await store.read_history(record.head_id, limit=1)
@@ -222,7 +226,9 @@ def test_sqlite_search_across_and_scoped(store):
         await store.save(
             Conversation(
                 messages=[
-                    ModelRequest(parts=[UserPromptPart(content=["看图", BinaryContent(data=b"x", media_type="image/png")])]),
+                    ModelRequest(
+                        parts=[UserPromptPart(content=["看图", BinaryContent(data=b"x", media_type="image/png")])]
+                    ),
                     ModelResponse(parts=[TextPart(content="图里是折线图")]),
                 ],
                 conversation_id="c3",
@@ -259,9 +265,7 @@ def test_sqlite_search_skips_binary_garbage(store):
                 messages=[
                     ModelRequest(
                         parts=[
-                            UserPromptPart(
-                                content=["附件", BinaryContent(data=b"AAAA" * 100, media_type="image/png")]
-                            )
+                            UserPromptPart(content=["附件", BinaryContent(data=b"AAAA" * 100, media_type="image/png")])
                         ]
                     )
                 ],

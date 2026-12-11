@@ -14,6 +14,7 @@ TOPIC_IM_MESSAGE = "im.message"  # 载荷 InboundMessage：用户消息进 Agent
 TOPIC_AGENT_PROGRESS = "agent.progress"  # 载荷 AgentEvent：执行进度回 IM
 TOPIC_AGENT_RESULT = "agent.result"  # 载荷 AgentResult：最终结果回 IM
 
+
 class MessageBus:
     """进程内事件总线（pyee.AsyncIOEventEmitter 内核）。
 

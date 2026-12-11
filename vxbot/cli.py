@@ -20,12 +20,14 @@ from .util import normalize_log_level, setup_logging
 
 logger = logging.getLogger(__name__)
 
+
 def read_task(argv: list[str]) -> str:  # pragma: no cover - TTY/stdin 读取
     if argv:
         return " ".join(argv).strip()
     if sys.stdin.isatty():
         return input("任务> ").strip()
     return sys.stdin.read().strip()
+
 
 async def supervise(name: str, factory) -> None:  # pragma: no cover - 常驻重启循环
     """常驻任务失败后指数退避重启，一个 job 挂掉不会拖垮另一个。"""
@@ -45,6 +47,7 @@ async def supervise(name: str, factory) -> None:  # pragma: no cover - 常驻重
         await asyncio.sleep(delay)
         delay = min(delay * 2, 60)
 
+
 async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
     """运行企业微信长连接（异常自动重启）。"""
     if not (cfg.wecom_bot_id and cfg.wecom_secret):
@@ -54,6 +57,7 @@ async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
     bridge = WeComBridge(cfg, bus)
     await supervise("WeCom 长连接", bridge.run)
 
+
 def _force_exit(code: int) -> None:  # pragma: no cover - os._exit 会杀死测试进程
     """跳过线程池 / atexit 等待直接退出（Ctrl+C 兜底）。"""
     for stream in (sys.stdout, sys.stderr):
@@ -62,6 +66,7 @@ def _force_exit(code: int) -> None:  # pragma: no cover - os._exit 会杀死测�
         except Exception:
             pass
     os._exit(code)
+
 
 def _run_service(coro) -> None:
     """运行服务协程；Ctrl+C 时先取消任务做清理，然后立即强制退出。
@@ -93,6 +98,7 @@ def _run_service(coro) -> None:
         logger.info("已手动停止" if code == 0 else "服务已退出（异常）")
         _force_exit(code)
 
+
 USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器人长连接
 
 用法：
@@ -105,6 +111,7 @@ USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器�
   vxbot --help                              显示本帮助
 
 config.json 结构见 README；未提供 config.json 时从环境变量读取（OPENAI_API_KEY 等）。"""
+
 
 def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令测试与 code review 承担
     argv = sys.argv[1:]
