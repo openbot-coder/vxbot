@@ -108,6 +108,10 @@ uv run vxbot init
 | `vxbot --help` | 帮助 |
 | `bot-cli session-search <query> [--session ID] [--limit N]` | 全文检索会话内容；`--session` 同时接受 conversation_id 或 task scope |
 | `bot-cli session-list [--limit N]` | 列出最近会话 |
+| `bot-cli wiki-init` | 初始化 LLM Wiki 知识库目录（`<state_dir>/wiki/`） |
+| `bot-cli wiki-ingest <file> [--type TYPE]` | 从文件沉淀一条知识（类型：`fact`/`decision`/`lesson`/`entity`/`user_profile`/`skill`） |
+| `bot-cli wiki-lint` | 体检 wiki：孤儿页、断链、过期条目、矛盾候选 |
+| `bot-cli wiki-graph` | 重建关系图 `graph.json` 并打印统计 |
 | `bot-cli --help` | 帮助 |
 
 `init` 向导流程：读取/创建配置文件 → 输入 `provider_name` / `base_url` / `api_key`（不回显）并从接口拉取模型列表选择（认证失败会提示重新输入 api_key）→ 企微扫码绑定（终端二维码，5 分钟有效，自动写入 `bot_id` / `secret`）→ 通过长连接识别管理员并在企微回复验证码比对 → 输入机器人名称与 `allow_from` 授权 → 欢迎消息 + 配置落盘。全程可 `Ctrl+C` 取消；瞬时网络故障由 SDK 自动重连，发送失败只记日志不中断。已绑定的提供商/企微默认跳过复用；`--force` 重新绑定并覆盖（更新配置）。
@@ -137,7 +141,10 @@ uv run vxbot init
     "output_limit": 8000,
     "temperature": 0,
     "shell": "auto",
-    "state_dir": "/app/.vxbot"
+    "state_dir": "/app/.vxbot",
+    "wiki_enabled": true,
+    "wiki_stale_days": 90,
+    "wiki_min_trust": "unverified"
   }
 }
 ```
@@ -177,6 +184,10 @@ uv run vxbot init
 | `WECOM_BOT_NAME` | 机器人名称（欢迎语等处使用） | `vxbot` |
 | `WECOM_ALLOW_FROM` | 允许使用机器人的 userid，逗号分隔；`*` 表示所有人 | `*` |
 | `WECOM_TASK_TIMEOUT` | 单任务最长执行秒数；`0` 不限制 | `0` |
+| `AGENT_WIKI_ENABLED` | 启用 LLM Wiki 知识库（`1`/`true`/`yes`/`on`） | `false` |
+| `AGENT_WIKI_DIR` | wiki 目录，留空用 `<state_dir>/wiki` | 空 |
+| `AGENT_WIKI_STALE_DAYS` | 知识条目过期天数 | `90` |
+| `AGENT_WIKI_MIN_TRUST` | 最低信任级别 `unverified`/`machine-confirmed`/`human-reviewed` | `unverified` |
 
 `config.json` 中的同名字段优先于环境变量。在 `.env` 改完必须 `docker compose -f docker/docker-compose.yml up -d --force-recreate` 重建容器才会生效。API Key 等敏感信息不要写进代码或提交到仓库。
 
@@ -232,6 +243,17 @@ Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：`bash` 工具�
 - **多 provider**：`provider.provider_name` 选 `anthropic` / `google` 走原生 SDK，其余按 OpenAI 兼容端点。
 - 最终答复末尾附统计尾巴：`已完成，共 N 步，X.X 分钟，tokens: 输入 X.XX 万，缓存 Y.YY 万，输出 Z.ZZ 万`（不写入会话）。
 
+## LLM Wiki 知识库（v0.5.2）
+
+跨任务长期知识沉淀：知识以 Markdown 文件形式存储在 `<state_dir>/wiki/`（六类目录，用户画像并入 `entities/`），frontmatter 记录来源与信任分级，`index.md` / `log.md` 自动同步。设计见 [research/llm-wiki-management/INTEGRATION-PLAN.md](research/llm-wiki-management/INTEGRATION-PLAN.md)。
+
+- **六类条目**：`fact`（事实）、`decision`（决策）、`lesson`（教训）、`entity`（实体，含用户画像）、`user_profile`（用户画像，目录与 `entity` 合并）、`skill`（技能）。一概念一文件，同实体的不同属性并入同一页。
+- **来源可追溯**：`sources[].resource` 指向 `raw/` 下的原始资料，`verified` 记录验证者（`human:` 前缀表示人工确认）。
+- **四个 agent 工具**（`agent.wiki_enabled` 启用后自动注册）：`wiki_ingest`（沉淀知识，自动查重合并）、`wiki_query`（按词召回）、`wiki_lint`（体检）、`wiki_graph`（重建关系图）。
+- **原子写入**：所有写入（页面/index/log/graph）统一走 `os.replace()` 原子替换，进程内锁串行化写事务。
+- **信任分级**：`unverified` / `machine-confirmed` / `human-reviewed` 三级，配合 `wiki_min_trust` 过滤。
+- **不含 embedding**：查询靠 `index.md` + 现有 FTS5，无向量依赖；后续可按需扩展。
+
 ## 测试与检查
 
 ```bash
@@ -250,8 +272,8 @@ uv run ruff format --check .  # 格式检查（ruff format . 自动修正）
 
 ```bash
 # 1. 确认 pyproject.toml 的 version 与要发布的版本一致
-git tag -a v0.5.1 -m "v0.5.1"
-git push origin v0.5.1
+git tag -a v0.5.2 -m "v0.5.2"
+git push origin v0.5.2
 ```
 
 随后在 Gitea 上基于该 tag **发布 Release**（`release: published`）即触发 `.gitea/workflows/release-publish-pypi.yml`：校验 `tag` 与 `version` 一致（`v0.5.0` 或 `0.5.0` 均可），`python -m build` 后 `twine upload`（需仓库 secret `PYPI_API_TOKEN`）。也可以在 Actions 页面手动 `workflow_dispatch` 触发。
@@ -294,6 +316,8 @@ docker run -d --name vxbot --restart unless-stopped \
 8. 代码内已限制单条命令超时、Agent 最大轮数和输出长度，但这些不是权限边界；危险操作仍需人工确认或审计日志。
 
 ## 当前状态
+
+v0.5.2：LLM Wiki 知识库——跨任务长期记忆沉淀为结构化 Markdown（六类条目、来源可追溯、三级信任分级、原子写入、index/log 自动同步），注册 `wiki_ingest` / `wiki_query` / `wiki_lint` / `wiki_graph` 四个 agent 工具与 `bot-cli wiki-init` / `wiki-ingest` / `wiki-lint` / `wiki-graph` 四个命令；新增 `agent.wiki_enabled` / `wiki_dir` / `wiki_stale_days` / `wiki_min_trust` 配置与对应环境变量；同实体属性自动合并为一页，slug 规范化（中文标点折叠为 `-`）；补声明 `pyyaml` 依赖。v0.5.1 的 SQLite 会话库、日志与思考链进度语义保留。设计记录见 [research/llm-wiki-management/INTEGRATION-PLAN.md](research/llm-wiki-management/INTEGRATION-PLAN.md)。
 
 v0.5.1：会话存储改为 SQLite（`.vxbot/sessions.db` + FTS5，JSONL 会话下线），新增 `bot-cli session-search` / `session-list`；进度播报展示模型思考链（`ThinkingPart`）；日志落盘 `.vxbot/logs/`（级别可配，默认 INFO）并压掉企微 SDK 噪音；裁剪阈值默认 `context_window` 100M；bash 子进程 stdin 接 DEVNULL 并移出事件循环（修「卡住要按回车」）。v0.5.0 的 pydantic-ai 会话/memory、多 provider 语义保留。设计记录见 [docs/v0.5.0-upgrade-plan.md](docs/v0.5.0-upgrade-plan.md)。
 

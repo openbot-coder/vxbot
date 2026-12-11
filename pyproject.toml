@@ -1,6 +1,6 @@
 [project]
 name = "vxbot"
-version = "0.5.1"
+version = "0.5.2"
 description = "IM 接入 + 消息总线 + Agent 的模块化机器人：pydantic-ai 驱动、多模型提供商、bash 工具 + 企业微信长连接"
 readme = "README.md"
 authors = [
@@ -10,6 +10,7 @@ requires-python = ">=3.13"
 dependencies = [
     "openai>=3.66.0",
     "pydantic-ai==2.80.0",
+    "pyyaml>=6.0.2",
     "qrcode>=7.4",
     "questionary>=2.1.1",
     "rich>=15.0.0",

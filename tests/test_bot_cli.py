@@ -83,3 +83,89 @@ def test_bot_cli_short_query_like_fallback(tmp_path, capsys):
     assert bot_cli.cmd_session_search(args) == 0
     out = capsys.readouterr().out
     assert "conv=c1" in out
+
+
+# ── wiki 命令（阶段 1） ───────────────────────────────────────────────────
+
+def _wiki_args(tmp_path, **overrides):
+    values = {"workspace": str(tmp_path), "state_dir": str(tmp_path), "log_level": None}
+    values.update(overrides)
+    return type("A", (), values)()
+
+
+def test_bot_cli_wiki_commands(tmp_path, capsys):
+    args = _wiki_args(tmp_path)
+    assert bot_cli.cmd_wiki_init(args) == 0
+    assert "wiki 已初始化" in capsys.readouterr().out
+    assert (tmp_path / "wiki" / "SCHEMA.md").exists()
+
+    # 从文件沉淀；首次会自动 init
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    src = fresh / "我的经验.md"
+    src.write_text("第一条经验正文，足够长。", encoding="utf-8")
+    ingest_args = _wiki_args(fresh, file=str(src), type="lesson")
+    assert bot_cli.cmd_wiki_ingest(ingest_args) == 0
+    assert "[新建]" in capsys.readouterr().out
+    assert (fresh / "wiki" / "lessons" / "我的经验.md").exists()
+    assert (fresh / "wiki" / "raw" / "我的经验.md").exists()
+
+    assert bot_cli.cmd_wiki_lint(args) == 0
+    assert "lint:" in capsys.readouterr().out
+    assert bot_cli.cmd_wiki_graph(args) == 0
+    assert "graph:" in capsys.readouterr().out
+
+    # 重复 ingest → 已存在
+    assert bot_cli.cmd_wiki_ingest(ingest_args) == 0
+    assert "已存在" in capsys.readouterr().out
+
+
+def test_bot_cli_wiki_defensive(tmp_path, capsys):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    missing_args = _wiki_args(empty, file=str(tmp_path / "nope.md"), type="lesson")
+    assert bot_cli.cmd_wiki_ingest(missing_args) == 1
+    assert "文件不存在" in capsys.readouterr().out
+
+    noinit_args = _wiki_args(empty)
+    assert bot_cli.cmd_wiki_lint(noinit_args) == 1
+    assert "先跑 wiki-init" in capsys.readouterr().out
+    assert bot_cli.cmd_wiki_graph(noinit_args) == 1
+    assert "先跑 wiki-init" in capsys.readouterr().out
+
+    # lint 有 ERROR/WARN 时逐行输出并退出 1
+    wiki = empty / "wiki"
+    wiki_mod = bot_cli.wiki_mod
+    wiki_mod.init_bundle(wiki)
+    wiki_mod.atomic_write(wiki / "facts" / "fact_bad.md", "无 frontmatter 的坏页")
+    rc = bot_cli.cmd_wiki_lint(noinit_args)
+    capsys.readouterr()
+    assert rc == 1  # 坏页进 errors 后 lint 返回 1
+
+    # ingest 空内容 → description 空分支
+    src = tmp_path / "空白.md"
+    src.write_text("", encoding="utf-8")
+    assert bot_cli.cmd_wiki_ingest(_wiki_args(empty, file=str(src), type="fact")) == 0
+    capsys.readouterr()
+
+
+def test_bot_cli_main_dispatch_wiki(tmp_path, capsys):
+    # 四个 wiki 子命令的分派
+    for cmd in ("wiki-init", "wiki-lint", "wiki-graph"):
+        try:
+            bot_cli.main([cmd, "--workspace", str(tmp_path)])
+        except SystemExit as exc:
+            assert exc.code == 0
+    src = tmp_path / "派发.md"
+    src.write_text("正文", encoding="utf-8")
+    try:
+        bot_cli.main(["wiki-ingest", str(src), "--workspace", str(tmp_path)])
+    except SystemExit as exc:
+        assert exc.code == 0
+
+    # 未知命令
+    try:
+        bot_cli.main(["bogus"])
+    except SystemExit as exc:
+        assert exc.code == 2
+    assert "bot-cli" in capsys.readouterr().out

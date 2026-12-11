@@ -42,6 +42,11 @@ class Config(BaseModel):
     # 自定义模型名（如 fast）无内置 profile 时，裁剪阈值按此窗口估算
     context_window: int = Field(default=100_000_000, ge=1)
     log_level: str = "INFO"
+    # LLM Wiki 知识库（阶段 1 新增）
+    wiki_enabled: bool = False
+    wiki_dir: str = ""                      # 空则用 state_dir/wiki
+    wiki_stale_days: int = Field(default=90, ge=1)
+    wiki_min_trust: str = "unverified"      # unverified | machine-confirmed | human-reviewed
 
     @field_validator("provider_name")
     @classmethod
@@ -100,6 +105,10 @@ def load_config() -> Config:
         compaction_fraction=compaction_fraction,
         context_window=context_window,
         log_level=_log_level({}),
+        wiki_enabled=(os.environ.get("AGENT_WIKI_ENABLED") or "").strip().lower() in ("1", "true", "yes", "on"),
+        wiki_dir=os.environ.get("AGENT_WIKI_DIR") or "",
+        wiki_stale_days=env_int("AGENT_WIKI_STALE_DAYS", 90),
+        wiki_min_trust=os.environ.get("AGENT_WIKI_MIN_TRUST") or "unverified",
     )
 
 
@@ -201,4 +210,9 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         compaction_fraction=compaction_fraction,
         context_window=context_window,
         log_level=_log_level(agent),
+        wiki_enabled=agent.get("wiki_enabled") is True
+        or str(agent.get("wiki_enabled") or "").strip().lower() in ("1", "true", "yes", "on"),
+        wiki_dir=str(agent.get("wiki_dir") or os.environ.get("AGENT_WIKI_DIR") or ""),
+        wiki_stale_days=section_int(agent, "wiki_stale_days", "AGENT_WIKI_STALE_DAYS", 90),
+        wiki_min_trust=str(agent.get("wiki_min_trust") or os.environ.get("AGENT_WIKI_MIN_TRUST") or "unverified"),
     )

@@ -131,3 +131,96 @@ def test_harness_captures_thinking_into_progress(tmp_path):
     assert result.output
     thinking_events = [e for e in events if e.get("thinking")]
     assert thinking_events and all(e["thinking"] == script_thinking for e in thinking_events)
+
+
+# ── wiki 工具（阶段 1） ───────────────────────────────────────────────────
+
+def _wiki_cfg(state_dir, **overrides):
+    base = {
+        "wiki_enabled": True,
+        "wiki_dir": "",
+        "wiki_stale_days": 90,
+        "wiki_min_trust": "unverified",
+    }
+    base.update(overrides)
+    return make_cfg(state_dir, **base)
+
+
+def test_build_instructions_wiki_clause(tmp_path):
+    from vxbot.agent.pai import build_instructions
+
+    assert "wiki_ingest" not in build_instructions("bash")
+    p = build_instructions("bash", wiki_enabled=True)
+    for name in ("wiki_ingest", "wiki_query", "wiki_lint", "wiki_graph"):
+        assert name in p
+
+
+def test_wiki_tool_registration_and_disabled(tmp_path):
+    cfg_off = make_cfg(tmp_path)
+    agent_off = build_agent(cfg_off, model=FunctionModel(function=lambda m, i: None))
+    assert set(agent_off._function_toolset.tools) == {"bash"}
+
+    cfg_on = _wiki_cfg(tmp_path)
+    agent_on = build_agent(cfg_on, model=FunctionModel(function=lambda m, i: None))
+    assert set(agent_on._function_toolset.tools) == {
+        "bash", "wiki_ingest", "wiki_query", "wiki_lint", "wiki_graph"
+    }
+    # wiki_dir 显式路径分支
+    custom = tmp_path / "custom-wiki"
+    cfg_custom = _wiki_cfg(tmp_path, wiki_dir=str(custom), wiki_stale_days=0)
+    from vxbot.agent.pai import _wiki_bundle
+
+    assert _wiki_bundle(cfg_custom) == custom and custom.is_dir()
+    assert _wiki_bundle(cfg_off) is None
+
+
+def _run_tool_script(tool_name: str, args: dict, tmp_path, cfg=None):
+    """用 FunctionModel 首轮调用指定工具，次轮收尾；返回最终输出与全部消息文本。"""
+    cfg = cfg or _wiki_cfg(tmp_path)
+    script = [
+        ModelResponse(parts=[ToolCallPart(tool_name=tool_name, args=args, tool_call_id="c1")]),
+        ModelResponse(parts=[TextPart(content="完成")]),
+    ]
+    seen = []
+
+    def scripted(messages, info):
+        seen.append(1)
+        return script[min(len(seen) - 1, len(script) - 1)]
+
+    agent = build_agent(cfg, model=FunctionModel(function=scripted))
+    result = asyncio.run(agent.run("任务", deps=AgentDeps(cfg=cfg)))
+    texts = []
+    for m in result.all_messages():
+        for p in getattr(m, "parts", []):
+            texts.append(str(getattr(p, "content", "")))
+    return result.output, "\n".join(texts)
+
+
+def test_wiki_ingest_tool_writes_page(tmp_path):
+    out, texts = _run_tool_script("wiki_ingest", {
+        "title": "工具写入的知识", "content": "这是工具写入的正文内容。", "t": "lesson",
+        "description": "测试", "tags": ["tool"], "source": "raw/x.md", "verified_by": "human:vex",
+    }, tmp_path)
+    assert out == "完成" and "[新建]" in texts
+    assert (tmp_path / "wiki" / "lessons" / "工具写入的知识.md").exists()
+
+
+def test_wiki_query_tool_returns_hits(tmp_path):
+    cfg = _wiki_cfg(tmp_path)
+    from vxbot.agent import wiki as wiki_mod
+
+    wiki_mod.write_page(wiki_mod.wiki_root(tmp_path), "fact", "查询目标", "正文",
+                        description="关键词 alpha", tags=["alpha"])
+    out, texts = _run_tool_script("wiki_query", {"question": "alpha"}, tmp_path, cfg=cfg)
+    assert out == "完成" and "查询目标" in texts
+
+
+def test_wiki_lint_tool_reports(tmp_path):
+    out, texts = _run_tool_script("wiki_lint", {}, tmp_path)
+    assert out == "完成" and "lint:" in texts
+
+
+def test_wiki_graph_tool_reports(tmp_path):
+    out, texts = _run_tool_script("wiki_graph", {}, tmp_path)
+    assert out == "完成" and "graph:" in texts
+    assert (tmp_path / "wiki" / "graph.json").exists()

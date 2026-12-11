@@ -22,6 +22,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from ..config import Config
+from . import wiki as wiki_mod
 from .compaction import make_compaction_result
 from .session import memory_message
 from .tools import SHELL_BASH, SHELL_CMD, SHELL_POWERSHELL, resolve_shell, run_command
@@ -173,7 +174,9 @@ def build_model(cfg: Config):
     provider = OpenAIProvider(base_url=cfg.base_url, api_key=cfg.api_key)
     return OpenAIChatModel(cfg.model, provider=provider)
 
-def build_instructions(shell: str, mem_path: Path | None = None) -> str:
+def build_instructions(
+    shell: str, mem_path: Path | None = None, wiki_enabled: bool = False
+) -> str:
     memory_clause = ""
     if mem_path is not None:
         memory_clause = (
@@ -181,24 +184,58 @@ def build_instructions(shell: str, mem_path: Path | None = None) -> str:
             "已完成到哪一步）用 bash 追加写进去；上下文被裁剪时框架会把它注入回来，但它不会"
             "自己出现——重要结论请随手记，需要时自己 cat 查看。\n"
         )
+    wiki_clause = ""
+    if wiki_enabled:
+        wiki_clause = (
+            "\n\n长期知识库（wiki）已启用，可用四个专用工具：\n"
+            "- wiki_ingest：把一条可复用知识（事实/决策/教训/实体/用户画像/技能）写入 wiki；"
+            "用户明确说「记住」时用 user_profile 类型并在 verified_by 填 human:<用户名>。\n"
+            "- wiki_query：查 wiki 里的知识，先查索引再读页面，答案带引用。\n"
+            "- wiki_lint：体检知识库（孤儿页/断链/过期/矛盾候选）。\n"
+            "- wiki_graph：重建关系图 graph.json。\n"
+            "这些工具会自动同步 index.md/log.md，不要自己手写索引；不要把密钥/token 写进 wiki。\n"
+        )
+    bash_clause = (
+        f"可用工具：bash。每次调用必须同时给出：\n"
+        f"- command：{SHELL_HINTS[shell]}在当前工作目录运行，返回合并的 stdout/stderr 与退出码；\n"
+        "- description：一句简短的中文说明（5–10 字），说明这一步要做什么，不要复述命令。\n"
+    )
+    if wiki_enabled:
+        bash_clause += (
+            "wiki 启用时另有四个专用工具：\n"
+            "- wiki_ingest：把一条可复用知识（fact/decision/lesson/entity/user_profile/skill）写入 wiki。"
+            "用户明确说「记住」时用 user_profile 类型，verified_by 填 human:<用户名>。\n"
+            "- wiki_query：查 wiki 知识，先查索引再读页面，答案带引用。\n"
+            "- wiki_lint：体检知识库（孤儿页/断链/过期/矛盾候选）。\n"
+            "- wiki_graph：重建关系图 graph.json。\n"
+            "这些工具会自动同步 index.md/log.md，不要自己手写索引；不要把密钥/token 写进 wiki。\n"
+        )
     return f"""你是一个编码 Agent，运行在容器内的最小框架中。
-框架把当前对话发给模型，执行你调用的 bash 工具，并把输出作为工具结果（tool 消息）追加回对话。其余都不替你决定：如何拆解任务、如何使用上下文、如何安排步骤，全部由你自己管理。以最高的效率和准确度完成任务，尽力做到最好。
+框架把当前对话发给模型，执行你调用的工具，并把输出作为工具结果（tool 消息）追加回对话。其余都不替你决定：如何拆解任务、如何使用上下文、如何安排步骤，全部由你自己管理。以最高的效率和准确度完成任务，尽力做到最好。
 
-可用工具只有一个：bash。每次调用必须同时给出：
-- command：{SHELL_HINTS[shell]}在当前工作目录运行，返回合并的 stdout/stderr 与退出码；
-- description：一句简短的中文说明（5–10 字），说明这一步要做什么，不要复述命令。人会读它，模型也会用它显示进度。
-
+{bash_clause}
 命令和输出都要精简（例如用 head、grep、tail 截取）：每条工具结果都会留在上下文中并持续占用空间。收到结果后继续下一步。
-{memory_clause}
+{memory_clause}{wiki_clause}
 任务完成时不要调用工具，直接用文本回复（这是结束信号）。完成时说明产出了什么、放在哪里。"""
+
+def _wiki_bundle(cfg: Config) -> Path | None:
+    """按配置返回 wiki 根目录并按需初始化；未启用返回 None。"""
+    if not getattr(cfg, "wiki_enabled", False):
+        return None
+    raw = str(getattr(cfg, "wiki_dir", "") or "")
+    root = Path(raw) if raw else wiki_mod.wiki_root(Path(cfg.state_dir))
+    wiki_mod.init_bundle(root)
+    return root
+
 
 def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) -> Agent[AgentDeps, str]:
     shell = resolve_shell(cfg)
     fraction = float(getattr(cfg, "compaction_fraction", 0) or 0.85)
     window = int(getattr(cfg, "context_window", 0) or 100_000_000)
+    wiki_enabled = bool(getattr(cfg, "wiki_enabled", False))
     agent: Agent[AgentDeps, str] = Agent(
         model or build_model(cfg),
-        instructions=build_instructions(shell, mem_path),
+        instructions=build_instructions(shell, mem_path, wiki_enabled=wiki_enabled),
         deps_type=AgentDeps,
         # CompactionThreshold 只负责按上下文占比喊裁剪，算法在 VxHarness.compact_history
         # context_window：自定义模型名（如 fast）无 profile 时的窗口，默认 100M tokens
@@ -247,5 +284,68 @@ def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) ->
         )
         deps.last_tool = {"description": description, "command": command, "output": result}
         return result
+
+    if wiki_enabled:
+        stale_days = int(getattr(cfg, "wiki_stale_days", 90) or 90)
+
+        @agent.tool
+        async def wiki_ingest(
+            ctx: RunContext[AgentDeps],
+            title: str,
+            content: str,
+            t: str = "lesson",
+            description: str = "",
+            tags: list[str] | None = None,
+            source: str = "",
+            verified_by: str = "",
+        ) -> str:
+            """把一条可复用知识写入 wiki（自动查重并同步 index/log）。
+
+            Args:
+                title: 条目标题。
+                content: 正文内容。
+                t: 类型 fact/decision/lesson/entity/user_profile/skill。
+                description: 一句话描述。
+                tags: 标签列表。
+                source: 原始资料路径（raw/ 下）。
+                verified_by: 人工确认者，如 human:用户名。
+            """
+            bundle = await asyncio.to_thread(_wiki_bundle, ctx.deps.cfg)
+            path, created = await asyncio.to_thread(
+                wiki_mod.write_page, bundle, t, title, content,
+                description=description, tags=tags or [], source=source,
+                verified_by=verified_by, stale_days=stale_days,
+            )
+            action = "新建" if created else "已存在（未改动）"
+            return f"[{action}] {path.relative_to(bundle).as_posix()}"
+
+        @agent.tool
+        async def wiki_query(ctx: RunContext[AgentDeps], question: str, top_k: int = 5) -> str:
+            """查 wiki 知识：先读 index.md 定位，返回相关页面摘要（带引用路径）。"""
+            bundle = await asyncio.to_thread(_wiki_bundle, ctx.deps.cfg)
+            return await asyncio.to_thread(wiki_mod.format_query, bundle, question, top_k)
+
+        @agent.tool
+        async def wiki_lint(ctx: RunContext[AgentDeps]) -> str:
+            """体检 wiki：返回 ERROR/WARN 列表、孤儿页、断链、过期页。"""
+            bundle = await asyncio.to_thread(_wiki_bundle, ctx.deps.cfg)
+            report = await asyncio.to_thread(wiki_mod.run_lint, bundle)
+            lines = [f"ERROR {e}" for e in report["errors"]] + [f"WARN {w}" for w in report["warns"]]
+            lines.append(
+                f"lint: {len(report['errors'])} error(s), {len(report['warns'])} warn(s), "
+                f"{report['summary']['total_pages']} pages"
+            )
+            return "\n".join(lines)
+
+        @agent.tool
+        async def wiki_graph(ctx: RunContext[AgentDeps]) -> str:
+            """重建 wiki 关系图 graph.json，返回节点/边/孤儿统计。"""
+            bundle = await asyncio.to_thread(_wiki_bundle, ctx.deps.cfg)
+            graph = await asyncio.to_thread(wiki_mod.build_graph, bundle)
+            s = graph["stats"]
+            return (
+                f"graph: {s['concepts']} concepts, {s['edges']} edges "
+                f"({s['inferred_edges']} inferred), {s['orphans']} orphans"
+            )
 
     return agent

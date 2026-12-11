@@ -21,3 +21,6 @@ htmlcov/
 
 # vxbot init 生成的工作区配置（含 api_key / secret，禁止提交）
 config.json
+
+# 调研原始抓取记录（体积大，非交付物）
+research/**/raw/

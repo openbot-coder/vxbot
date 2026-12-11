@@ -3,6 +3,10 @@
 子命令：
   session-search  跨 session / 限定 session 的全文检索
   session-list    列出最近会话
+  wiki-init       初始化 wiki 目录结构
+  wiki-ingest     从文件沉淀一条知识到 wiki
+  wiki-lint       体检 wiki（孤儿页/断链/过期）
+  wiki-graph      重建 wiki 关系图 graph.json
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from .agent import wiki as wiki_mod
 from .agent.session import SQLiteConversationStore
 from .config import CONFIG_NAME, read_config_json
 from .util import normalize_log_level, setup_logging
@@ -23,6 +28,14 @@ USAGE = """bot-cli：vxbot 管理命令行
                                      --session 同时接受 conversation_id 或 task scope（任务哈希）
   bot-cli session-list [--limit N] [--workspace DIR]
                                      列出最近会话
+  bot-cli wiki-init [--workspace DIR] [--state-dir DIR]
+                                     初始化 wiki 目录
+  bot-cli wiki-ingest <file> [--type lesson] [--workspace DIR] [--state-dir DIR]
+                                     从文件沉淀一条知识到 wiki
+  bot-cli wiki-lint [--workspace DIR] [--state-dir DIR]
+                                     体检 wiki，输出 ERROR/WARN
+  bot-cli wiki-graph [--workspace DIR] [--state-dir DIR]
+                                     重建 graph.json 并打印统计
   bot-cli --help
 
 默认状态目录：<workspace>/.vxbot；库文件 <state_dir>/sessions.db。
@@ -107,6 +120,65 @@ def cmd_session_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _wiki_bundle_from_args(args: argparse.Namespace) -> Path:
+    return _state_dir(args) / "wiki"
+
+
+def cmd_wiki_init(args: argparse.Namespace) -> int:
+    bundle = _wiki_bundle_from_args(args)
+    wiki_mod.init_bundle(bundle)
+    print(f"wiki 已初始化：{bundle}")
+    return 0
+
+
+def cmd_wiki_ingest(args: argparse.Namespace) -> int:
+    src = Path(args.file).expanduser().resolve()
+    if not src.is_file():
+        print(f"文件不存在：{src}")
+        return 1
+    bundle = _wiki_bundle_from_args(args)
+    if not (bundle / "SCHEMA.md").exists():
+        wiki_mod.init_bundle(bundle)
+    content = src.read_text(encoding="utf-8")
+    # 把原始资料落到 raw/，保证 sources[].resource 可追溯且 lint 不报断链
+    wiki_mod.atomic_write(bundle / "raw" / src.name, content)
+    path, created = wiki_mod.write_page(
+        bundle, args.type, src.stem, content,
+        description=content.strip().splitlines()[0][:80] if content.strip() else "",
+        tags=[args.type], source=f"raw/{src.name}",
+    )
+    print(f"[{'新建' if created else '已存在'}] {path.relative_to(bundle).as_posix()}")
+    return 0
+
+
+def cmd_wiki_lint(args: argparse.Namespace) -> int:
+    bundle = _wiki_bundle_from_args(args)
+    if not bundle.is_dir():
+        print(f"wiki 目录不存在：{bundle}（先跑 wiki-init）")
+        return 1
+    report = wiki_mod.run_lint(bundle)
+    for e in report["errors"]:
+        print(f"ERROR {e}")
+    for w in report["warns"]:
+        print(f"WARN  {w}")
+    print(f"lint: {len(report['errors'])} error(s), {len(report['warns'])} warn(s)")
+    return 1 if report["errors"] else 0
+
+
+def cmd_wiki_graph(args: argparse.Namespace) -> int:
+    bundle = _wiki_bundle_from_args(args)
+    if not bundle.is_dir():
+        print(f"wiki 目录不存在：{bundle}（先跑 wiki-init）")
+        return 1
+    graph = wiki_mod.build_graph(bundle)
+    s = graph["stats"]
+    print(
+        f"graph: {s['concepts']} concepts, {s['assets']} assets, {s['missing']} missing, "
+        f"{s['edges']} edges ({s['inferred_edges']} inferred), {s['orphans']} orphans"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
     if any(arg in ("-h", "--help") for arg in argv) or not argv:
@@ -131,6 +203,24 @@ def main(argv: list[str] | None = None) -> None:
         args = common.parse_args(rest)
         setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
         raise SystemExit(cmd_session_list(args))
+    if command == "wiki-init":
+        args = common.parse_args(rest)
+        setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
+        raise SystemExit(cmd_wiki_init(args))
+    if command == "wiki-ingest":
+        common.add_argument("file")
+        common.add_argument("--type", default="lesson")
+        args = common.parse_args(rest)
+        setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
+        raise SystemExit(cmd_wiki_ingest(args))
+    if command == "wiki-lint":
+        args = common.parse_args(rest)
+        setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
+        raise SystemExit(cmd_wiki_lint(args))
+    if command == "wiki-graph":
+        args = common.parse_args(rest)
+        setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
+        raise SystemExit(cmd_wiki_graph(args))
 
     print(USAGE)
     raise SystemExit(2)
