@@ -47,6 +47,14 @@ class Config(BaseModel):
     wiki_dir: str = ""  # 空则用 state_dir/wiki
     wiki_stale_days: int = Field(default=90, ge=1)
     wiki_min_trust: str = "unverified"  # unverified | machine-confirmed | human-reviewed
+    # 联网工具（primp）：代理绑定与上限
+    web_proxy: str = ""
+    web_timeout: int = Field(default=30, ge=1)
+    web_search_engine: str = "bing"
+    web_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1)
+    web_max_chars: int = Field(default=20000, ge=1)
+    web_allow_local: bool = False
+    subagent_max_steps: int = Field(default=20, ge=1)
 
     @field_validator("provider_name")
     @classmethod
@@ -109,6 +117,13 @@ def load_config() -> Config:
         wiki_dir=os.environ.get("AGENT_WIKI_DIR") or "",
         wiki_stale_days=env_int("AGENT_WIKI_STALE_DAYS", 90),
         wiki_min_trust=os.environ.get("AGENT_WIKI_MIN_TRUST") or "unverified",
+        web_proxy=(os.environ.get("AGENT_WEB_PROXY") or "").strip(),
+        web_timeout=env_int("AGENT_WEB_TIMEOUT", 30),
+        web_search_engine=(os.environ.get("AGENT_WEB_SEARCH_ENGINE") or "bing").strip().lower(),
+        web_max_bytes=env_int("AGENT_WEB_MAX_BYTES", 5 * 1024 * 1024),
+        web_max_chars=env_int("AGENT_WEB_MAX_CHARS", 20000),
+        web_allow_local=(os.environ.get("AGENT_WEB_ALLOW_LOCAL") or "").strip().lower() in ("1", "true", "yes", "on"),
+        subagent_max_steps=env_int("AGENT_SUBAGENT_MAX_STEPS", 20),
     )
 
 
@@ -215,4 +230,14 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         wiki_dir=str(agent.get("wiki_dir") or os.environ.get("AGENT_WIKI_DIR") or ""),
         wiki_stale_days=section_int(agent, "wiki_stale_days", "AGENT_WIKI_STALE_DAYS", 90),
         wiki_min_trust=str(agent.get("wiki_min_trust") or os.environ.get("AGENT_WIKI_MIN_TRUST") or "unverified"),
+        web_proxy=str(agent.get("web_proxy") or os.environ.get("AGENT_WEB_PROXY") or "").strip(),
+        web_timeout=section_int(agent, "web_timeout", "AGENT_WEB_TIMEOUT", 30),
+        web_search_engine=str(agent.get("web_search_engine") or os.environ.get("AGENT_WEB_SEARCH_ENGINE") or "bing")
+        .strip()
+        .lower(),
+        web_max_bytes=section_int(agent, "web_max_bytes", "AGENT_WEB_MAX_BYTES", 5 * 1024 * 1024),
+        web_max_chars=section_int(agent, "web_max_chars", "AGENT_WEB_MAX_CHARS", 20000),
+        web_allow_local=agent.get("web_allow_local") is True
+        or str(agent.get("web_allow_local") or "").strip().lower() in ("1", "true", "yes", "on"),
+        subagent_max_steps=section_int(agent, "subagent_max_steps", "AGENT_SUBAGENT_MAX_STEPS", 20),
     )

@@ -20,8 +20,10 @@ from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCall
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.usage import UsageLimits
 
 from ..config import Config
+from . import basic_tools, web_tools
 from . import wiki as wiki_mod
 from .compaction import make_compaction_result
 from .session import memory_message
@@ -65,6 +67,8 @@ class AgentDeps(BaseModel):
     empty_replies: int = 0
     last_tool: dict[str, str] = Field(default_factory=dict)
     last_thinking: str = ""
+    model: Any = None  # 子代理复用主代理模型（测试注入 FunctionModel 时尤其重要）
+    allow_subagent: bool = True  # 子代理置 False，防止无限递归
 
 
 def notify_progress(callback, **event: Any) -> None:
@@ -194,29 +198,32 @@ def build_instructions(shell: str, mem_path: Path | None = None, wiki_enabled: b
     wiki_clause = ""
     if wiki_enabled:
         wiki_clause = (
-            "\n\n长期知识库（wiki）已启用，可用四个专用工具：\n"
-            "- wiki_ingest：把一条可复用知识（事实/决策/教训/实体/用户画像/技能）写入 wiki；"
-            "用户明确说「记住」时用 user_profile 类型并在 verified_by 填 human:<用户名>。\n"
-            "- wiki_query：查 wiki 里的知识，先查索引再读页面，答案带引用。\n"
-            "- wiki_lint：体检知识库（孤儿页/断链/过期/矛盾候选）。\n"
-            "- wiki_graph：重建关系图 graph.json。\n"
-            "这些工具会自动同步 index.md/log.md，不要自己手写索引；不要把密钥/token 写进 wiki。\n"
+            "\n\n长期知识库（wiki）已启用，可用三个专用工具：\n"
+            "- remember（记住）：把一条可复用知识（事实/决策/教训/实体/用户画像/技能）写入 wiki，"
+            "并同步重建关系图；用户明确说「记住」时用 user_profile 类型并在 verified_by 填 human:<用户名>。\n"
+            "- recall（回忆）：按关键词召回 wiki 知识，答案带引用路径。\n"
+            "- reflex（反思）：体检知识库（孤儿页/断链/过期/矛盾候选）。\n"
+            "这些工具会自动同步 index.md/log.md/graph.json，不要自己手写索引；不要把密钥/token 写进 wiki。\n"
         )
     bash_clause = (
         f"可用工具：bash。每次调用必须同时给出：\n"
         f"- command：{SHELL_HINTS[shell]}在当前工作目录运行，返回合并的 stdout/stderr 与退出码；\n"
         "- description：一句简短的中文说明（5–10 字），说明这一步要做什么，不要复述命令。\n"
+        "\n"
+        "另有基础工具（优先于 bash 做文件操作，输出更省上下文）：\n"
+        "- ls(path)：列目录；read_file(path, offset, limit)：按行读文件；\n"
+        "- glob(pattern, path)：按模式匹配路径；grep(pattern, path, glob_pattern, max_results)：正则搜文件内容；\n"
+        "- write_file(path, content)：写文件（原子写）；"
+        "str_replace(path, old, new, replace_all)：精确替换字符串。\n"
+        "路径相对当前工作目录解析，绝对路径照常可用。\n"
+        "\n"
+        "联网工具：web_search(query, engine, max_results) 搜索网页（bing 主 / duckduckgo 备，可配代理）；"
+        "web_fetch(url) 抓取网页并转 Markdown。\n"
+        "subagent(prompt, max_steps) 派发一个独立子任务给子代理（不含 subagent 自身，防递归），返回其最终答复；"
+        "适合把可并行的子问题拆出去，不要用它逃避自己该做的判断。\n"
     )
     if wiki_enabled:
-        bash_clause += (
-            "wiki 启用时另有四个专用工具：\n"
-            "- wiki_ingest：把一条可复用知识（fact/decision/lesson/entity/user_profile/skill）写入 wiki。"
-            "用户明确说「记住」时用 user_profile 类型，verified_by 填 human:<用户名>。\n"
-            "- wiki_query：查 wiki 知识，先查索引再读页面，答案带引用。\n"
-            "- wiki_lint：体检知识库（孤儿页/断链/过期/矛盾候选）。\n"
-            "- wiki_graph：重建关系图 graph.json。\n"
-            "这些工具会自动同步 index.md/log.md，不要自己手写索引；不要把密钥/token 写进 wiki。\n"
-        )
+        bash_clause += "wiki 专用工具：remember / recall / reflex（见下）。\n"
     return f"""你是一个编码 Agent，运行在容器内的最小框架中。
 框架把当前对话发给模型，执行你调用的工具，并把输出作为工具结果（tool 消息）追加回对话。其余都不替你决定：如何拆解任务、如何使用上下文、如何安排步骤，全部由你自己管理。以最高的效率和准确度完成任务，尽力做到最好。
 
@@ -236,7 +243,9 @@ def _wiki_bundle(cfg: Config) -> Path | None:
     return root
 
 
-def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) -> Agent[AgentDeps, str]:
+def build_agent(
+    cfg: Config, model: Any = None, mem_path: Path | None = None, *, allow_subagent: bool = True
+) -> Agent[AgentDeps, str]:
     shell = resolve_shell(cfg)
     fraction = float(getattr(cfg, "compaction_fraction", 0) or 0.85)
     window = int(getattr(cfg, "context_window", 0) or 100_000_000)
@@ -293,11 +302,103 @@ def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) ->
         deps.last_tool = {"description": description, "command": command, "output": result}
         return result
 
+    workdir = Path(getattr(cfg, "workdir", ".") or ".")
+    output_limit = int(getattr(cfg, "output_limit", 8000) or 8000)
+
+    @agent.tool
+    async def ls(ctx: RunContext[AgentDeps], path: str = ".") -> str:
+        """列出目录内容（目录在前、文件在后）。path 相对工作目录解析。"""
+        return await asyncio.to_thread(basic_tools.list_dir, path, workdir, output_limit)
+
+    @agent.tool
+    async def read_file(ctx: RunContext[AgentDeps], path: str, offset: int = 1, limit: int = 2000) -> str:
+        """按行读取文件，行号从 1 开始；大文件用 offset/limit 分段查看。"""
+        return await asyncio.to_thread(basic_tools.read_file, path, workdir, offset, limit, output_limit)
+
+    @agent.tool
+    async def glob(ctx: RunContext[AgentDeps], pattern: str, path: str = ".") -> str:
+        """按 glob 模式匹配路径，支持 `**` 递归。"""
+        return await asyncio.to_thread(basic_tools.glob_files, pattern, path, workdir, output_limit)
+
+    @agent.tool
+    async def grep(
+        ctx: RunContext[AgentDeps],
+        pattern: str,
+        path: str = ".",
+        glob_pattern: str = "*",
+        max_results: int = 100,
+    ) -> str:
+        """按正则搜索文件内容，返回 文件:行号: 内容；path 可为文件或目录。"""
+        return await asyncio.to_thread(
+            basic_tools.grep_files, pattern, path, workdir, output_limit, glob_pattern, max_results
+        )
+
+    @agent.tool
+    async def write_file(ctx: RunContext[AgentDeps], path: str, content: str) -> str:
+        """把内容写入文件（原子写，自动创建父目录），返回路径与字符数。"""
+        return await asyncio.to_thread(basic_tools.write_file, path, content, workdir)
+
+    @agent.tool
+    async def str_replace(ctx: RunContext[AgentDeps], path: str, old: str, new: str, replace_all: bool = False) -> str:
+        """精确替换文件中的字符串；多处命中且未设 replace_all 时拒绝执行。"""
+        return await asyncio.to_thread(basic_tools.str_replace, path, old, new, workdir, replace_all)
+
+    @agent.tool
+    async def web_search(ctx: RunContext[AgentDeps], query: str, engine: str = "", max_results: int = 5) -> str:
+        """搜索网页（默认 bing，失败回落 duckduckgo）；支持配置代理。"""
+        cfg = ctx.deps.cfg
+        return await asyncio.to_thread(
+            web_tools.web_search,
+            query,
+            str(getattr(cfg, "web_proxy", "") or ""),
+            int(getattr(cfg, "web_timeout", 30) or 30),
+            engine or str(getattr(cfg, "web_search_engine", "bing") or "bing"),
+            max_results,
+            output_limit,
+        )
+
+    @agent.tool
+    async def web_fetch(ctx: RunContext[AgentDeps], url: str) -> str:
+        """抓取 URL 并转 Markdown；带 SSRF 防护与下载/内容长度上限。"""
+        cfg = ctx.deps.cfg
+        return await asyncio.to_thread(
+            web_tools.web_fetch,
+            url,
+            str(getattr(cfg, "web_proxy", "") or ""),
+            int(getattr(cfg, "web_timeout", 30) or 30),
+            int(getattr(cfg, "web_max_bytes", 5 * 1024 * 1024) or 5 * 1024 * 1024),
+            int(getattr(cfg, "web_max_chars", 20000) or 20000),
+            bool(getattr(cfg, "web_allow_local", False)),
+            output_limit,
+        )
+
+    @agent.tool
+    async def subagent(ctx: RunContext[AgentDeps], prompt: str, max_steps: int = 20) -> str:
+        """把独立子任务交给子代理执行，返回其最终答复（子代理无 subagent，防递归）。"""
+        deps = ctx.deps
+        if not deps.allow_subagent:
+            return "错误：子代理不可再派发 subagent"
+        limit = max(1, min(max_steps, int(getattr(deps.cfg, "subagent_max_steps", 20) or 20)))
+        from pydantic_ai.exceptions import UsageLimitExceeded
+
+        try:
+            child = build_agent(deps.cfg, model=deps.model, allow_subagent=False)
+            result = await child.run(
+                prompt,
+                deps=AgentDeps(cfg=deps.cfg, model=deps.model, allow_subagent=False),
+                usage_limits=UsageLimits(request_limit=limit),
+            )
+        except UsageLimitExceeded:  # pragma: no cover - 子代理步数上限
+            return f"子代理已达最大步数 {limit}，任务未完成。"
+        except Exception as exc:
+            return f"子代理失败：{type(exc).__name__}: {exc}"
+        return str(result.output)
+
     if wiki_enabled:
         stale_days = int(getattr(cfg, "wiki_stale_days", 90) or 90)
 
         @agent.tool
-        async def wiki_ingest(
+        async def remember(
             ctx: RunContext[AgentDeps],
             title: str,
             content: str,
@@ -307,7 +408,7 @@ def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) ->
             source: str = "",
             verified_by: str = "",
         ) -> str:
-            """把一条可复用知识写入 wiki（自动查重并同步 index/log）。
+            """记住一条可复用知识：写入 wiki 并重建关系图（自动查重、同步 index/log）。
 
             Args:
                 title: 条目标题。
@@ -331,18 +432,24 @@ def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) ->
                 verified_by=verified_by,
                 stale_days=stale_days,
             )
+            graph = await asyncio.to_thread(wiki_mod.build_graph, bundle)
+            s = graph["stats"]
             action = "新建" if created else "已存在（未改动）"
-            return f"[{action}] {path.relative_to(bundle).as_posix()}"
+            return (
+                f"[{action}] {path.relative_to(bundle).as_posix()}；graph: "
+                f"{s['concepts']} concepts, {s['edges']} edges "
+                f"({s['inferred_edges']} inferred), {s['orphans']} orphans"
+            )
 
         @agent.tool
-        async def wiki_query(ctx: RunContext[AgentDeps], question: str, top_k: int = 5) -> str:
-            """查 wiki 知识：先读 index.md 定位，返回相关页面摘要（带引用路径）。"""
+        async def recall(ctx: RunContext[AgentDeps], question: str, top_k: int = 5) -> str:
+            """回忆：按关键词召回 wiki 知识，返回带引用路径的页面摘要。"""
             bundle = await asyncio.to_thread(_wiki_bundle, ctx.deps.cfg)
             return await asyncio.to_thread(wiki_mod.format_query, bundle, question, top_k)
 
         @agent.tool
-        async def wiki_lint(ctx: RunContext[AgentDeps]) -> str:
-            """体检 wiki：返回 ERROR/WARN 列表、孤儿页、断链、过期页。"""
+        async def reflex(ctx: RunContext[AgentDeps]) -> str:
+            """反思：体检 wiki，返回 ERROR/WARN、孤儿页、断链与过期页。"""
             bundle = await asyncio.to_thread(_wiki_bundle, ctx.deps.cfg)
             report = await asyncio.to_thread(wiki_mod.run_lint, bundle)
             lines = [f"ERROR {e}" for e in report["errors"]] + [f"WARN {w}" for w in report["warns"]]
@@ -351,16 +458,5 @@ def build_agent(cfg: Config, model: Any = None, mem_path: Path | None = None) ->
                 f"{report['summary']['total_pages']} pages"
             )
             return "\n".join(lines)
-
-        @agent.tool
-        async def wiki_graph(ctx: RunContext[AgentDeps]) -> str:
-            """重建 wiki 关系图 graph.json，返回节点/边/孤儿统计。"""
-            bundle = await asyncio.to_thread(_wiki_bundle, ctx.deps.cfg)
-            graph = await asyncio.to_thread(wiki_mod.build_graph, bundle)
-            s = graph["stats"]
-            return (
-                f"graph: {s['concepts']} concepts, {s['edges']} edges "
-                f"({s['inferred_edges']} inferred), {s['orphans']} orphans"
-            )
 
     return agent

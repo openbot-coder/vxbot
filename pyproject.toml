@@ -10,6 +10,7 @@ requires-python = ">=3.13"
 dependencies = [
     "openai>=3.66.0",
     "pydantic-ai==2.80.0",
+    "primp>=2.0.2",
     "pyyaml>=6.0.2",
     "qrcode>=7.4",
     "questionary>=2.1.1",

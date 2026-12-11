@@ -1,6 +1,6 @@
 # vxbot
 
-在 Docker 容器内以**全权限（root）**运行的模块化 Agent 服务：**IM 接入 + 消息总线 + Agent 内核**三层架构，OpenAI 兼容接口 + 原生 function calling + 多 shell 命令工具 + 企业微信智能机器人长连接。
+在 Docker 容器内以**全权限（root）**运行的模块化 Agent 服务：**IM 接入 + 消息总线 + Agent 内核**三层架构，OpenAI 兼容接口 + 原生 function calling + 文件/联网/子代理工具集 + 企业微信智能机器人长连接。
 
 Agent 通过 `bash` 工具执行大模型给出的命令，命令输出以结构化 `tool` 消息回传；模型不再调用工具时即视为完成。容器内的一次错误操作或逃逸可能直接影响宿主机，部署前请阅读末尾的「安全须知」。
 
@@ -144,7 +144,14 @@ uv run vxbot init
     "state_dir": "/app/.vxbot",
     "wiki_enabled": true,
     "wiki_stale_days": 90,
-    "wiki_min_trust": "unverified"
+    "wiki_min_trust": "unverified",
+    "web_proxy": "",
+    "web_timeout": 30,
+    "web_search_engine": "bing",
+    "web_max_bytes": 5242880,
+    "web_max_chars": 20000,
+    "web_allow_local": false,
+    "subagent_max_steps": 20
   }
 }
 ```
@@ -188,6 +195,13 @@ uv run vxbot init
 | `AGENT_WIKI_DIR` | wiki 目录，留空用 `<state_dir>/wiki` | 空 |
 | `AGENT_WIKI_STALE_DAYS` | 知识条目过期天数 | `90` |
 | `AGENT_WIKI_MIN_TRUST` | 最低信任级别 `unverified`/`machine-confirmed`/`human-reviewed` | `unverified` |
+| `AGENT_WEB_PROXY` | 联网工具代理地址（primp `proxy`，如 `http://127.0.0.1:7890`） | 空 |
+| `AGENT_WEB_TIMEOUT` | 联网请求超时（秒） | `30` |
+| `AGENT_WEB_SEARCH_ENGINE` | 搜索主引擎：`bing` / `duckduckgo`；失败自动回落另一引擎 | `bing` |
+| `AGENT_WEB_MAX_BYTES` | `web_fetch` 下载字节上限 | `5242880` |
+| `AGENT_WEB_MAX_CHARS` | `web_fetch` 返回内容字符上限 | `20000` |
+| `AGENT_WEB_ALLOW_LOCAL` | 是否允许抓本地/私网地址（仅调试用，生产勿开） | `false` |
+| `AGENT_SUBAGENT_MAX_STEPS` | 子代理最大轮数上限（防失控） | `20` |
 
 `config.json` 中的同名字段优先于环境变量。在 `.env` 改完必须 `docker compose -f docker/docker-compose.yml up -d --force-recreate` 重建容器才会生效。API Key 等敏感信息不要写进代码或提交到仓库。
 
@@ -205,6 +219,24 @@ uv run vxbot init
 system prompt 与工具描述会随所选 shell 切换命令语法说明。Windows 控制台默认 GBK：cmd 前置 `chcp 65001`、PowerShell 前置 UTF-8 输出编码，输出统一按 UTF-8 解码（错误替换）。单条命令超时、输出中间截断（完整输出落盘 `.vxbot/outputs/`）行为不变。
 
 > PowerShell 不执行裸引号路径开头的命令，调用带空格的可执行文件请写 `& "C:\path\app.exe" args`；cmd / bash 则直接 `"C:\path\app.exe" args`。
+
+## 内置工具集
+
+除 `bash` 外，Agent 默认注册以下工具（无需配置）：
+
+| 工具 | 说明 |
+| --- | --- |
+| `ls(path)` | 列目录，目录在前、文件在后 |
+| `read_file(path, offset, limit)` | 按行读文件（行号从 1 开始），大文件分段查看 |
+| `glob(pattern, path)` | glob 模式匹配路径，支持 `**` |
+| `grep(pattern, path, glob_pattern, max_results)` | 正则搜索文件内容，返回 `文件:行号: 内容` |
+| `write_file(path, content)` | 原子写文件，自动创建父目录 |
+| `str_replace(path, old, new, replace_all)` | 精确字符串替换；多处命中须显式 `replace_all=True` |
+| `web_search(query, engine, max_results)` | 联网搜索，基于 primp；默认 `bing`（cn.bing.com），失败回落 DuckDuckGo；`engine="duckduckgo"` 可只用后者 |
+| `web_fetch(url)` | primp 抓 URL 并转 Markdown；SSRF 防护（拒环回/私网/元数据）、下载字节与内容长度上限 |
+| `subagent(prompt, max_steps)` | 派发独立子任务给子代理，返回其最终答复；子代理不再注册 `subagent`，防止递归 |
+
+文件路径相对工作目录解析（与 `bash` 一致），绝对路径照常可用；所有工具结果均按 `agent.output_limit` 截断。联网工具支持代理与超时等配置（见下表）。
 
 ## 企业微信智能机器人长连接接入
 
@@ -249,7 +281,7 @@ Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：`bash` 工具�
 
 - **六类条目**：`fact`（事实）、`decision`（决策）、`lesson`（教训）、`entity`（实体，含用户画像）、`user_profile`（用户画像，目录与 `entity` 合并）、`skill`（技能）。一概念一文件，同实体的不同属性并入同一页。
 - **来源可追溯**：`sources[].resource` 指向 `raw/` 下的原始资料，`verified` 记录验证者（`human:` 前缀表示人工确认）。
-- **四个 agent 工具**（`agent.wiki_enabled` 启用后自动注册）：`wiki_ingest`（沉淀知识，自动查重合并）、`wiki_query`（按词召回）、`wiki_lint`（体检）、`wiki_graph`（重建关系图）。
+- **三个 agent 工具**（`agent.wiki_enabled` 启用后自动注册）：`remember`（写入知识并重建关系图，整合原 `wiki_ingest`/`wiki_graph`）、`recall`（回忆/召回，原 `wiki_query`）、`reflex`（反思/体检，原 `wiki_lint`）——旧名已移除。
 - **原子写入**：所有写入（页面/index/log/graph）统一走 `os.replace()` 原子替换，进程内锁串行化写事务。
 - **信任分级**：`unverified` / `machine-confirmed` / `human-reviewed` 三级，配合 `wiki_min_trust` 过滤。
 - **不含 embedding**：查询靠 `index.md` + 现有 FTS5，无向量依赖；后续可按需扩展。
@@ -316,6 +348,8 @@ docker run -d --name vxbot --restart unless-stopped \
 8. 代码内已限制单条命令超时、Agent 最大轮数和输出长度，但这些不是权限边界；危险操作仍需人工确认或审计日志。
 
 ## 当前状态
+
+v0.6.0：内置工具集扩充——新增 `ls` / `read_file` / `glob` / `grep` / `write_file` / `str_replace` 六个文件工具，基于 primp 的 `web_search`（Bing/DDG 双引擎、可配代理）与 `web_fetch`（SSRF 防护、字节/字符上限、Markdown 转换），以及防递归的 `subagent`；wiki 工具整合改名为 `remember` / `recall` / `reflex`（旧名移除）；新增 `agent.web_*` / `subagent_max_steps` 配置与对应环境变量；补 `primp` 依赖。
 
 v0.5.2：LLM Wiki 知识库——跨任务长期记忆沉淀为结构化 Markdown（六类条目、来源可追溯、三级信任分级、原子写入、index/log 自动同步），注册 `wiki_ingest` / `wiki_query` / `wiki_lint` / `wiki_graph` 四个 agent 工具与 `bot-cli wiki-init` / `wiki-ingest` / `wiki-lint` / `wiki-graph` 四个命令；新增 `agent.wiki_enabled` / `wiki_dir` / `wiki_stale_days` / `wiki_min_trust` 配置与对应环境变量；同实体属性自动合并为一页，slug 规范化（中文标点折叠为 `-`）；补声明 `pyyaml` 依赖。v0.5.1 的 SQLite 会话库、日志与思考链进度语义保留。设计记录见 [research/llm-wiki-management/INTEGRATION-PLAN.md](research/llm-wiki-management/INTEGRATION-PLAN.md)。
 

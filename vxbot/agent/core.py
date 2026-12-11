@@ -113,7 +113,7 @@ async def run_agent(
     model: Any = None,
 ) -> str:
     mem_path = memory_path(cfg.state_dir, task)
-    deps = AgentDeps(cfg=cfg, on_progress=on_progress, steer=steer, mem_path=mem_path)
+    deps = AgentDeps(cfg=cfg, on_progress=on_progress, steer=steer, mem_path=mem_path, model=model)
     agent = build_agent(cfg, model=model, mem_path=mem_path)
     store = SQLiteConversationStore(Path(cfg.state_dir) / "sessions.db")
     scope = task_key(task)

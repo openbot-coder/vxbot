@@ -154,20 +154,39 @@ def _wiki_cfg(state_dir, **overrides):
 def test_build_instructions_wiki_clause(tmp_path):
     from vxbot.agent.pai import build_instructions
 
-    assert "wiki_ingest" not in build_instructions("bash")
+    p = build_instructions("bash")
+    for name in ("web_search", "web_fetch", "subagent", "str_replace", "read_file", "grep"):
+        assert name in p  # 基础/联网/subagent 工具始终可用
+    for wiki_name in ("remember", "recall", "reflex"):
+        assert wiki_name not in p  # wiki 专用工具未启用时不出现
+
     p = build_instructions("bash", wiki_enabled=True)
-    for name in ("wiki_ingest", "wiki_query", "wiki_lint", "wiki_graph"):
+    for name in ("remember", "recall", "reflex"):
         assert name in p
+    for old in ("wiki_ingest", "wiki_query", "wiki_lint", "wiki_graph"):
+        assert old not in p
 
 
 def test_wiki_tool_registration_and_disabled(tmp_path):
+    base = {
+        "ls",
+        "read_file",
+        "glob",
+        "grep",
+        "write_file",
+        "str_replace",
+        "web_search",
+        "web_fetch",
+        "subagent",
+        "bash",
+    }
     cfg_off = make_cfg(tmp_path)
     agent_off = build_agent(cfg_off, model=FunctionModel(function=lambda m, i: None))
-    assert set(agent_off._function_toolset.tools) == {"bash"}
+    assert set(agent_off._function_toolset.tools) == base
 
     cfg_on = _wiki_cfg(tmp_path)
     agent_on = build_agent(cfg_on, model=FunctionModel(function=lambda m, i: None))
-    assert set(agent_on._function_toolset.tools) == {"bash", "wiki_ingest", "wiki_query", "wiki_lint", "wiki_graph"}
+    assert set(agent_on._function_toolset.tools) == base | {"remember", "recall", "reflex"}
     # wiki_dir 显式路径分支
     custom = tmp_path / "custom-wiki"
     cfg_custom = _wiki_cfg(tmp_path, wiki_dir=str(custom), wiki_stale_days=0)
@@ -199,9 +218,9 @@ def _run_tool_script(tool_name: str, args: dict, tmp_path, cfg=None):
     return result.output, "\n".join(texts)
 
 
-def test_wiki_ingest_tool_writes_page(tmp_path):
+def test_wiki_remember_tool_writes_page_and_graph(tmp_path):
     out, texts = _run_tool_script(
-        "wiki_ingest",
+        "remember",
         {
             "title": "工具写入的知识",
             "content": "这是工具写入的正文内容。",
@@ -213,27 +232,22 @@ def test_wiki_ingest_tool_writes_page(tmp_path):
         },
         tmp_path,
     )
-    assert out == "完成" and "[新建]" in texts
+    assert out == "完成" and "[新建]" in texts and "graph:" in texts
     assert (tmp_path / "wiki" / "lessons" / "工具写入的知识.md").exists()
+    assert (tmp_path / "wiki" / "graph.json").exists()
 
 
-def test_wiki_query_tool_returns_hits(tmp_path):
+def test_wiki_recall_tool_returns_hits(tmp_path):
     cfg = _wiki_cfg(tmp_path)
     from vxbot.agent import wiki as wiki_mod
 
     wiki_mod.write_page(
         wiki_mod.wiki_root(tmp_path), "fact", "查询目标", "正文", description="关键词 alpha", tags=["alpha"]
     )
-    out, texts = _run_tool_script("wiki_query", {"question": "alpha"}, tmp_path, cfg=cfg)
+    out, texts = _run_tool_script("recall", {"question": "alpha"}, tmp_path, cfg=cfg)
     assert out == "完成" and "查询目标" in texts
 
 
-def test_wiki_lint_tool_reports(tmp_path):
-    out, texts = _run_tool_script("wiki_lint", {}, tmp_path)
+def test_wiki_reflex_tool_reports(tmp_path):
+    out, texts = _run_tool_script("reflex", {}, tmp_path)
     assert out == "完成" and "lint:" in texts
-
-
-def test_wiki_graph_tool_reports(tmp_path):
-    out, texts = _run_tool_script("wiki_graph", {}, tmp_path)
-    assert out == "完成" and "graph:" in texts
-    assert (tmp_path / "wiki" / "graph.json").exists()
