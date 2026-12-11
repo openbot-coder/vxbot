@@ -347,7 +347,8 @@ def test_run_command_uses_platform_shell(tmp_path):
 def test_run_command_stdin_not_inherited(tmp_path):
     """子进程 stdin 接 DEVNULL：读 stdin 的命令立刻 EOF，不会卡住等终端回车。"""
     code = "import sys; data=sys.stdin.read(); print('eof' if data=='' else 'got:'+data[:8])"
-    result = tools_mod.run_command(f'python -c "{code}"', make_cfg(tmp_path, bash_timeout=5))
+    # 用 sys.executable 而非裸 python：Linux runner 只有 python3，Windows 有 python
+    result = tools_mod.run_command(f'"{sys.executable}" -c "{code}"', make_cfg(tmp_path, bash_timeout=5))
     assert "eof" in result
 
 
