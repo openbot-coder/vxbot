@@ -251,3 +251,22 @@ def test_wiki_recall_tool_returns_hits(tmp_path):
 def test_wiki_reflex_tool_reports(tmp_path):
     out, texts = _run_tool_script("reflex", {}, tmp_path)
     assert out == "完成" and "lint:" in texts
+
+
+def test_run_agent_save_conflict_is_nonfatal(tmp_path, monkeypatch):
+    """同 scope 并发保存冲突时，结果仍返回给用户，不冒泡成「任务执行异常」。"""
+    from pydantic_ai.conversation_store import ConversationConflict
+
+    from vxbot.agent.core import run_agent
+    from vxbot.agent.session import SQLiteConversationStore
+
+    cfg = make_cfg(tmp_path)
+    model = FunctionModel(function=lambda messages, info: ModelResponse(parts=[TextPart(content="任务完成")]))
+
+    async def boom_save(self, conversation, *, scope=None):
+        raise ConversationConflict("c1")
+
+    monkeypatch.setattr(SQLiteConversationStore, "save", boom_save)
+    out = asyncio.run(run_agent("并发冲突测试", cfg, model=model))
+    assert "任务完成" in out
+    assert "会话保存失败" in out

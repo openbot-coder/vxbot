@@ -35,7 +35,7 @@ class Config(BaseModel):
     wecom_reconnect_delay: int = Field(default=5, ge=1)
     wecom_max_concurrency: int = Field(default=2, ge=1)
     wecom_bot_name: str = "vxbot"
-    wecom_allow_from: str = "*"
+    wecom_allow_from: str = ""  # 空 = 拒绝所有人；显式 "*" 才开放，userid 列表为白名单
     wecom_task_timeout: int = Field(default=0, ge=0)
     agent_shell: str = "auto"
     compaction_fraction: float = Field(default=0.85, gt=0, le=1)
@@ -107,7 +107,7 @@ def load_config() -> Config:
         wecom_reconnect_delay=env_int("WECOM_RECONNECT_DELAY", 5),
         wecom_max_concurrency=env_int("WECOM_MAX_CONCURRENCY", 2),
         wecom_bot_name=os.environ.get("WECOM_BOT_NAME") or "vxbot",
-        wecom_allow_from=os.environ.get("WECOM_ALLOW_FROM") or "*",
+        wecom_allow_from=(os.environ.get("WECOM_ALLOW_FROM") or "").strip(),
         wecom_task_timeout=env_int("WECOM_TASK_TIMEOUT", 0),
         agent_shell=os.environ.get("AGENT_SHELL") or "auto",
         compaction_fraction=compaction_fraction,
@@ -141,6 +141,10 @@ def write_config_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / (path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        tmp.chmod(0o600)  # 配置含 API Key 与企微 Secret，不能让同机其它用户读到
+    except OSError:  # pragma: no cover - Windows 等平台 chmod 限制
+        pass
     os.replace(tmp, path)
 
 
@@ -219,7 +223,7 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         wecom_reconnect_delay=section_int(wecom, "reconnect_delay", "WECOM_RECONNECT_DELAY", 5),
         wecom_max_concurrency=section_int(wecom, "max_concurrency", "WECOM_MAX_CONCURRENCY", 2),
         wecom_bot_name=str(wecom.get("bot_name") or "vxbot"),
-        wecom_allow_from=str(wecom.get("allow_from") or os.environ.get("WECOM_ALLOW_FROM") or "*"),
+        wecom_allow_from=str(wecom.get("allow_from") or os.environ.get("WECOM_ALLOW_FROM") or "").strip(),
         wecom_task_timeout=section_int(wecom, "task_timeout", "WECOM_TASK_TIMEOUT", 0),
         agent_shell=str(agent.get("shell") or os.environ.get("AGENT_SHELL") or "auto"),
         compaction_fraction=compaction_fraction,

@@ -1,4 +1,4 @@
-# vxbot：容器内以 root 运行的高权限 Agent。
+# vxbot：容器内以非 root（uid 1000）运行的 Agent；高权限操作需显式授权。
 # 只应在隔离环境中使用；运行时的 --privileged / docker.sock 挂载见 README。
 FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
 
@@ -30,6 +30,10 @@ COPY vxbot/ ./vxbot/
 COPY docker/start.sh docker/start.sh
 RUN chmod +x /app/docker/start.sh
 
-USER root
+# 非 root 运行：uid 1000 对应宿主机常见普通用户，bind mount 目录仍可写
+RUN if ! getent group 1000 >/dev/null; then groupadd -g 1000 vxbot; fi \
+    && if ! getent passwd 1000 >/dev/null; then useradd -m -u 1000 -g 1000 -s /bin/bash vxbot; fi
+
+USER 1000:1000
 
 ENTRYPOINT ["/app/docker/start.sh"]

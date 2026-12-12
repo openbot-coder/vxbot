@@ -1,6 +1,6 @@
 # vxbot
 
-在 Docker 容器内以**全权限（root）**运行的模块化 Agent 服务：**IM 接入 + 消息总线 + Agent 内核**三层架构，OpenAI 兼容接口 + 原生 function calling + 文件/联网/子代理工具集 + 企业微信智能机器人长连接。
+在 Docker 容器内以**非 root（uid 1000）**运行的模块化 Agent 服务：**IM 接入 + 消息总线 + Agent 内核**三层架构，OpenAI 兼容接口 + 原生 function calling + 文件/联网/子代理工具集 + 企业微信智能机器人长连接。
 
 Agent 通过 `bash` 工具执行大模型给出的命令，命令输出以结构化 `tool` 消息回传；模型不再调用工具时即视为完成。容器内的一次错误操作或逃逸可能直接影响宿主机，部署前请阅读末尾的「安全须知」。
 
@@ -160,7 +160,7 @@ uv run vxbot init
 
 `provider.provider_name` 选择模型提供商：`anthropic` / `google`（`gemini`）走对应原生 SDK（`model` 填各自模型名，如 `claude-sonnet-4-5` / `gemini-2.5-pro`）；`openai` 及任何其他名字（`deepseek`、`moonshot`、`vllm`…）按 OpenAI 兼容端点处理（`base_url` 指向兼容接口）。缺省为 `openai`。`agent.compaction_fraction`（或 `AGENT_COMPACTION_FRACTION`）控制上下文裁剪触发阈值（占模型上下文窗比例，缺省 `0.85`）；`agent.context_window`（或 `AGENT_CONTEXT_WINDOW`）是裁剪阈值参照的上下文窗大小（tokens，缺省 `100000000`）——自定义模型名（如 `fast`）没有内置 profile 时必靠它，否则不会触发裁剪。
 
-`allow_from` 控制谁可以命令机器人：`*` 表示所有人（缺省），否则为逗号分隔的 userid 白名单，白名单外的用户收到「没有使用权限」回复。`admin_userid` 仅记录 init 验证通过的管理员。
+`allow_from` 控制谁可以命令机器人：留空（缺省）表示**拒绝所有人**，必须显式配置；`*` 表示所有人，其余为逗号分隔的 userid 白名单，白名单外的用户收到「没有使用权限」回复。`admin_userid` 仅记录 init 验证通过的管理员。
 
 ### 环境变量
 
@@ -189,7 +189,7 @@ uv run vxbot init
 | `WECOM_RECONNECT_DELAY` | 断线重连初始延迟（秒，指数退避至 60s） | `5` |
 | `WECOM_MAX_CONCURRENCY` | 并行会话上限（`config.json` 的 `wecom.max_concurrency` 优先） | `2` |
 | `WECOM_BOT_NAME` | 机器人名称（欢迎语等处使用） | `vxbot` |
-| `WECOM_ALLOW_FROM` | 允许使用机器人的 userid，逗号分隔；`*` 表示所有人 | `*` |
+| `WECOM_ALLOW_FROM` | 允许使用机器人的 userid，逗号分隔；`*` 表示所有人，留空拒绝所有人 | 空（拒绝） |
 | `WECOM_TASK_TIMEOUT` | 单任务最长执行秒数；`0` 不限制 | `0` |
 | `AGENT_WIKI_ENABLED` | 启用 LLM Wiki 知识库（`1`/`true`/`yes`/`on`） | `false` |
 | `AGENT_WIKI_DIR` | wiki 目录，留空用 `<state_dir>/wiki` | 空 |
@@ -330,7 +330,7 @@ docker run -d --name vxbot --restart unless-stopped \
   vxbot:dev
 ```
 
-镜像基于 `ghcr.io/astral-sh/uv:python3.13-bookworm-slim`，入口 `docker/start.sh`（`python -m vxbot`）、root 运行，预装 `curl`、`git`、`procps` 等 Agent 常用工具。
+镜像基于 `ghcr.io/astral-sh/uv:python3.13-bookworm-slim`，入口 `docker/start.sh`（`python -m vxbot`）、以非 root（uid 1000）运行，预装 `curl`、`git`、`procps` 等 Agent 常用工具。
 
 只有 Agent 确实需要突破容器边界（例如管理宿主机 Docker）时，才考虑 `--privileged` 或挂载 `/var/run/docker.sock`——两者都等价于把宿主机 root 交给 Agent，仅限隔离的研发环境。
 
@@ -346,6 +346,7 @@ docker run -d --name vxbot --restart unless-stopped \
 6. 不要把宿主机 SSH 私钥、云凭证直接挂进容器，改用短期令牌。
 7. **容器内 `.env`、环境变量和绑定挂载的目录对 Agent 完全可读**：模型可自行 `cat .env`，输出会进入日志、LLM 上下文，并可能经企业微信回复外发。只放可泄露的凭据，并限制出站网络。
 8. 代码内已限制单条命令超时、Agent 最大轮数和输出长度，但这些不是权限边界；危险操作仍需人工确认或审计日志。
+9. 配置文件、会话库、日志与工具输出已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。
 
 ## 当前状态
 

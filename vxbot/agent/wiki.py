@@ -215,6 +215,9 @@ def extract_links(text: str) -> list[tuple[str, str]]:
     return out
 
 
+_TRUST_ORDER = ("unverified", "machine-confirmed", "human-reviewed")
+
+
 def trust_tier_of(fm: dict[str, Any] | None) -> str:
     """信任分级：verified[].by 以 human: 开头 → human-reviewed；有 verified → machine-confirmed。"""
     verified = (fm or {}).get("verified")
@@ -571,17 +574,23 @@ def run_lint(bundle: Path) -> dict[str, Any]:
     }
 
 
-def query_pages(bundle: Path, question: str, top_k: int = 5) -> list[tuple[str, str, str]]:
+def query_pages(
+    bundle: Path, question: str, top_k: int = 5, min_trust: str = "unverified"
+) -> list[tuple[str, str, str]]:
     """轻量查询：按 question 中的词在页面标题/描述/标签上打分，返回 top_k 个 (id, title, 摘要)。
 
     不做 embedding；按词命中计数 + 标签加权，足够小规模 wiki 使用。
+    低于 min_trust 的页面不参与召回（信任分级按 frontmatter 的 verified[] 计算）。
     """
     words = [w for w in re.split(r"\s+", str(question).strip()) if w]
     if not words:
         return []
+    threshold = _TRUST_ORDER.index(min_trust) if min_trust in _TRUST_ORDER else 0
     scored: list[tuple[int, str, str, str]] = []
     for path, fm, _text in iter_pages(bundle):
         if not fm:
+            continue
+        if _TRUST_ORDER.index(trust_tier_of(fm)) < threshold:
             continue
         title = str(fm.get("title") or "")
         desc = str(fm.get("description") or "")
@@ -594,9 +603,9 @@ def query_pages(bundle: Path, question: str, top_k: int = 5) -> list[tuple[str, 
     return [(pid, title, desc) for _s, pid, title, desc in scored[: max(0, top_k)]]
 
 
-def format_query(bundle: Path, question: str, top_k: int = 5) -> str:
+def format_query(bundle: Path, question: str, top_k: int = 5, min_trust: str = "unverified") -> str:
     """把查询结果格式化为带引用的文本，供 wiki_query 工具返回。"""
-    hits = query_pages(bundle, question, top_k)
+    hits = query_pages(bundle, question, top_k, min_trust)
     if not hits:
         return "wiki 中未找到相关内容。"
     lines = [f"命中 {len(hits)} 页："]

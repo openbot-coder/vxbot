@@ -80,7 +80,8 @@ def setup_logging(level: str = "INFO", log_dir: Path | None = None) -> None:
     if log_dir is not None:
         try:
             log_dir = Path(log_dir)
-            log_dir.mkdir(parents=True, exist_ok=True)
+            log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            log_dir.chmod(0o700)
             file_handler = RotatingFileHandler(
                 log_dir / "vxbot.log",
                 maxBytes=10 * 1024 * 1024,
@@ -88,6 +89,7 @@ def setup_logging(level: str = "INFO", log_dir: Path | None = None) -> None:
                 encoding="utf-8",
             )
             file_handler.setFormatter(formatter)
+            (log_dir / "vxbot.log").chmod(0o600)  # 日志可能含命令输出与密钥
             root.addHandler(file_handler)
         except OSError:
             root.warning("日志文件不可写，仅输出到 stderr：log_dir=%s", log_dir)
@@ -109,8 +111,9 @@ def truncate(text: str, limit: int, full_path: Path | None = None) -> str:  # pr
     note = f"…[已截断 {len(text) - limit} 字符"
     if full_path is not None:
         try:
-            full_path.parent.mkdir(parents=True, exist_ok=True)
+            full_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             full_path.write_text(text, encoding="utf-8")
+            full_path.chmod(0o600)
             note += f"；完整输出：{full_path}"
         except OSError:
             pass

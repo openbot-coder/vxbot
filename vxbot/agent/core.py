@@ -8,12 +8,14 @@ steer 队列、附件内容构建、步数/计费页脚。
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from pydantic_ai import capture_run_conversation
+from pydantic_ai.conversation_store import ConversationConflict
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import BinaryContent, UserPromptPart
 from pydantic_ai.usage import UsageLimits
@@ -142,7 +144,13 @@ async def run_agent(
                 await _save_captured(store, captured, scope)
                 raise
 
-        await store.save(result, scope=scope)
+        try:
+            await store.save(result, scope=scope)
+        except (ConversationConflict, sqlite3.OperationalError) as exc:
+            # 同一 scope 并发写入 / 数据库忙：结果仍返回给用户，只是不写入历史，
+            # 不能让它冒泡成「任务执行异常」把成功的结果吃掉。
+            logger.warning(f"会话保存失败：{type(exc).__name__}: {exc}")
+            return f"{result.output}\n\n[警告] 会话保存失败（并发冲突或数据库忙），本次结果未写入历史。"
     finally:
         store.close()
     footer = (

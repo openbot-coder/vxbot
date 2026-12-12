@@ -200,7 +200,8 @@ def build_instructions(shell: str, mem_path: Path | None = None, wiki_enabled: b
         wiki_clause = (
             "\n\n长期知识库（wiki）已启用，可用三个专用工具：\n"
             "- remember（记住）：把一条可复用知识（事实/决策/教训/实体/用户画像/技能）写入 wiki，"
-            "并同步重建关系图；用户明确说「记住」时用 user_profile 类型并在 verified_by 填 human:<用户名>。\n"
+            "并同步重建关系图；用户明确说「记住」时用 user_profile 类型。工具写入的条目一律 unverified，"
+            "人工审核需由维护者直接编辑页面 frontmatter。\n"
             "- recall（回忆）：按关键词召回 wiki 知识，答案带引用路径。\n"
             "- reflex（反思）：体检知识库（孤儿页/断链/过期/矛盾候选）。\n"
             "这些工具会自动同步 index.md/log.md/graph.json，不要自己手写索引；不要把密钥/token 写进 wiki。\n"
@@ -429,7 +430,7 @@ def build_agent(
                 description=description,
                 tags=tags or [],
                 source=source,
-                verified_by=verified_by,
+                verified_by="",  # 不采信模型自报的 human:xxx，人工审核只能由维护者编辑 frontmatter
                 stale_days=stale_days,
             )
             graph = await asyncio.to_thread(wiki_mod.build_graph, bundle)
@@ -445,7 +446,8 @@ def build_agent(
         async def recall(ctx: RunContext[AgentDeps], question: str, top_k: int = 5) -> str:
             """回忆：按关键词召回 wiki 知识，返回带引用路径的页面摘要。"""
             bundle = await asyncio.to_thread(_wiki_bundle, ctx.deps.cfg)
-            return await asyncio.to_thread(wiki_mod.format_query, bundle, question, top_k)
+            min_trust = str(getattr(ctx.deps.cfg, "wiki_min_trust", "unverified") or "unverified")
+            return await asyncio.to_thread(wiki_mod.format_query, bundle, question, top_k, min_trust)
 
         @agent.tool
         async def reflex(ctx: RunContext[AgentDeps]) -> str:

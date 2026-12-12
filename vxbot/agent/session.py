@@ -193,9 +193,21 @@ class SQLiteConversationStore(ConversationStore):
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            self.db_path.parent.chmod(0o700)  # 会话全文含命令输出与可能的密钥
+        except OSError:  # pragma: no cover - 只读文件系统/Windows
+            pass
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        try:
+            self.db_path.chmod(0o600)
+            for suffix in ("-wal", "-shm"):
+                side = Path(str(self.db_path) + suffix)
+                if side.exists():
+                    side.chmod(0o600)  # pragma: no cover - WAL/SHM 未必存在
+        except OSError:  # pragma: no cover - 权限受限平台
+            pass
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
@@ -461,6 +473,7 @@ class SQLiteConversationStore(ConversationStore):
             sql = """
                 SELECT e.entry_id, e.conversation_id, e.parent_id, e.kind, e.created_at, e.entry_json,
                        e.entry_text,
+                       c.scope AS conv_scope,
                        snippet(entries_fts, 0, '', '', '…', 16) AS snip
                 FROM entries_fts
                 JOIN entries e ON e.entry_id = entries_fts.entry_id
@@ -472,6 +485,7 @@ class SQLiteConversationStore(ConversationStore):
             sql = """
                 SELECT e.entry_id, e.conversation_id, e.parent_id, e.kind, e.created_at, e.entry_json,
                        e.entry_text,
+                       c.scope AS conv_scope,
                        substr(e.entry_text, max(1, instr(e.entry_text, ?) - 24), 72) AS snip
                 FROM entries e
                 LEFT JOIN conversations c ON c.conversation_id = e.conversation_id
@@ -489,26 +503,17 @@ class SQLiteConversationStore(ConversationStore):
 
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            entry = self._entry_from_row(row)
-            scope_val = None
-            if row["conversation_id"]:
-                rec_row = self._conn.execute(
-                    "SELECT scope, title FROM conversations WHERE conversation_id = ?",
-                    (row["conversation_id"],),
-                ).fetchone()
-                if rec_row is not None:
-                    scope_val = rec_row["scope"]
-            results.append(
-                {
-                    "conversation_id": row["conversation_id"],
-                    "scope": scope_val,
-                    "entry_id": row["entry_id"],
-                    "created_at": row["created_at"],
-                    "role": message_role(entry),
-                    "snippet": (row["snip"] or "")[:200],
-                }
-            )
+            results: list[dict[str, Any]] = []
+            for row in rows:
+                entry = self._entry_from_row(row)
+                results.append(
+                    {
+                        "conversation_id": row["conversation_id"],
+                        "scope": row["conv_scope"],
+                        "entry_id": row["entry_id"],
+                        "created_at": row["created_at"],
+                        "role": message_role(entry),
+                        "snippet": (row["snip"] or "")[:200],
+                    }
+                )
         return results

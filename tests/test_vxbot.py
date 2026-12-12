@@ -452,7 +452,7 @@ def test_config_from_config_json(tmp_path):
     assert config_from_config_json(data, workspace).agent_shell == "cmd"
 
     data["wecom"].pop("allow_from")
-    assert config_from_config_json(data, workspace).wecom_allow_from == "*"
+    assert config_from_config_json(data, workspace).wecom_allow_from == ""
 
     with pytest.raises(SystemExit) as excinfo:
         config_from_config_json({"provider": {"api_key": "x"}}, workspace)
@@ -462,7 +462,7 @@ def test_config_from_config_json(tmp_path):
 
 def test_allow_from_matching():
     assert wecom_allow_match("*", "anyone")
-    assert wecom_allow_match("", "anyone")
+    assert not wecom_allow_match("", "anyone")
 
 
 def test_media_ref_validates_kind():

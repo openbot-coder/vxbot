@@ -559,6 +559,23 @@ def test_query_pages_and_format(bundle: Path):
     assert "命中" in text and "[[facts/" in text
 
 
+def test_query_pages_respects_min_trust(bundle: Path):
+    w.write_page(bundle, "fact", "共享标记甲", "正文", description="共享标记", tags=["trust-test"])
+    w.write_page(
+        bundle,
+        "lesson",
+        "共享标记乙",
+        "正文",
+        description="共享标记",
+        tags=["trust-test"],
+        verified_by="human:reviewer",
+    )
+    assert {h[1] for h in w.query_pages(bundle, "共享标记")} == {"共享标记甲", "共享标记乙"}
+    reviewed = w.query_pages(bundle, "共享标记", min_trust="human-reviewed")
+    assert {h[1] for h in reviewed} == {"共享标记乙"}
+    assert "共享标记甲" not in w.format_query(bundle, "共享标记", min_trust="human-reviewed")
+
+
 def test_default_schema_mentions_rules():
     s = w._default_schema()
     assert "entities" in s and "human:" in s and "index.md" in s

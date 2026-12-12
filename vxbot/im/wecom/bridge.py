@@ -40,8 +40,10 @@ def wecom_text(body: dict) -> str:
 
 
 def wecom_allow_match(allow: str, userid: str) -> bool:
-    """allow_from 匹配：* 表示所有人，否则支持逗号分隔的 userid 白名单。"""
-    raw = (allow or "*").strip()
+    """allow_from 匹配：空 = 拒绝所有人；* 开放；其余为逗号分隔的 userid 白名单。"""
+    raw = (allow or "").strip()
+    if not raw:
+        return False
     if raw == "*":
         return True
     return userid in {part.strip() for part in raw.split(",") if part.strip()}
@@ -451,8 +453,10 @@ class WeComBridge(IMAdapter):
             mime = guess_mime(filename, item["kind"])
             target = media_dir / f"{msgid or 'msg'}_{index}_{filename}"
             try:
-                media_dir.mkdir(parents=True, exist_ok=True)
+                media_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                media_dir.chmod(0o700)
                 target.write_bytes(data)
+                target.chmod(0o600)  # 媒体可能含敏感截图
             except OSError as exc:  # pragma: no cover - 落盘失败
                 logger.warning(f"WeCom 媒体落盘失败（已跳过）：{type(exc).__name__}: {exc}")
                 continue

@@ -42,7 +42,8 @@ class WeComTokenManager:
         self._token = token
         self._expires_at = time.time() + max(60, expires_in) - TOKEN_REFRESH_MARGIN
         try:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.cache_path.parent.chmod(0o700)
             tmp = self.cache_path.with_suffix(".tmp")
             payload = json.dumps({"bot_id": self.bot_id, "access_token": token, "expires_at": self._expires_at})
             tmp.write_text(payload, encoding="utf-8")
