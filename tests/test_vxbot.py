@@ -140,7 +140,7 @@ def test_function_calling_flow(tmp_path):
     assert len(script.calls) == 2
     history_text = "\n".join(str(m) for m in script.calls[1])
     assert "hello" in history_text  # 工具结果回填进第二轮上下文
-    assert "[harness] turn" in history_text  # 状态行照旧逐轮注入
+    assert "[harness] turn" not in history_text  # 状态行已移出历史，只走企微进度
     phases = [event["phase"] for event in progress]
     assert phases[:3] == ["waiting_model", "running_tool", "tool_done"]
     assert progress[1]["turn"] == 1 and progress[1]["command"] == "echo hello"
@@ -352,19 +352,74 @@ def test_run_command_stdin_not_inherited(tmp_path):
     assert "eof" in result
 
 
-def test_prompt_follows_shell_and_memory(tmp_path):
-    prompt = pai_mod.build_instructions("powershell", mem_path=tmp_path / "memory.md")
+def test_workspace_instructions_last_for_cache(tmp_path):
+    """工作区指令放最后：变化时只影响自身，前面稳定前缀保持 cache 命中。"""
+    (tmp_path / "AGENTS.md").write_text("缓存顺序标记", encoding="utf-8")
+    prompt = pai_mod.build_instructions("bash", tmp_path)
+    assert prompt.rstrip().endswith("以用户当前任务为准。")
+    assert prompt.index("长期记忆库（memory）") < prompt.index("## 工作区指令（来自 AGENTS.md）")
+
+
+def test_workspace_agents_md_injected(tmp_path):
+    (tmp_path / "AGENTS.md").write_text("工作区规则：先跑测试再提交。", encoding="utf-8")
+    prompt = pai_mod.build_instructions("bash", tmp_path)
+    assert "## 工作区指令（来自 AGENTS.md）" in prompt
+    assert "工作区规则：先跑测试再提交。" in prompt
+    assert "以用户当前任务为准" in prompt
+
+
+def test_workspace_agents_md_strict_case_and_missing(tmp_path):
+    (tmp_path / "agents.md").write_text("小写文件不应被读取", encoding="utf-8")
+    prompt = pai_mod.build_instructions("bash", tmp_path)
+    assert "小写文件不应被读取" not in prompt
+    assert "## 工作区指令（来自 AGENTS.md）" not in prompt
+    assert "## 工作区指令（来自 AGENTS.md）" not in pai_mod.build_instructions("bash", tmp_path / "missing")
+
+
+def test_workspace_agents_md_empty_skipped(tmp_path):
+    (tmp_path / "AGENTS.md").write_text("  \n", encoding="utf-8")
+    assert "## 工作区指令（来自 AGENTS.md）" not in pai_mod.build_instructions("bash", tmp_path)
+
+
+def test_workspace_agents_md_full_content(tmp_path):
+    (tmp_path / "AGENTS.md").write_text("\n".join(f"rule {i}" for i in range(500)), encoding="utf-8")
+    prompt = pai_mod.build_instructions("bash", tmp_path)
+    assert "rule 499" in prompt
+    assert "截断" not in prompt
+
+
+def test_prompt_follows_shell_and_memory_clause(tmp_path):
+    prompt = pai_mod.build_instructions("powershell")
     assert "PowerShell 命令" in prompt and "bash 语法" in prompt
-    assert "memory.md" in prompt and "记忆文件" in prompt
+    assert "memory.md" not in prompt
     prompt = pai_mod.build_instructions("cmd")
-    assert "cmd 命令" in prompt and "记忆文件" not in prompt
+    assert "cmd 命令" in prompt
     prompt = pai_mod.build_instructions("bash")
     assert "bash 命令" in prompt
+    assert "index.md" in prompt and "300" in prompt  # memory 始终开启
+    assert "500 字" in prompt and "HTML" in prompt  # 最终回复偏好
 
 
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
+
+
+def test_config_round_defaults_and_validation(monkeypatch):
+    from pydantic import ValidationError
+
+    from vxbot.config import load_config
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    for name in ("AGENT_CONTEXT_WINDOW", "MAX_IMPORT_ROUNDS", "MIN_KEEP_ROUNDS"):
+        monkeypatch.delenv(name, raising=False)
+    cfg = load_config()
+    assert cfg.context_window == 128000
+    assert cfg.max_import_rounds == 100 and cfg.min_keep_rounds == 50
+    monkeypatch.setenv("MAX_IMPORT_ROUNDS", "50")
+    monkeypatch.setenv("MIN_KEEP_ROUNDS", "50")
+    with pytest.raises(ValidationError):
+        load_config()
 
 
 def test_load_config_defaults(monkeypatch):
@@ -440,7 +495,7 @@ def test_config_from_config_json(tmp_path):
     data["agent"]["compaction_fraction"] = 0.5
     assert config_from_config_json(data, workspace).compaction_fraction == 0.5
 
-    assert config_from_config_json(data, workspace).context_window == 100_000_000  # 默认 100M
+    assert config_from_config_json(data, workspace).context_window == 128000  # 默认真实窗口
     data["agent"]["context_window"] = 200_000
     assert config_from_config_json(data, workspace).context_window == 200_000
     with pytest.raises(SystemExit, match="context_window"):
@@ -1395,9 +1450,15 @@ def test_image_attachment_becomes_vision_content(tmp_path):
     result = asyncio.run(agent_core.run_agent("看图", make_cfg(tmp_path), attachments=[ref], model=script.model))
 
     assert result.startswith("看过了")
-    first_user = next(p for m in script.calls[0] for p in getattr(m, "parts", []) if isinstance(p, UserPromptPart))
-    assert isinstance(first_user.content, list)
-    image_part = next(p for p in first_user.content if isinstance(p, BinaryContent))
+    user_parts = [
+        p
+        for m in script.calls[0]
+        for p in getattr(m, "parts", [])
+        if isinstance(p, UserPromptPart) and "[memory-index]" not in str(p.content)
+    ]
+    task_user = next(iter(user_parts))
+    assert isinstance(task_user.content, list)
+    image_part = next(p for p in task_user.content if isinstance(p, BinaryContent))
     assert image_part.media_type == "image/png"
     assert image_part.data == b"\x89PNG-fake"
 

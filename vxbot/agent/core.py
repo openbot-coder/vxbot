@@ -22,7 +22,7 @@ from pydantic_ai.usage import UsageLimits
 
 from ..config import Config
 from .pai import EMPTY_LIMIT, AgentDeps, EmptyReplyExceeded, build_agent
-from .session import SQLiteConversationStore, load_latest, memory_path, task_key
+from .session import SQLiteConversationStore, load_latest, task_key
 
 logger = logging.getLogger(__name__)
 
@@ -114,10 +114,10 @@ async def run_agent(
     steer: Steer | None = None,
     model: Any = None,
 ) -> str:
-    mem_path = memory_path(cfg.state_dir, task)
-    deps = AgentDeps(cfg=cfg, on_progress=on_progress, steer=steer, mem_path=mem_path, model=model)
-    agent = build_agent(cfg, model=model, mem_path=mem_path)
+    deps = AgentDeps(cfg=cfg, on_progress=on_progress, steer=steer, model=model)
     store = SQLiteConversationStore(Path(cfg.state_dir) / "sessions.db")
+    deps.store = store
+    agent = build_agent(cfg, model=model)
     scope = task_key(task)
     try:
         conversation = await load_latest(store, scope)

@@ -121,7 +121,7 @@ def cmd_session_list(args: argparse.Namespace) -> int:
 
 
 def _wiki_bundle_from_args(args: argparse.Namespace) -> Path:
-    return _state_dir(args) / "wiki"
+    return wiki_mod.memory_root(_state_dir(args))
 
 
 def cmd_wiki_init(args: argparse.Namespace) -> int:

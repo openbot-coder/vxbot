@@ -101,7 +101,7 @@ def test_build_agent_compaction_threshold_uses_context_window(tmp_path):
     cfg_default = make_cfg(tmp_path)
     agent = build_agent(cfg_default, model=FunctionModel(function=lambda m, i: None))
     threshold = find_threshold(agent)
-    assert threshold.context_window == 100_000_000
+    assert threshold.context_window == 128000
 
 
 def test_harness_captures_thinking_into_progress(tmp_path):
@@ -142,7 +142,6 @@ def test_harness_captures_thinking_into_progress(tmp_path):
 
 def _wiki_cfg(state_dir, **overrides):
     base = {
-        "wiki_enabled": True,
         "wiki_dir": "",
         "wiki_stale_days": 90,
         "wiki_min_trust": "unverified",
@@ -151,23 +150,24 @@ def _wiki_cfg(state_dir, **overrides):
     return make_cfg(state_dir, **base)
 
 
-def test_build_instructions_wiki_clause(tmp_path):
+def test_build_instructions_memory_clause(tmp_path):
     from vxbot.agent.pai import build_instructions
 
     p = build_instructions("bash")
     for name in ("web_search", "web_fetch", "subagent", "str_replace", "read_file", "grep"):
         assert name in p  # 基础/联网/subagent 工具始终可用
-    for wiki_name in ("remember", "recall", "reflex"):
-        assert wiki_name not in p  # wiki 专用工具未启用时不出现
+    for name in ("remember", "recall", "reflex"):
+        assert name in p  # memory 工具始终注册
 
-    p = build_instructions("bash", wiki_enabled=True)
+    p = build_instructions("bash")
     for name in ("remember", "recall", "reflex"):
         assert name in p
+    assert "index.md" in p and "300" in p and "memory" in p
     for old in ("wiki_ingest", "wiki_query", "wiki_lint", "wiki_graph"):
         assert old not in p
 
 
-def test_wiki_tool_registration_and_disabled(tmp_path):
+def test_memory_tool_registration(tmp_path):
     base = {
         "ls",
         "read_file",
@@ -180,23 +180,19 @@ def test_wiki_tool_registration_and_disabled(tmp_path):
         "subagent",
         "bash",
     }
-    cfg_off = make_cfg(tmp_path)
-    agent_off = build_agent(cfg_off, model=FunctionModel(function=lambda m, i: None))
-    assert set(agent_off._function_toolset.tools) == base
-
-    cfg_on = _wiki_cfg(tmp_path)
-    agent_on = build_agent(cfg_on, model=FunctionModel(function=lambda m, i: None))
-    assert set(agent_on._function_toolset.tools) == base | {"remember", "recall", "reflex"}
+    cfg = make_cfg(tmp_path)
+    agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))
+    assert set(agent._function_toolset.tools) == base | {"remember", "recall", "reflex"}
     # wiki_dir 显式路径分支
     custom = tmp_path / "custom-wiki"
     cfg_custom = _wiki_cfg(tmp_path, wiki_dir=str(custom), wiki_stale_days=0)
     from vxbot.agent.pai import _wiki_bundle
 
     assert _wiki_bundle(cfg_custom) == custom and custom.is_dir()
-    assert _wiki_bundle(cfg_off) is None
+    assert _wiki_bundle(make_cfg(tmp_path)) == tmp_path / "memory"
 
 
-def _run_tool_script(tool_name: str, args: dict, tmp_path, cfg=None):
+def _run_tool_script(tool_name: str, args: dict, tmp_path, cfg=None, store=None):
     """用 FunctionModel 首轮调用指定工具，次轮收尾；返回最终输出与全部消息文本。"""
     cfg = cfg or _wiki_cfg(tmp_path)
     script = [
@@ -210,7 +206,7 @@ def _run_tool_script(tool_name: str, args: dict, tmp_path, cfg=None):
         return script[min(len(seen) - 1, len(script) - 1)]
 
     agent = build_agent(cfg, model=FunctionModel(function=scripted))
-    result = asyncio.run(agent.run("任务", deps=AgentDeps(cfg=cfg)))
+    result = asyncio.run(agent.run("任务", deps=AgentDeps(cfg=cfg, store=store)))
     texts = []
     for m in result.all_messages():
         for p in getattr(m, "parts", []):
@@ -233,8 +229,8 @@ def test_wiki_remember_tool_writes_page_and_graph(tmp_path):
         tmp_path,
     )
     assert out == "完成" and "[新建]" in texts and "graph:" in texts
-    assert (tmp_path / "wiki" / "lessons" / "工具写入的知识.md").exists()
-    assert (tmp_path / "wiki" / "graph.json").exists()
+    assert (tmp_path / "memory" / "lessons" / "工具写入的知识.md").exists()
+    assert (tmp_path / "memory" / "graph.json").exists()
 
 
 def test_wiki_recall_tool_returns_hits(tmp_path):
@@ -242,7 +238,7 @@ def test_wiki_recall_tool_returns_hits(tmp_path):
     from vxbot.agent import wiki as wiki_mod
 
     wiki_mod.write_page(
-        wiki_mod.wiki_root(tmp_path), "fact", "查询目标", "正文", description="关键词 alpha", tags=["alpha"]
+        wiki_mod.memory_root(tmp_path), "fact", "查询目标", "正文", description="关键词 alpha", tags=["alpha"]
     )
     out, texts = _run_tool_script("recall", {"question": "alpha"}, tmp_path, cfg=cfg)
     assert out == "完成" and "查询目标" in texts
@@ -270,3 +266,186 @@ def test_run_agent_save_conflict_is_nonfatal(tmp_path, monkeypatch):
     out = asyncio.run(run_agent("并发冲突测试", cfg, model=model))
     assert "任务完成" in out
     assert "会话保存失败" in out
+
+
+def test_index_injector_process_history(tmp_path):
+    """每轮注入 index.md 前 300 行；内容不变不动（护缓存），变了原地替换。"""
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.pai import INDEX_MARKER, make_index_injector
+
+    root = wiki_mod.memory_root(tmp_path)
+    wiki_mod.init_bundle(root)
+    (root / "index.md").write_text("# Memory 索引\n- [[facts/a]] A", encoding="utf-8")
+    injector = make_index_injector(root)
+
+    base = [ModelRequest(parts=[UserPromptPart(content="任务")])]
+    once = injector(base)
+    assert len(once) == 2 and INDEX_MARKER in str(once[-1])  # 注入在末尾
+    twice = injector(once)
+    assert twice is once  # 内容未变且仍在末尾，返回原列表
+
+    (root / "index.md").write_text("# Memory 索引\n- [[facts/b]] B", encoding="utf-8")
+    changed = injector(twice)
+    assert "[[facts/b]]" in str(changed[-1]) and "[[facts/a]]" not in str(changed[-1])
+    assert len(changed) == 2  # 不累积
+
+
+def test_index_injector_moves_to_end(tmp_path):
+    """历史中残留的旧注入点每轮被移到末尾，避免高频变更打穿历史 cache。"""
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.pai import INDEX_MARKER, make_index_injector
+
+    root = wiki_mod.memory_root(tmp_path)
+    wiki_mod.init_bundle(root)
+    (root / "index.md").write_text("# Memory 索引\n- [[facts/a]] A", encoding="utf-8")
+    injector = make_index_injector(root)
+    old_injection = ModelRequest(parts=[UserPromptPart(content=f"{INDEX_MARKER}\n旧内容")])
+    messages = [
+        ModelRequest(parts=[UserPromptPart(content="任务")]),
+        old_injection,
+        ModelRequest(parts=[UserPromptPart(content="后续消息")]),
+    ]
+
+    out = injector(messages)
+
+    assert len(out) == 3  # 旧注入被删除，新注入追加，总数不变
+    assert INDEX_MARKER in str(out[-1]) and "旧内容" not in str(out[-1])
+    assert "任务" in str(out[0]) and "后续消息" in str(out[1])
+
+
+def test_remember_warns_near_index_limit(tmp_path, monkeypatch):
+    from vxbot.agent import wiki as wiki_mod
+
+    monkeypatch.setattr(wiki_mod, "index_line_count", lambda bundle: 260)
+    _out, texts = _run_tool_script("remember", {"title": "提醒测试", "content": "正文"}, tmp_path)
+    assert "index.md 已有 260 行" in texts and "read_file" in texts
+
+
+def test_index_injector_skips_when_empty_or_disabled(tmp_path):
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.pai import make_index_injector
+
+    messages = [ModelRequest(parts=[UserPromptPart(content="任务")])]
+    assert make_index_injector(None)(messages) is messages
+    root = wiki_mod.memory_root(tmp_path)
+    wiki_mod.init_bundle(root)
+    (root / "index.md").write_text("   \n", encoding="utf-8")
+    assert make_index_injector(root)(messages) is messages
+
+
+def test_truncate_by_rounds_keeps_head_and_tail():
+    from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+
+    from vxbot.agent.pai import truncate_by_rounds
+
+    msgs = []
+    for i in range(102):
+        msgs.append(ModelRequest(parts=[UserPromptPart(content=f"任务{i}")]))
+        msgs.append(ModelResponse(parts=[TextPart(content=f"回复{i}")]))
+
+    out = truncate_by_rounds(msgs, 100, 50)
+    text = str(out)
+
+    assert "任务0" in text  # 头部原始任务保留
+    assert "省略 51 轮" in text  # 102 - 1 - 50 = 51
+    assert "任务52" in text  # 最近 50 轮保留
+    assert "任务51" not in text  # 中间被截
+    assert len(out) == 2 + 1 + 100  # 头部2 + 提示1 + 尾部100
+
+
+def test_truncate_by_rounds_noop_within_limit():
+    from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+
+    from vxbot.agent.pai import truncate_by_rounds
+
+    msgs = [
+        ModelRequest(parts=[UserPromptPart(content="任务0")]),
+        ModelResponse(parts=[TextPart(content="回复0")]),
+    ]
+    assert truncate_by_rounds(msgs, 100, 50) is msgs
+
+
+def test_truncate_by_rounds_noop_when_min_exceeds_history():
+    """min_rounds 大于可截断轮数时不截断（防御分支）。"""
+    from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+
+    from vxbot.agent.pai import truncate_by_rounds
+
+    msgs = []
+    for i in range(4):
+        msgs.append(ModelRequest(parts=[UserPromptPart(content=f"任务{i}")]))
+        msgs.append(ModelResponse(parts=[TextPart(content=f"回复{i}")]))
+    assert truncate_by_rounds(msgs, 1, 5) is msgs
+
+
+def test_recall_includes_session_search_hits(tmp_path):
+    """recall 同时返回 memory 知识与 SQLite FTS 会话历史命中。"""
+    from pydantic_ai.conversation import Conversation
+    from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+
+    from vxbot.agent.session import SQLiteConversationStore
+
+    store = SQLiteConversationStore(tmp_path / "sessions.db")
+    conv = Conversation(
+        messages=[
+            ModelRequest(parts=[UserPromptPart(content="关键词 XYZFTS 的历史记录")]),
+            ModelResponse(parts=[TextPart(content="已记录")]),
+        ]
+    )
+    asyncio.run(store.save(conv, scope="test"))
+    _out, texts = _run_tool_script("recall", {"question": "XYZFTS"}, tmp_path, store=store)
+    assert "会话历史命中（SQLite FTS）" in texts
+    assert "XYZFTS" in texts
+    store.close()
+
+
+def test_recall_no_session_hits(tmp_path):
+    """会话库无命中时只返回 memory 结果。"""
+    from vxbot.agent.session import SQLiteConversationStore
+
+    store = SQLiteConversationStore(tmp_path / "sessions.db")
+    _out, texts = _run_tool_script("recall", {"question": "不存在的关键词 ABCXYZ"}, tmp_path, store=store)
+    assert "会话历史命中" not in texts
+    store.close()
+
+
+def test_store_append_only_after_round_trim(tmp_path):
+    """轮次截断只作用于模型视图；SQLite 会话历史始终 append-only。"""
+    from pydantic_ai.messages import ModelResponse, TextPart
+
+    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.pai import build_agent
+    from vxbot.agent.session import SQLiteConversationStore, load_latest
+
+    root = wiki_mod.memory_root(tmp_path)
+    wiki_mod.init_bundle(root)
+    store = SQLiteConversationStore(tmp_path / "sessions.db")
+    cfg = make_cfg(tmp_path, wiki_dir=str(root))
+    cfg.max_import_rounds = 2
+    cfg.min_keep_rounds = 1
+
+    def model(messages, info):
+        return ModelResponse(parts=[TextPart(content="回复")])
+
+    agent = build_agent(cfg, model=FunctionModel(function=model))
+
+    async def scenario():
+        counts = []
+        for i in range(4):
+            conv = await load_latest(store, "scope")
+            r = await agent.run(f"任务{i}", deps=AgentDeps(cfg=cfg), conversation=conv)
+            await store.save(r, scope="scope")
+            records = await store.read_records(scope="scope")
+            loaded = await store.load(records[0].conversation_id, scope="scope")
+            counts.append(len(loaded.messages))
+        return counts
+
+    counts = asyncio.run(scenario())
+    assert counts == sorted(counts) and counts[-1] > counts[0]  # 只增不减
+    store.close()

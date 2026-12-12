@@ -13,7 +13,7 @@ from vxbot.agent import wiki as w
 
 @pytest.fixture()
 def bundle(tmp_path: Path) -> Path:
-    b = w.wiki_root(tmp_path)
+    b = w.memory_root(tmp_path)
     w.init_bundle(b)
     return b
 
@@ -36,7 +36,7 @@ def _page(bundle: Path, t: str = "lesson", title: str = "测试条目", **kw) ->
 
 
 def test_wiki_root_and_init(bundle: Path, tmp_path: Path):
-    assert bundle == tmp_path / "wiki"
+    assert bundle == tmp_path / "memory"
     for d in ("facts", "decisions", "lessons", "entities", "skills", "raw"):
         assert (bundle / d).is_dir()
     assert (bundle / "SCHEMA.md").exists()
@@ -459,7 +459,7 @@ def test_slugify_strips_cjk_punctuation():
 
 def test_write_page_merges_related_entity(tmp_path: Path):
     """同一实体的不同属性应并到一页，不拆成多页。"""
-    bundle = tmp_path / "wiki"
+    bundle = tmp_path / "memory"
     w.init_bundle(bundle)
     p1, created1 = w.write_page(
         bundle,
@@ -492,7 +492,7 @@ def test_write_page_merges_related_entity(tmp_path: Path):
 
 def test_write_page_exact_title_idempotent(tmp_path: Path):
     """同标题写两次不产生重复页，也不并入属性（幂等）。"""
-    bundle = tmp_path / "wiki"
+    bundle = tmp_path / "memory"
     w.init_bundle(bundle)
     p1, created1 = w.write_page(bundle, "fact", "事实", "内容A", tags=["a"])
     p2, created2 = w.write_page(bundle, "fact", "事实", "内容B", tags=["a"])
@@ -502,7 +502,7 @@ def test_write_page_exact_title_idempotent(tmp_path: Path):
 
 def test_find_duplicate_edge_cases(tmp_path: Path):
     """untitled / 目录不存在 / 同名文件命中。"""
-    bundle = tmp_path / "wiki"
+    bundle = tmp_path / "memory"
     w.init_bundle(bundle)
     assert w.find_duplicate(bundle, "fact", "---", []) is None  # untitled
     assert w.find_duplicate(tmp_path / "nope", "fact", "X", []) is None
@@ -512,7 +512,7 @@ def test_find_duplicate_edge_cases(tmp_path: Path):
 
 def test_append_attribute_without_actions(tmp_path: Path):
     """目标页无 ## Actions 小节时追加小节。"""
-    bundle = tmp_path / "wiki"
+    bundle = tmp_path / "memory"
     w.init_bundle(bundle)
     p = bundle / "facts" / "无节.md"
     w.atomic_write(p, "---\ntitle: 无节\n---\n\n正文")
@@ -522,7 +522,7 @@ def test_append_attribute_without_actions(tmp_path: Path):
 
 def test_build_graph_self_edge_and_wikilink_resolved(tmp_path: Path):
     """自环边被跳过；wikilink 解析到真实页产生 link 边。"""
-    bundle = tmp_path / "wiki"
+    bundle = tmp_path / "memory"
     w.init_bundle(bundle)
     p1, _ = w.write_page(bundle, "fact", "页一", "正文", tags=["a"])
     p2, _ = w.write_page(bundle, "fact", "页二", "正文", tags=["a"])
@@ -579,3 +579,9 @@ def test_query_pages_respects_min_trust(bundle: Path):
 def test_default_schema_mentions_rules():
     s = w._default_schema()
     assert "entities" in s and "human:" in s and "index.md" in s
+
+
+def test_lint_warns_on_oversized_index(bundle: Path):
+    (bundle / "index.md").write_text("\n".join(f"line {i}" for i in range(320)), encoding="utf-8")
+    report = w.run_lint(bundle)
+    assert any("超过 300 行" in warn for warn in report["warns"])

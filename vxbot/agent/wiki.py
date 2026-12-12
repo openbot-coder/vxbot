@@ -1,4 +1,4 @@
-"""LLM Wiki 知识库：OKF 式一概念一文件的纯函数层。
+"""LLM Memory 长期记忆库：OKF 式一概念一文件的纯函数层。
 
 从 reasoning-wiki 的 okf.py / lint.py / build_graph.py 移植并裁剪：
 - 类型体系改为 vxbot 的六类（user_profile 归入 entities/ 目录）
@@ -11,12 +11,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 try:
     import yaml
@@ -34,6 +37,8 @@ TYPE_DIRS = {
     "user_profile": "entities",  # 用户画像归入 entities/，不单列目录
     "skill": "skills",
 }
+INDEX_INJECT_LINES = 300  # index.md 注入上下文的默认行数上限
+
 INDEX_GROUPS = (
     ("fact", "事实"),
     ("decision", "决策"),
@@ -60,9 +65,52 @@ _WRITE_LOCK = threading.RLock()
 # ── 路径与写入 ────────────────────────────────────────────────────────────
 
 
-def wiki_root(state_dir: Path) -> Path:
-    """wiki 根目录：<state_dir>/wiki/。"""
-    return Path(state_dir) / "wiki"
+def _rewrite_legacy_text(root: Path) -> None:
+    """迁移旧 wiki/ 时改写框架生成的文案（只动这几个文件，不动用户正文）。"""
+    for name in ("index.md", "SCHEMA.md", "log.md", "graph.json"):
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:  # pragma: no cover - 迁移时文件不可读
+            continue
+        updated = text.replace("Wiki", "Memory").replace("wiki", "memory")
+        if updated != text:
+            try:
+                atomic_write(path, updated)
+            except OSError:  # pragma: no cover - 迁移失败不影响启动
+                pass
+
+
+def memory_root(state_dir: Path) -> Path:
+    """记忆库根目录：<state_dir>/memory/；旧 <state_dir>/wiki/ 自动迁移并改写文案。
+
+    若目标目录已存在（例如旧任务级 memory.md 留下的），把 wiki/ 的内容并入，
+    而不是跳过迁移导致长期知识不可见。
+    """
+    base = Path(state_dir)
+    target = base / "memory"
+    legacy = base / "wiki"
+    if legacy.is_dir() and not (target / "index.md").exists():
+        try:
+            if target.exists():
+                for item in legacy.iterdir():
+                    dest = target / item.name
+                    if not dest.exists():
+                        item.rename(dest)
+                legacy.rmdir()
+            else:
+                legacy.rename(target)
+            _rewrite_legacy_text(target)
+            logger.info("已将旧 wiki/ 迁移为 memory/：%s", target)
+        except OSError:  # pragma: no cover - 迁移失败时退回旧目录，避免数据不可见
+            return legacy
+    return target
+
+
+# 兼容别名：内部与旧调用方仍可通过 wiki_root() 拿到同一个根路径
+wiki_root = memory_root
 
 
 def atomic_write(path: Path, text: str) -> None:
@@ -257,7 +305,7 @@ def append_log(bundle: Path, action: str, text: str) -> None:
 
 
 def init_bundle(bundle: Path) -> None:
-    """初始化 wiki 目录：六类目录（5 个物理目录）+ SCHEMA.md + 空 index/log。"""
+    """初始化 memory 目录：六类目录（5 个物理目录）+ SCHEMA.md + 空 index/log。"""
     bundle = Path(bundle)
     for t in WIKI_TYPES:
         (bundle / type_dir(t)).mkdir(parents=True, exist_ok=True)
@@ -268,12 +316,12 @@ def init_bundle(bundle: Path) -> None:
         rebuild_index(bundle)
     if not (bundle / "log.md").exists():
         atomic_write(bundle / "log.md", "# 操作日志\n")
-    append_log(bundle, "Init", f"初始化 wiki 于 {bundle.as_posix()}")
+    append_log(bundle, "Init", f"初始化 memory 于 {bundle.as_posix()}")
 
 
 def _default_schema() -> str:
     """默认 schema 文本，供 agent 遵循。"""
-    return """# Wiki 写入规范
+    return """# Memory 写入规范
 
 1. 一概念一文件，禁止把多个事实塞进一个文件。
 2. 文件放对目录：fact/facts、decision/decisions、lesson/lessons、
@@ -284,7 +332,7 @@ def _default_schema() -> str:
 5. 必须写 sources[].resource 指向 raw/ 下的原始资料。
 6. 用户说「记住」的，verified[].by 用 human: 前缀。
 7. 写完必须同步 index.md 与 log.md（由 write_page 自动完成）。
-8. 禁止把 API key/token/密码写进 wiki。
+8. 禁止把 API key/token/密码写进 memory。
 """
 
 
@@ -406,11 +454,33 @@ def write_page(
     return path, dup is None
 
 
+def index_line_count(bundle: Path) -> int:
+    """index.md 当前行数（不存在或不可读返回 0）。"""
+    try:
+        return len((Path(bundle) / "index.md").read_text(encoding="utf-8").splitlines())
+    except OSError:
+        return 0
+
+
+def read_index_for_context(bundle: Path, limit: int = INDEX_INJECT_LINES) -> tuple[str, int]:
+    """返回 (注入文本, 实际总行数)：最多取前 limit 行，超出时附「可读取全文」提示。"""
+    path = Path(bundle) / "index.md"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return "", 0
+    total = len(lines)
+    text = "\n".join(lines[:limit])
+    if total > limit:
+        text += f"\n\n…[索引还有正文（共 {total} 行），可用 read_file 读取 {path} 全文，或用 recall 精确查询]…"
+    return text, total
+
+
 def rebuild_index(bundle: Path) -> None:
     """重建 index.md：按 INDEX_GROUPS 分表，entity 组含 user_profile。"""
     bundle = Path(bundle)
     pages = list(iter_pages(bundle))
-    lines = ["# Wiki 索引", ""]
+    lines = ["# Memory 索引", ""]
     for t, label in INDEX_GROUPS:
         wanted = {t}
         if t == "entity":
@@ -518,6 +588,10 @@ def run_lint(bundle: Path) -> dict[str, Any]:
     index = bundle / "index.md"
     if not index.exists():
         errors.append("index.md 不存在（先跑 rebuild_index）")
+    else:
+        count = index_line_count(bundle)
+        if count > INDEX_INJECT_LINES:
+            warns.append(f"index.md 超过 {INDEX_INJECT_LINES} 行（当前 {count} 行），请合并同类条目或缩短描述")
     linked: set[str] = set()
     if index.exists():
         for v, kind in extract_links(index.read_text(encoding="utf-8")):

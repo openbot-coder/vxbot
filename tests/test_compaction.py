@@ -22,7 +22,6 @@ from pydantic_ai.models.test import TestModel
 
 from vxbot.agent.compaction import compact_messages, make_compaction_result
 from vxbot.agent.pai import AgentDeps, build_agent
-from vxbot.agent.session import memory_path
 
 
 def req(*parts) -> ModelMessage:
@@ -111,7 +110,7 @@ def test_compact_keeps_partial_middle_within_budget():
         req(user("tail")),
     ]
 
-    out, part = compact_messages(messages, limit=600)  # 放得下 big2 + 最近尾部，放不下 big1
+    out, part = compact_messages(messages, limit=750)  # 放得下 big2 + 最近尾部，放不下 big1
 
     assert part is not None
     rendered = str(out)
@@ -145,14 +144,11 @@ def test_compact_head_boundary_keeps_pairs_legal():
     assert_pairs_intact(out, "head")
 
 
-def test_compact_history_hook_injects_memory(tmp_path):
-    """agent.compact_history 走 VxHarness 钩子：裁剪结果带摘要，memory 注入在摘要之后。"""
-    cfg = SimpleNamespace(output_limit=100, agent_shell="bash", max_steps=5)
-    mem = memory_path(tmp_path, "长任务")
-    mem.parent.mkdir(parents=True, exist_ok=True)
-    mem.write_text("关键事实：目标端口 8080", encoding="utf-8")
-    agent = build_agent(cfg, model=TestModel(), mem_path=mem)
-    deps = AgentDeps(cfg=cfg, mem_path=mem)
+def test_compact_history_hook_keeps_summary(tmp_path):
+    """agent.compact_history 走 VxHarness 钩子：裁剪结果带固定栏目摘要，不再注入 memory.md。"""
+    cfg = SimpleNamespace(output_limit=100, agent_shell="bash", max_steps=5, state_dir=tmp_path)
+    agent = build_agent(cfg, model=TestModel())
+    deps = AgentDeps(cfg=cfg)
     # 真实 run 形态：请求/响应交替（纯相邻请求会被框架合并成单条，无法切块）
     history: list[ModelMessage] = [req(user("T")), resp(text("ok"))]
     for i in range(8):
@@ -163,9 +159,5 @@ def test_compact_history_hook_injects_memory(tmp_path):
 
     out = result.all_messages()
     assert summary_parts(out), "裁剪应产生 CompactionPart 摘要"
-    rendered = str(out)
-    assert "目标端口 8080" in rendered  # memory 内容注入回来
-    assert "[memory]" in rendered
-    summary_index = next(i for i, m in enumerate(out) if summary_parts([m]))
-    mem_index = next(i for i, m in enumerate(out) if "[memory]" in str(m))
-    assert mem_index > summary_index, "compaction 在前、memory 在后"
+    assert "固定栏目" in str(out)
+    assert "[memory]" not in str(out)

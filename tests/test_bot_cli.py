@@ -98,7 +98,7 @@ def test_bot_cli_wiki_commands(tmp_path, capsys):
     args = _wiki_args(tmp_path)
     assert bot_cli.cmd_wiki_init(args) == 0
     assert "wiki 已初始化" in capsys.readouterr().out
-    assert (tmp_path / "wiki" / "SCHEMA.md").exists()
+    assert (tmp_path / "memory" / "SCHEMA.md").exists()
 
     # 从文件沉淀；首次会自动 init
     fresh = tmp_path / "fresh"
@@ -108,8 +108,8 @@ def test_bot_cli_wiki_commands(tmp_path, capsys):
     ingest_args = _wiki_args(fresh, file=str(src), type="lesson")
     assert bot_cli.cmd_wiki_ingest(ingest_args) == 0
     assert "[新建]" in capsys.readouterr().out
-    assert (fresh / "wiki" / "lessons" / "我的经验.md").exists()
-    assert (fresh / "wiki" / "raw" / "我的经验.md").exists()
+    assert (fresh / "memory" / "lessons" / "我的经验.md").exists()
+    assert (fresh / "memory" / "raw" / "我的经验.md").exists()
 
     assert bot_cli.cmd_wiki_lint(args) == 0
     assert "lint:" in capsys.readouterr().out
@@ -135,7 +135,7 @@ def test_bot_cli_wiki_defensive(tmp_path, capsys):
     assert "先跑 wiki-init" in capsys.readouterr().out
 
     # lint 有 ERROR/WARN 时逐行输出并退出 1
-    wiki = empty / "wiki"
+    wiki = empty / "memory"
     wiki_mod = bot_cli.wiki_mod
     wiki_mod.init_bundle(wiki)
     wiki_mod.atomic_write(wiki / "facts" / "fact_bad.md", "无 frontmatter 的坏页")

@@ -16,8 +16,8 @@ vxbot/
 ├── agent/
 │   ├── core.py          # 任务编排：run_agent（会话恢复/落盘、steer、页脚）
 │   ├── pai.py           # pydantic-ai 适配：Agent 构造、VxHarness 能力（steer/nudge/进度/计费/裁剪钩子）
-│   ├── compaction.py    # 上下文裁剪：compact_messages（切口不拆 tool 配对）+ memory 注入
-│   ├── session.py       # SQLite 会话存储（sessions.db + FTS5）+ memory.md 机制
+│   ├── compaction.py    # 上下文裁剪：compact_messages（保头尾 + 固定栏目摘要 + tool 配对）
+│   ├── session.py       # SQLite 会话存储（sessions.db + FTS5）
 │   ├── runner.py        # TaskRunner：消费 im.message，同会话 steer 并入、不同会话并行
 │   └── tools.py         # 命令执行：bash / cmd / powershell
 └── im/
@@ -108,13 +108,17 @@ uv run vxbot init
 | `vxbot --help` | 帮助 |
 | `bot-cli session-search <query> [--session ID] [--limit N]` | 全文检索会话内容；`--session` 同时接受 conversation_id 或 task scope |
 | `bot-cli session-list [--limit N]` | 列出最近会话 |
-| `bot-cli wiki-init` | 初始化 LLM Wiki 知识库目录（`<state_dir>/wiki/`） |
+| `bot-cli wiki-init` | 初始化 LLM Memory 记忆库目录（`<state_dir>/memory/`；命令名暂保留 wiki-*） |
 | `bot-cli wiki-ingest <file> [--type TYPE]` | 从文件沉淀一条知识（类型：`fact`/`decision`/`lesson`/`entity`/`user_profile`/`skill`） |
-| `bot-cli wiki-lint` | 体检 wiki：孤儿页、断链、过期条目、矛盾候选 |
+| `bot-cli wiki-lint` | 体检记忆库：孤儿页、断链、过期条目、索引超长、矛盾候选 |
 | `bot-cli wiki-graph` | 重建关系图 `graph.json` 并打印统计 |
 | `bot-cli --help` | 帮助 |
 
 `init` 向导流程：读取/创建配置文件 → 输入 `provider_name` / `base_url` / `api_key`（不回显）并从接口拉取模型列表选择（认证失败会提示重新输入 api_key）→ 企微扫码绑定（终端二维码，5 分钟有效，自动写入 `bot_id` / `secret`）→ 通过长连接识别管理员并在企微回复验证码比对 → 输入机器人名称与 `allow_from` 授权 → 欢迎消息 + 配置落盘。全程可 `Ctrl+C` 取消；瞬时网络故障由 SDK 自动重连，发送失败只记日志不中断。已绑定的提供商/企微默认跳过复用；`--force` 重新绑定并覆盖（更新配置）。
+
+## 工作区指令（AGENTS.md）
+
+在 `--workspace DIR`（或 `BASH_WORKDIR`）根目录放置严格大写的 `AGENTS.md`，vxbot 会在每次任务开始时把**整个文件**注入 system prompt（置于 system prompt 末尾（结束信号之后）），作为该工作区的持续指引。文件不存在、不可读或为空时静默跳过；文件名严格区分大小写，小写 `agents.md` 不会加载。不设长度上限，内容较长会占用较多上下文，请自行精简；内容与用户当前任务冲突时，以用户当前任务为准。
 
 ## 配置
 
@@ -142,7 +146,6 @@ uv run vxbot init
     "temperature": 0,
     "shell": "auto",
     "state_dir": "/app/.vxbot",
-    "wiki_enabled": true,
     "wiki_stale_days": 90,
     "wiki_min_trust": "unverified",
     "web_proxy": "",
@@ -158,7 +161,7 @@ uv run vxbot init
 
 `provider` 与 `wecom`（`bot_id` / `secret`）为必填，缺失时服务拒绝启动并提示先 `vxbot init`；`agent` 段可选，缺省回落到对应环境变量 / 默认值。`wecom` 段还支持 `ws_url`、`heartbeat`、`reconnect_delay`、`max_concurrency`、`task_timeout`（单任务最长秒数，0 = 不限）。
 
-`provider.provider_name` 选择模型提供商：`anthropic` / `google`（`gemini`）走对应原生 SDK（`model` 填各自模型名，如 `claude-sonnet-4-5` / `gemini-2.5-pro`）；`openai` 及任何其他名字（`deepseek`、`moonshot`、`vllm`…）按 OpenAI 兼容端点处理（`base_url` 指向兼容接口）。缺省为 `openai`。`agent.compaction_fraction`（或 `AGENT_COMPACTION_FRACTION`）控制上下文裁剪触发阈值（占模型上下文窗比例，缺省 `0.85`）；`agent.context_window`（或 `AGENT_CONTEXT_WINDOW`）是裁剪阈值参照的上下文窗大小（tokens，缺省 `100000000`）——自定义模型名（如 `fast`）没有内置 profile 时必靠它，否则不会触发裁剪。
+`provider.provider_name` 选择模型提供商：`anthropic` / `google`（`gemini`）走对应原生 SDK（`model` 填各自模型名，如 `claude-sonnet-4-5` / `gemini-2.5-pro`）；`openai` 及任何其他名字（`deepseek`、`moonshot`、`vllm`…）按 OpenAI 兼容端点处理（`base_url` 指向兼容接口）。缺省为 `openai`。`agent.compaction_fraction`（或 `AGENT_COMPACTION_FRACTION`）控制上下文裁剪触发阈值（占模型上下文窗比例，缺省 `0.85`）；`agent.context_window`（或 `AGENT_CONTEXT_WINDOW`）是裁剪阈值参照的上下文窗大小（tokens，缺省 `128000`）——自定义模型名（如 `fast`）没有内置 profile 时必靠它，否则不会触发裁剪。
 
 `allow_from` 控制谁可以命令机器人：留空（缺省）表示**拒绝所有人**，必须显式配置；`*` 表示所有人，其余为逗号分隔的 userid 白名单，白名单外的用户收到「没有使用权限」回复。`admin_userid` 仅记录 init 验证通过的管理员。
 
@@ -174,7 +177,9 @@ uv run vxbot init
 | `OPENAI_TEMPERATURE` | 采样温度 | `0` |
 | `AGENT_PROVIDER` | 模型提供商：`anthropic` / `google`（原生 SDK），其余按 OpenAI 兼容端点 | `openai` |
 | `AGENT_COMPACTION_FRACTION` | 上下文裁剪触发阈值（占上下文窗比例，`config.json` 的 `agent.compaction_fraction` 优先） | `0.85` |
-| `AGENT_CONTEXT_WINDOW` | 裁剪阈值参照的上下文窗 tokens（`config.json` 的 `agent.context_window` 优先） | `100000000` |
+| `AGENT_CONTEXT_WINDOW` | 裁剪阈值参照的上下文窗 tokens（`config.json` 的 `agent.context_window` 优先） | `128000` |
+| `MAX_IMPORT_ROUNDS` | 历史轮数超过此值时触发轮次截断 | `100` |
+| `MIN_KEEP_ROUNDS` | 截断后保留最近 N 轮（必须小于 `MAX_IMPORT_ROUNDS`） | `50` |
 | `AGENT_LOG_LEVEL` | 日志级别 `DEBUG`/`INFO`/`WARNING`/`ERROR`（`config.json` 的 `agent.log_level` / `--log-level` 优先） | `INFO` |
 | `AGENT_MAX_STEPS` | Agent 最大轮数（每轮可含多个工具调用） | `1000` |
 | `AGENT_SHELL` | 命令执行 shell：`bash` / `cmd` / `powershell` / `auto` | `auto` |
@@ -191,8 +196,7 @@ uv run vxbot init
 | `WECOM_BOT_NAME` | 机器人名称（欢迎语等处使用） | `vxbot` |
 | `WECOM_ALLOW_FROM` | 允许使用机器人的 userid，逗号分隔；`*` 表示所有人，留空拒绝所有人 | 空（拒绝） |
 | `WECOM_TASK_TIMEOUT` | 单任务最长执行秒数；`0` 不限制 | `0` |
-| `AGENT_WIKI_ENABLED` | 启用 LLM Wiki 知识库（`1`/`true`/`yes`/`on`） | `false` |
-| `AGENT_WIKI_DIR` | wiki 目录，留空用 `<state_dir>/wiki` | 空 |
+| `AGENT_WIKI_DIR` | 记忆库目录，留空用 `<state_dir>/memory`（旧 `wiki/` 自动迁移） | 空 |
 | `AGENT_WIKI_STALE_DAYS` | 知识条目过期天数 | `90` |
 | `AGENT_WIKI_MIN_TRUST` | 最低信任级别 `unverified`/`machine-confirmed`/`human-reviewed` | `unverified` |
 | `AGENT_WEB_PROXY` | 联网工具代理地址（primp `proxy`，如 `http://127.0.0.1:7890`） | 空 |
@@ -262,26 +266,60 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 用户发送的图片/文件会被下载（含 aeskey 解密）并落盘到 `.vxbot/media/`：**图片以视觉内容（base64 `image_url`）直接传给模型**，文件以路径 + 元信息进上下文，图文混排（mixed）会拆开处理；单个媒体超过 20MB、下载失败或文件名含路径穿越时安全降级（跳过该条 / 只保留文件名）。Agent 主动发送图片/文件的工具在开发中（见 [GitHub #1](https://github.com/openbot-coder/vxbot/issues/1)）。
 
-## Agent 会话与上下文管理（v0.5.0）
+## Agent 会话与上下文管理
 
-Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：`bash` 工具用类型化函数签名定义（签名即 schema），`VxHarness` 能力把 v0.4 的 harness 语义挂进框架钩子。
+Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：工具用类型化函数签名定义（签名即 schema），`VxHarness` 能力把 harness 语义挂进框架钩子。
 
-- **会话（append-only）**：每个任务按文本哈希对应 `scope`，消息日志存 `.vxbot/sessions.db`（SQLite：`conversations` + `entries` + FTS5 全文索引），落盘走 `ConversationStore` 语义——存储只增不改，上下文裁剪只影响发给模型的视图。同任务复跑自动续上下文；任何失败路径（含步数上限）都把已捕获回合保底落盘，复跑可续。
-- **日志**：标准 `logging` 直调，落盘 `<state_dir>/logs/vxbot.log`（10MB×5 轮转）并镜像 stderr；级别 `agent.log_level` / `AGENT_LOG_LEVEL` / `--log-level`（默认 `INFO`）。企微 SDK 日志接入同一管道，默认压掉回执/队列等 DEBUG 噪音。
-- **memory（模型可写笔记）**：`memory.md` 由模型用 bash 自由读写，记录长程任务的关键事实；上下文裁剪触发时框架把它的当前内容注入回上下文（compaction 在前、memory 在后），笔记独立于会话、跨裁剪存活。
-- **裁剪**：`CompactionThreshold`（默认占上下文窗 85%）触发，`compact_messages` 保头部 + 尾部（含工具交换），中间以 `CompactionPart` 摘要（`[已省略 N 条历史消息…]`）替代；切口只落安全边界，绝不拆散工具调用与其结果；模型超窗时框架自动压缩并重试一次。
-- **steer**：同会话后续消息在工具间隙注入当前对话（`enqueue`），已并入的随主任务收口，收尾 race 窗口里未消费的转成新任务，不丢消息。
-- **nudge**：空回复（连续 3 次以诊断结束）与输出截断以 retry feedback 提示模型重试；每轮追加 `[harness] turn N | context X chars | Y min elapsed` 状态行。
+### 上下文是怎么构造的
+
+模型每次请求收到的内容由两部分组成：
+
+```
+① SYSTEM（instructions，独立发送，不进 messages）
+   定位 + 工具概览 + 输出纪律 + 长期记忆库用法 + 输出偏好/结束信号
+   + 工作区指令（AGENTS.md 整文件，若存在，置于末尾以护缓存）
+
+② USER（messages）
+   恢复的历史 → [轮次截断] → [memory 索引注入] → [steer 补充] → 工具调用/结果
+```
+
+构造步骤（代码路径）：
+
+1. **system prompt**：`pai.py:build_instructions()` 拼装；`load_workspace_instructions()` 读 `<workdir>/AGENTS.md`（严格大写、整文件、无上限）嵌在末尾。静态，只在改代码/换 workspace 时变。
+2. **加载会话**：`core.py:run_agent` → `session.py:load_latest()`，按 `scope = task_key(task)` 取 `.vxbot/sessions.db` 里最近一次会话的完整 conversation。历史 append-only，只增不减。
+3. **每轮请求前的三层加工**（capabilities）：
+   - `CompactionThreshold`（占上下文窗 85%，窗口默认 128000）触发 `compact_messages`：保头尾、固定栏目摘要（目标/已完成/待办/关键决策/文件路径），切口只落 user turn 边界，绝不拆散工具调用与结果；超窗时框架自动压缩重试
+   - `ProcessHistory`（`make_context_processor`）：**先轮次截断**（历史 > `MAX_IMPORT_ROUNDS`=100 轮 → 保留头部原始任务 + 最近 `MIN_KEEP_ROUNDS`=50 轮 + 中间省略提示），**再注入 `memory/index.md` 前 300 行**（追加到末尾，内容未变则不动以护缓存）
+   - `VxHarness.before_model_request`：steer 补充 `enqueue`，上报 waiting_model 进度
+4. **工具结果**：框架生成 `ToolCallPart` / `ToolReturnPart`。
+
+实测两轮顺序：
+
+```
+第 1 轮：[任务 | memory-index | steer 补充]
+第 2 轮：[历史(任务+steer) | ToolCallPart | ToolReturnPart + memory-index]
+```
+
+缓存排布：稳定前缀（system + append-only 历史）在前，高频变更（memory 索引、steer）沉到末尾。**轮次截断只改发给模型的视图、不写回 SQLite**（`save()` 用 `new_message_index` 只追加新消息），被截掉的历史仍完整留在库里，可由 `recall` 的 FTS5 检索回来。
+
+设计记录：[docs/round-based-context-plan.md](docs/round-based-context-plan.md)、[docs/v0.6.1-optimization-plan.md](docs/v0.6.1-optimization-plan.md)、[docs/workspace-instructions-plan.md](docs/workspace-instructions-plan.md)。
+
+### 其它语义
+
+- **会话（append-only）**：每个任务按文本哈希对应 `scope`，消息日志存 `.vxbot/sessions.db`（`conversations` + `entries` + FTS5），存储只增不改；同任务复跑自动续上下文；失败路径（含步数上限）保底落盘可续。
+- **日志**：标准 `logging` 直调，落盘 `<state_dir>/logs/vxbot.log`（10MB×5 轮转）并镜像 stderr；级别 `agent.log_level` / `AGENT_LOG_LEVEL` / `--log-level`（默认 `INFO`）。企微 SDK 日志接入同一管道，压掉回执/队列等 DEBUG 噪音。
+- **steer**：同会话后续消息在工具间隙并入当前对话（`enqueue`），已并入的随主任务收口，收尾 race 窗口里未消费的转成新任务，不丢消息。
+- **nudge**：空回复（连续 3 次以诊断结束）与输出截断以 retry feedback 提示模型重试。
 - **多 provider**：`provider.provider_name` 选 `anthropic` / `google` 走原生 SDK，其余按 OpenAI 兼容端点。
 - 最终答复末尾附统计尾巴：`已完成，共 N 步，X.X 分钟，tokens: 输入 X.XX 万，缓存 Y.YY 万，输出 Z.ZZ 万`（不写入会话）。
 
-## LLM Wiki 知识库（v0.5.2）
+## LLM Memory 长期记忆库（v0.5.2）
 
-跨任务长期知识沉淀：知识以 Markdown 文件形式存储在 `<state_dir>/wiki/`（六类目录，用户画像并入 `entities/`），frontmatter 记录来源与信任分级，`index.md` / `log.md` 自动同步。设计见 [research/llm-wiki-management/INTEGRATION-PLAN.md](research/llm-wiki-management/INTEGRATION-PLAN.md)。
+跨任务长期知识沉淀：知识以 Markdown 文件形式存储在 `<state_dir>/memory/`（六类目录，用户画像并入 `entities/`），frontmatter 记录来源与信任分级，`index.md` / `log.md` 自动同步。`index.md` 前 300 行每轮默认注入上下文，超出部分可用 `read_file` 读取全文或用 `recall` 查询。设计见 [research/llm-wiki-management/INTEGRATION-PLAN.md](research/llm-wiki-management/INTEGRATION-PLAN.md)。
 
 - **六类条目**：`fact`（事实）、`decision`（决策）、`lesson`（教训）、`entity`（实体，含用户画像）、`user_profile`（用户画像，目录与 `entity` 合并）、`skill`（技能）。一概念一文件，同实体的不同属性并入同一页。
 - **来源可追溯**：`sources[].resource` 指向 `raw/` 下的原始资料，`verified` 记录验证者（`human:` 前缀表示人工确认）。
-- **三个 agent 工具**（`agent.wiki_enabled` 启用后自动注册）：`remember`（写入知识并重建关系图，整合原 `wiki_ingest`/`wiki_graph`）、`recall`（回忆/召回，原 `wiki_query`）、`reflex`（反思/体检，原 `wiki_lint`）——旧名已移除。
+- **三个 agent 工具**（始终注册）：`remember`（写入知识并重建关系图，整合原 `wiki_ingest`/`wiki_graph`）、`recall`（回忆/召回，合并 memory 知识与 SQLite FTS5 会话历史命中，原 `wiki_query`）、`reflex`（反思/体检，原 `wiki_lint`）——旧名已移除。
 - **原子写入**：所有写入（页面/index/log/graph）统一走 `os.replace()` 原子替换，进程内锁串行化写事务。
 - **信任分级**：`unverified` / `machine-confirmed` / `human-reviewed` 三级，配合 `wiki_min_trust` 过滤。
 - **不含 embedding**：查询靠 `index.md` + 现有 FTS5，无向量依赖；后续可按需扩展。
@@ -349,6 +387,8 @@ docker run -d --name vxbot --restart unless-stopped \
 9. 配置文件、会话库、日志与工具输出已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。
 
 ## 当前状态
+
+v0.6.1：上下文按变更频率重排以护缓存——system prompt 末尾注入 workspace 的 `AGENTS.md`（整文件、严格大写），`memory/index.md` 前 300 行每轮注入并沉到 messages 末尾；新增按轮次截断（`MAX_IMPORT_ROUNDS`=100 / `MIN_KEEP_ROUNDS`=50，保头+截中+留尾，只改模型视图、SQLite 保持 append-only）；`context_window` 默认改为 128000 让 token 压缩真正生效；memory 始终开启（移除 `wiki_enabled` 开关），废弃 `memory.md` 短期记忆机制，wiki 目录改名 `memory/` 并自动迁移旧数据；摘要改固定栏目，状态行移出历史；`recall` 合并 memory 知识与 SQLite FTS5 会话历史命中。bot-cli 命令名暂保留 `wiki-*`，配置名暂保留 `wiki_*`。设计记录见 docs/ 下三份方案。
 
 v0.6.0：内置工具集扩充——新增 `ls` / `read_file` / `glob` / `grep` / `write_file` / `str_replace` 六个文件工具，基于 primp 的 `web_search`（Bing/DDG 双引擎、可配代理）与 `web_fetch`（SSRF 防护、字节/字符上限、Markdown 转换），以及防递归的 `subagent`；wiki 工具整合改名为 `remember` / `recall` / `reflex`（旧名移除）；新增 `agent.web_*` / `subagent_max_steps` 配置与对应环境变量；补 `primp` 依赖。
 

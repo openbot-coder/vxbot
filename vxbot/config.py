@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .util import as_dict
 
@@ -39,11 +39,13 @@ class Config(BaseModel):
     wecom_task_timeout: int = Field(default=0, ge=0)
     agent_shell: str = "auto"
     compaction_fraction: float = Field(default=0.85, gt=0, le=1)
-    # 自定义模型名（如 fast）无内置 profile 时，裁剪阈值按此窗口估算
-    context_window: int = Field(default=100_000_000, ge=1)
+    # CompactionThreshold 按此窗口估算真实上下文；默认 128000（常见模型窗口）
+    context_window: int = Field(default=128000, ge=1)
+    # 轮次截断：历史超过 max_import_rounds 时截到最近 min_keep_rounds 轮
+    max_import_rounds: int = Field(default=100, ge=1)
+    min_keep_rounds: int = Field(default=50, ge=1)
     log_level: str = "INFO"
     # LLM Wiki 知识库（阶段 1 新增）
-    wiki_enabled: bool = False
     wiki_dir: str = ""  # 空则用 state_dir/wiki
     wiki_stale_days: int = Field(default=90, ge=1)
     wiki_min_trust: str = "unverified"  # unverified | machine-confirmed | human-reviewed
@@ -60,6 +62,12 @@ class Config(BaseModel):
     @classmethod
     def _normalize_provider(cls, value: str) -> str:
         return (value or "openai").strip().lower() or "openai"
+
+    @model_validator(mode="after")
+    def _check_rounds(self) -> "Config":
+        if self.min_keep_rounds >= self.max_import_rounds:
+            raise ValueError("min_keep_rounds 必须小于 max_import_rounds")
+        return self
 
 
 def env_int(name: str, default: int) -> int:
@@ -88,7 +96,9 @@ def load_config() -> Config:
         compaction_fraction = float(os.environ.get("AGENT_COMPACTION_FRACTION") or "0.85")
     except ValueError as exc:  # pragma: no cover - 非数字阈值，运行期配置错误
         raise SystemExit("AGENT_COMPACTION_FRACTION 必须是数字") from exc
-    context_window = env_int("AGENT_CONTEXT_WINDOW", 100_000_000)
+    context_window = env_int("AGENT_CONTEXT_WINDOW", 128000)
+    max_import_rounds = env_int("MAX_IMPORT_ROUNDS", 100)
+    min_keep_rounds = env_int("MIN_KEEP_ROUNDS", 50)
     return Config(
         api_key=api_key,
         base_url=os.environ.get("OPENAI_BASE_URL") or None,
@@ -112,8 +122,9 @@ def load_config() -> Config:
         agent_shell=os.environ.get("AGENT_SHELL") or "auto",
         compaction_fraction=compaction_fraction,
         context_window=context_window,
+        max_import_rounds=max_import_rounds,
+        min_keep_rounds=min_keep_rounds,
         log_level=_log_level({}),
-        wiki_enabled=(os.environ.get("AGENT_WIKI_ENABLED") or "").strip().lower() in ("1", "true", "yes", "on"),
         wiki_dir=os.environ.get("AGENT_WIKI_DIR") or "",
         wiki_stale_days=env_int("AGENT_WIKI_STALE_DAYS", 90),
         wiki_min_trust=os.environ.get("AGENT_WIKI_MIN_TRUST") or "unverified",
@@ -200,7 +211,7 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         if context_window < 1:
             raise SystemExit("context_window 必须是正整数")
     else:
-        context_window = env_int("AGENT_CONTEXT_WINDOW", 100_000_000)
+        context_window = env_int("AGENT_CONTEXT_WINDOW", 128000)
 
     return Config(
         api_key=str(provider.get("api_key")),
@@ -228,9 +239,9 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         agent_shell=str(agent.get("shell") or os.environ.get("AGENT_SHELL") or "auto"),
         compaction_fraction=compaction_fraction,
         context_window=context_window,
+        max_import_rounds=section_int(agent, "max_import_rounds", "MAX_IMPORT_ROUNDS", 100),
+        min_keep_rounds=section_int(agent, "min_keep_rounds", "MIN_KEEP_ROUNDS", 50),
         log_level=_log_level(agent),
-        wiki_enabled=agent.get("wiki_enabled") is True
-        or str(agent.get("wiki_enabled") or "").strip().lower() in ("1", "true", "yes", "on"),
         wiki_dir=str(agent.get("wiki_dir") or os.environ.get("AGENT_WIKI_DIR") or ""),
         wiki_stale_days=section_int(agent, "wiki_stale_days", "AGENT_WIKI_STALE_DAYS", 90),
         wiki_min_trust=str(agent.get("wiki_min_trust") or os.environ.get("AGENT_WIKI_MIN_TRUST") or "unverified"),

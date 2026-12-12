@@ -19,7 +19,16 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RequestUsage
 
-SUMMARY_TEMPLATE = "[已省略 {omitted} 条历史消息以控制上下文。]"
+SUMMARY_TEMPLATE = (
+    "[上下文已裁剪，省略 {omitted} 条历史消息。\n"
+    "以下为固定栏目提示，请结合保留的历史继续任务：\n"
+    "- 目标：见对话开头的原始任务\n"
+    "- 已完成：见最近的工具结果与助手答复\n"
+    "- 待办：根据当前进度自行判断剩余步骤\n"
+    "- 关键决策：见保留的中间消息\n"
+    "- 文件路径：见最近的工具输出与工作目录\n"
+    "原始历史仍在会话库中，可用 bot-cli session-search 检索。]\n"
+)
 
 
 def _starts_user_turn(msg: ModelMessage) -> bool:
@@ -100,27 +109,16 @@ def compact_messages(messages: list[ModelMessage], limit: int) -> tuple[list[Mod
     return [*head, ModelRequest(parts=[part]), *sum(added + tail, [])], part
 
 
-def make_compaction_result(
-    request: CompactionRequest,
-    limit: int,
-    extra: ModelMessage | None = None,
-) -> CompactionResult | None:
-    """把 compact_messages 的产物包装成 CompactionResult。
-
-    extra（memory 注入）插在摘要之后、保留尾部之前：compaction 在前、memory 在后。
-    """
+def make_compaction_result(request: CompactionRequest, limit: int) -> CompactionResult | None:
+    """把 compact_messages 的产物包装成 CompactionResult。"""
     messages, part = compact_messages(request.messages, limit)
     if part is None:
         return None
     summary_index = next(i for i, m in enumerate(messages) if any(p is part for p in m.parts))
-    kept_from = summary_index + 1
-    if extra is not None:
-        messages = messages[:kept_from] + [extra] + messages[kept_from:]
-        kept_from += 1
     return CompactionResult(
         messages=messages,
         part=part,
         handler="vxbot.compact",
         usage=RequestUsage(),
-        kept_from=kept_from,
+        kept_from=summary_index + 1,
     )

@@ -2,7 +2,6 @@
 
 - Session：SQLiteConversationStore 落盘 `.vxbot/sessions.db`，append-only + 乐观并发 revision；
   正文抽纯文本进 FTS5（trigram），供 bot-cli session-search。
-- Memory：memory.md 由模型用 bash 维护，裁剪触发时注入回上下文。
 """
 
 from __future__ import annotations
@@ -28,7 +27,6 @@ from pydantic_ai.messages import (
     BinaryContent,
     CompactionPart,
     ModelMessage,
-    ModelRequest,
     RetryPromptPart,
     TextContent,
     TextPart,
@@ -58,34 +56,6 @@ async def load_latest(store: ConversationStore, scope: str) -> Conversation | No
     if not records:
         return None
     return await store.load(records[0].conversation_id, scope=scope)
-
-
-# ---------------------------------------------------------------------------
-# Memory：memory.md 由模型用 bash 维护，裁剪触发时注入回上下文
-# ---------------------------------------------------------------------------
-
-
-def memory_path(state_dir: Path, task: str) -> Path:
-    return Path(state_dir) / "memory" / f"{task_key(task)}.md"
-
-
-def read_memory(path: Path) -> str:
-    try:
-        return Path(path).read_text(encoding="utf-8")
-    except OSError:
-        return ""
-
-
-def memory_message(path: Path) -> ModelRequest | None:
-    """裁剪后注入记忆：把 memory.md 当前内容作为一条 user 消息。
-
-    memory.md 是独立文件，session 裁剪/compaction 不会动它；
-    注入只发生在发给模型的视图上，历史存储保持 append-only。
-    """
-    content = read_memory(path).strip()
-    if not content:
-        return None
-    return ModelRequest(parts=[UserPromptPart(content=f"[memory]\n{content}")])
 
 
 def _now_iso() -> str:
