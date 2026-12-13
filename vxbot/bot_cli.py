@@ -79,7 +79,7 @@ def cmd_session_search(args: argparse.Namespace) -> int:
     store = SQLiteConversationStore(db)
     try:
         session = args.session
-        # --session 同时接受 conversation_id 与 scope（chat 或 task_key 12 位哈希）
+        # --session 同时接受 conversation_id 与 scope（channel:chat 或 task_key 12 位哈希）
         hits = store.search(query, scope=session, limit=args.limit)
         if session and not hits:
             hits = store.search(query, conversation_id=session, limit=args.limit)

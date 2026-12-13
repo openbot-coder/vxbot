@@ -69,9 +69,12 @@ class TaskRunner:
             loop.call_soon_threadsafe(self.bus.emit, TOPIC_AGENT_PROGRESS, AgentEvent(msgid=msg.msgid, event=event))
 
         im = self.im_factory(msg) if self.im_factory is not None else None
-        # scope=msg.chat：同一企微会话的追问续接同一份历史（短期记忆），而不是按任务文本新开会话
+        # 会话 scope = channel + 会话标识：单聊=同用户（single:user）、群聊=同群（chatid）；
+        # 换机器人（channel=wecom_bot_id）即换会话，多 channel 共享 sessions.db 也不串
+        channel = str(getattr(self.cfg, "wecom_bot_id", "") or "wecom")
+        scope = f"{channel}:{msg.chat}"
         agent_task = asyncio.create_task(
-            run_agent(msg.task, self.cfg, on_progress, msg.attachments, steer, im=im, scope=msg.chat)
+            run_agent(msg.task, self.cfg, on_progress, msg.attachments, steer, im=im, scope=scope)
         )
         timeout = float(getattr(self.cfg, "wecom_task_timeout", 0) or 0) or None
         done, _ = await asyncio.wait({agent_task}, timeout=timeout)
