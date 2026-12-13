@@ -663,3 +663,29 @@ def test_load_skill_rejects_non_skill_frontmatter(bundle: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     w.atomic_write(path, w.render_frontmatter({"type": "fact", "title": "wrong"}) + "\n正文\n")
     assert w.load_skill(bundle, "wrong-type") is None
+
+
+def test_atomic_write_concurrent_unique_tmp(tmp_path: Path):
+    """issue #9：同进程并发写同一目标时 tmp 名唯一，不互相覆盖/删除。"""
+    import threading
+
+    target = tmp_path / "log.md"
+    errors = []
+
+    def writer(text):
+        try:
+            for _ in range(50):
+                w.atomic_write(target, text)
+        except Exception as exc:  # pragma: no cover - 测试断言用
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(f"writer-{i}",)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors, f"并发写报错: {errors}"
+    assert target.exists()
+    # 没有残留的 .tmp 文件
+    assert not list(tmp_path.glob(".*.tmp"))

@@ -388,6 +388,8 @@ docker run -d --name vxbot --restart unless-stopped \
 
 ## 当前状态
 
+v0.6.3：修复 issue #9——`atomic_write` 临时文件名改用 uuid 唯一化、`finally` 只清理自己创建的 tmp，消除同进程并发写 log.md 时 tmp 竞态导致的 `FileNotFoundError`；`remember` 落盘失败降级为提示，不再终止 LLM 主调用。
+
 v0.6.2：新增 `use_skill(id)` 工具与 skill 调用日志（`<state_dir>/skills-usage.jsonl`，append-only JSONL 供统计分析）；skill 按扁平 wiki 形态入库（单文档 + scripts/references/assets 共用目录），广告并入 `memory/index.md` 的 `## 技能` 分组；`index.md` 注入上限由 300 行提高到 500 行，system prompt 补充 `use_skill` 用法说明。
 
 v0.6.1：上下文按变更频率重排以护缓存——system prompt 末尾注入 workspace 的 `AGENTS.md`（整文件、严格大写），`memory/index.md` 前 300 行每轮注入并沉到 messages 末尾；新增按轮次截断（`MAX_IMPORT_ROUNDS`=100 / `MIN_KEEP_ROUNDS`=50，保头+截中+留尾，只改模型视图、SQLite 保持 append-only）；`context_window` 默认改为 128000 让 token 压缩真正生效；memory 始终开启（移除 `wiki_enabled` 开关），废弃 `memory.md` 短期记忆机制，wiki 目录改名 `memory/` 并自动迁移旧数据；摘要改固定栏目，状态行移出历史；`recall` 合并 memory 知识与 SQLite FTS5 会话历史命中。bot-cli 命令名暂保留 `wiki-*`，配置名暂保留 `wiki_*`。设计记录见 docs/ 下三份方案。

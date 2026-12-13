@@ -494,3 +494,16 @@ def test_use_skill_tool_bad_id_logs_failure(tmp_path):
     log_path = tmp_path / wiki_mod.SKILL_USAGE_LOG
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
     assert records[-1]["skill"] == "not-exist" and records[-1]["ok"] is False
+
+
+def test_remember_write_failure_degrades(tmp_path, monkeypatch):
+    """issue #9：memory 写入失败时降级返回提示，不抛异常终止主流程。"""
+    from vxbot.agent import wiki as wiki_mod
+
+    def boom(*args, **kwargs):
+        raise FileNotFoundError("simulated tmp race")
+
+    monkeypatch.setattr(wiki_mod, "write_page", boom)
+    _out, texts = _run_tool_script("remember", {"title": "测试", "content": "正文"}, tmp_path)
+    assert "记忆写入失败" in texts
+    assert "FileNotFoundError" in texts

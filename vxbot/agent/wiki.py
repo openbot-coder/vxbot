@@ -14,10 +14,12 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -117,17 +119,22 @@ wiki_root = memory_root
 
 
 def atomic_write(path: Path, text: str) -> None:
-    """原子写入：先写同目录 .tmp 文件，再 os.replace 替换目标。
+    """原子写入：先写同目录唯一 .tmp 文件，再 os.replace 替换目标。
 
     所有页面/index/log/graph 写入都必须走这里，禁止 open(path, 'w') 原地截写。
+    临时文件名带 uuid，避免同进程并发写同一目标时互相覆盖/删掉对方的 tmp
+    （issue #9：pid 同名 tmp 竞态导致 os.replace FileNotFoundError）。
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=f".{uuid4().hex}.tmp")
+    tmp = Path(tmp_name)
     try:
-        tmp.write_text(text, encoding="utf-8")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
         os.replace(tmp, path)
     finally:
+        # 只清理自己创建的那个 tmp，绝不按 pid 重新拼共享名（避免 TOCTOU 误删他人文件）
         if tmp.exists():  # pragma: no cover - 写入失败的清理
             tmp.unlink()
 

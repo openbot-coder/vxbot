@@ -510,18 +510,22 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
             verified_by: 人工确认者，如 human:用户名。
         """
         bundle = await asyncio.to_thread(_wiki_bundle, ctx.deps.cfg)
-        path, created = await asyncio.to_thread(
-            wiki_mod.write_page,
-            bundle,
-            t,
-            title,
-            content,
-            description=description,
-            tags=tags or [],
-            source=source,
-            verified_by="",  # 不采信模型自报的 human:xxx，人工审核只能由维护者编辑 frontmatter
-            stale_days=stale_days,
-        )
+        try:
+            path, created = await asyncio.to_thread(
+                wiki_mod.write_page,
+                bundle,
+                t,
+                title,
+                content,
+                description=description,
+                tags=tags or [],
+                source=source,
+                verified_by="",  # 不采信模型自报的 human:xxx，人工审核只能由维护者编辑 frontmatter
+                stale_days=stale_days,
+            )
+        except OSError as exc:  # 旁路落盘失败不终止 LLM 主调用（issue #9）
+            logger.warning(f"memory 写入失败（不影响主流程）：{type(exc).__name__}: {exc}")
+            return f"记忆写入失败（{type(exc).__name__}），本次内容未保存，可稍后重试。"
         graph = await asyncio.to_thread(wiki_mod.build_graph, bundle)
         s = graph["stats"]
         action = "新建" if created else "已存在（未改动）"
