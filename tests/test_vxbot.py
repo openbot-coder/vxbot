@@ -396,7 +396,7 @@ def test_prompt_follows_shell_and_memory_clause(tmp_path):
     assert "cmd 命令" in prompt
     prompt = pai_mod.build_instructions("bash")
     assert "bash 命令" in prompt
-    assert "index.md" in prompt and "300" in prompt  # memory 始终开启
+    assert "index.md" in prompt and "500" in prompt  # memory 始终开启
     assert "500 字" in prompt and "HTML" in prompt  # 最终回复偏好
 
 

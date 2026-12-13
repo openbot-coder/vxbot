@@ -31,14 +31,14 @@ def test_read_index_for_context_limits_and_notice(tmp_path):
     root = wiki_mod.memory_root(tmp_path)
     wiki_mod.init_bundle(root)
     index = root / "index.md"
-    index.write_text("\n".join(f"line {i}" for i in range(320)), encoding="utf-8")
+    index.write_text("\n".join(f"line {i}" for i in range(520)), encoding="utf-8")
 
     text, total = wiki_mod.read_index_for_context(root)
 
-    assert total == 320
-    assert "line 299" in text and "line 319" not in text
+    assert total == 520
+    assert "line 499" in text and "line 519" not in text
     assert "还有正文" in text and "read_file" in text
-    assert wiki_mod.index_line_count(root) == 320
+    assert wiki_mod.index_line_count(root) == 520
 
 
 def test_read_index_for_context_missing(tmp_path):

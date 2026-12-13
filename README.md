@@ -289,7 +289,7 @@ Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：工具用类型
 2. **加载会话**：`core.py:run_agent` → `session.py:load_latest()`，按 `scope = task_key(task)` 取 `.vxbot/sessions.db` 里最近一次会话的完整 conversation。历史 append-only，只增不减。
 3. **每轮请求前的三层加工**（capabilities）：
    - `CompactionThreshold`（占上下文窗 85%，窗口默认 128000）触发 `compact_messages`：保头尾、固定栏目摘要（目标/已完成/待办/关键决策/文件路径），切口只落 user turn 边界，绝不拆散工具调用与结果；超窗时框架自动压缩重试
-   - `ProcessHistory`（`make_context_processor`）：**先轮次截断**（历史 > `MAX_IMPORT_ROUNDS`=100 轮 → 保留头部原始任务 + 最近 `MIN_KEEP_ROUNDS`=50 轮 + 中间省略提示），**再注入 `memory/index.md` 前 300 行**（追加到末尾，内容未变则不动以护缓存）
+   - `ProcessHistory`（`make_context_processor`）：**先轮次截断**（历史 > `MAX_IMPORT_ROUNDS`=100 轮 → 保留头部原始任务 + 最近 `MIN_KEEP_ROUNDS`=50 轮 + 中间省略提示），**再注入 `memory/index.md` 前 500 行**（追加到末尾，内容未变则不动以护缓存）
    - `VxHarness.before_model_request`：steer 补充 `enqueue`，上报 waiting_model 进度
 4. **工具结果**：框架生成 `ToolCallPart` / `ToolReturnPart`。
 
@@ -315,11 +315,11 @@ Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：工具用类型
 
 ## LLM Memory 长期记忆库（v0.5.2）
 
-跨任务长期知识沉淀：知识以 Markdown 文件形式存储在 `<state_dir>/memory/`（六类目录，用户画像并入 `entities/`），frontmatter 记录来源与信任分级，`index.md` / `log.md` 自动同步。`index.md` 前 300 行每轮默认注入上下文，超出部分可用 `read_file` 读取全文或用 `recall` 查询。设计见 [research/llm-wiki-management/INTEGRATION-PLAN.md](research/llm-wiki-management/INTEGRATION-PLAN.md)。
+跨任务长期知识沉淀：知识以 Markdown 文件形式存储在 `<state_dir>/memory/`（六类目录，用户画像并入 `entities/`），frontmatter 记录来源与信任分级，`index.md` / `log.md` 自动同步。`index.md` 前 500 行每轮默认注入上下文，超出部分可用 `read_file` 读取全文或用 `recall` 查询。设计见 [research/llm-wiki-management/INTEGRATION-PLAN.md](research/llm-wiki-management/INTEGRATION-PLAN.md)。
 
 - **六类条目**：`fact`（事实）、`decision`（决策）、`lesson`（教训）、`entity`（实体，含用户画像）、`user_profile`（用户画像，目录与 `entity` 合并）、`skill`（技能）。一概念一文件，同实体的不同属性并入同一页。
 - **来源可追溯**：`sources[].resource` 指向 `raw/` 下的原始资料，`verified` 记录验证者（`human:` 前缀表示人工确认）。
-- **三个 agent 工具**（始终注册）：`remember`（写入知识并重建关系图，整合原 `wiki_ingest`/`wiki_graph`）、`recall`（回忆/召回，合并 memory 知识与 SQLite FTS5 会话历史命中，原 `wiki_query`）、`reflex`（反思/体检，原 `wiki_lint`）——旧名已移除。
+- **四个 agent 工具**（始终注册）：`remember`（写入知识并重建关系图，整合原 `wiki_ingest`/`wiki_graph`）、`recall`（回忆/召回，合并 memory 知识与 SQLite FTS5 会话历史命中，原 `wiki_query`）、`reflex`（反思/体检，原 `wiki_lint`）、`use_skill(id)`（按 ID 加载 `memory/skills/<name>.md` 全文与资源路径，带 ID 校验/信任过滤/密钥扫描；每次调用追加到 `<state_dir>/skills-usage.jsonl` 供统计）。skill 按扁平 wiki 形态入库：单文档 + `scripts/`/`references/`/`assets/` 三资源目录共用。旧名已移除。
 - **原子写入**：所有写入（页面/index/log/graph）统一走 `os.replace()` 原子替换，进程内锁串行化写事务。
 - **信任分级**：`unverified` / `machine-confirmed` / `human-reviewed` 三级，配合 `wiki_min_trust` 过滤。
 - **不含 embedding**：查询靠 `index.md` + 现有 FTS5，无向量依赖；后续可按需扩展。
@@ -387,6 +387,8 @@ docker run -d --name vxbot --restart unless-stopped \
 9. 配置文件、会话库、日志与工具输出已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。
 
 ## 当前状态
+
+v0.6.2：新增 `use_skill(id)` 工具与 skill 调用日志（`<state_dir>/skills-usage.jsonl`，append-only JSONL 供统计分析）；skill 按扁平 wiki 形态入库（单文档 + scripts/references/assets 共用目录），广告并入 `memory/index.md` 的 `## 技能` 分组；`index.md` 注入上限由 300 行提高到 500 行，system prompt 补充 `use_skill` 用法说明。
 
 v0.6.1：上下文按变更频率重排以护缓存——system prompt 末尾注入 workspace 的 `AGENTS.md`（整文件、严格大写），`memory/index.md` 前 300 行每轮注入并沉到 messages 末尾；新增按轮次截断（`MAX_IMPORT_ROUNDS`=100 / `MIN_KEEP_ROUNDS`=50，保头+截中+留尾，只改模型视图、SQLite 保持 append-only）；`context_window` 默认改为 128000 让 token 压缩真正生效；memory 始终开启（移除 `wiki_enabled` 开关），废弃 `memory.md` 短期记忆机制，wiki 目录改名 `memory/` 并自动迁移旧数据；摘要改固定栏目，状态行移出历史；`recall` 合并 memory 知识与 SQLite FTS5 会话历史命中。bot-cli 命令名暂保留 `wiki-*`，配置名暂保留 `wiki_*`。设计记录见 docs/ 下三份方案。
 

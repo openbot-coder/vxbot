@@ -162,7 +162,7 @@ def test_build_instructions_memory_clause(tmp_path):
     p = build_instructions("bash")
     for name in ("remember", "recall", "reflex"):
         assert name in p
-    assert "index.md" in p and "300" in p and "memory" in p
+    assert "index.md" in p and "500" in p and "memory" in p
     for old in ("wiki_ingest", "wiki_query", "wiki_lint", "wiki_graph"):
         assert old not in p
 
@@ -182,7 +182,7 @@ def test_memory_tool_registration(tmp_path):
     }
     cfg = make_cfg(tmp_path)
     agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))
-    assert set(agent._function_toolset.tools) == base | {"remember", "recall", "reflex"}
+    assert set(agent._function_toolset.tools) == base | {"remember", "recall", "reflex", "use_skill"}
     # wiki_dir 显式路径分支
     custom = tmp_path / "custom-wiki"
     cfg_custom = _wiki_cfg(tmp_path, wiki_dir=str(custom), wiki_stale_days=0)
@@ -269,7 +269,7 @@ def test_run_agent_save_conflict_is_nonfatal(tmp_path, monkeypatch):
 
 
 def test_index_injector_process_history(tmp_path):
-    """每轮注入 index.md 前 300 行；内容不变不动（护缓存），变了原地替换。"""
+    """每轮注入 index.md 前 500 行；内容不变不动（护缓存），变了原地替换。"""
     from pydantic_ai.messages import ModelRequest, UserPromptPart
 
     from vxbot.agent import wiki as wiki_mod
@@ -320,9 +320,9 @@ def test_index_injector_moves_to_end(tmp_path):
 def test_remember_warns_near_index_limit(tmp_path, monkeypatch):
     from vxbot.agent import wiki as wiki_mod
 
-    monkeypatch.setattr(wiki_mod, "index_line_count", lambda bundle: 260)
+    monkeypatch.setattr(wiki_mod, "index_line_count", lambda bundle: 460)
     _out, texts = _run_tool_script("remember", {"title": "提醒测试", "content": "正文"}, tmp_path)
-    assert "index.md 已有 260 行" in texts and "read_file" in texts
+    assert "index.md 已有 460 行" in texts and "read_file" in texts
 
 
 def test_index_injector_skips_when_empty_or_disabled(tmp_path):
@@ -449,3 +449,48 @@ def test_store_append_only_after_round_trim(tmp_path):
     counts = asyncio.run(scenario())
     assert counts == sorted(counts) and counts[-1] > counts[0]  # 只增不减
     store.close()
+
+
+def test_use_skill_tool_loads_body_and_logs(tmp_path):
+    """use_skill 返回去 frontmatter 正文 + 资源路径，并写调用日志。"""
+    import json
+
+    from vxbot.agent import wiki as wiki_mod
+
+    cfg = _wiki_cfg(tmp_path)
+    root = wiki_mod.memory_root(tmp_path)
+    wiki_mod.init_bundle(root)
+    path = root / "skills" / "deploy-guide.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        wiki_mod.render_frontmatter({"type": "skill", "title": "deploy-guide", "description": "何时用：部署时"})
+        + "\n## Trigger Conditions\n\n部署时\n\n## Actions\n\n1. 跑 deploy\n",
+        encoding="utf-8",
+    )
+    (root / "skills" / "scripts").mkdir(exist_ok=True)
+    (root / "skills" / "scripts" / "deploy-guide_run.py").write_text("print(1)", encoding="utf-8")
+
+    _out, texts = _run_tool_script("use_skill", {"id": "deploy-guide"}, tmp_path, cfg=cfg)
+
+    assert "## Actions" in texts and "1. 跑 deploy" in texts
+    assert "deploy-guide_run.py" in texts
+    assert "type:" not in texts  # frontmatter 未进上下文
+
+    log_path = tmp_path / wiki_mod.SKILL_USAGE_LOG
+    assert log_path.exists()
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert records and records[-1]["skill"] == "deploy-guide" and records[-1]["ok"] is True
+
+
+def test_use_skill_tool_bad_id_logs_failure(tmp_path):
+    """不存在的 skill 返回错误提示并记录失败。"""
+    import json
+
+    from vxbot.agent import wiki as wiki_mod
+
+    cfg = _wiki_cfg(tmp_path)
+    _out, texts = _run_tool_script("use_skill", {"id": "not-exist"}, tmp_path, cfg=cfg)
+    assert "无法加载" in texts
+    log_path = tmp_path / wiki_mod.SKILL_USAGE_LOG
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert records[-1]["skill"] == "not-exist" and records[-1]["ok"] is False

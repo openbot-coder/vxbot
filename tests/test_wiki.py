@@ -582,6 +582,84 @@ def test_default_schema_mentions_rules():
 
 
 def test_lint_warns_on_oversized_index(bundle: Path):
-    (bundle / "index.md").write_text("\n".join(f"line {i}" for i in range(320)), encoding="utf-8")
+    (bundle / "index.md").write_text("\n".join(f"line {i}" for i in range(520)), encoding="utf-8")
     report = w.run_lint(bundle)
-    assert any("超过 300 行" in warn for warn in report["warns"])
+    assert any("超过 500 行" in warn for warn in report["warns"])
+
+
+# ── Skills：扁平化 skill 的读取、按需加载与调用日志 ───────────────────────
+
+
+def _write_skill(bundle: Path, name: str, *, desc="何时用：测试技能", verified=None):
+    path = bundle / "skills" / f"{name}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fm = {"type": "skill", "title": name, "description": desc}
+    if verified is not None:
+        fm["verified"] = verified
+    from pydantic_ai.messages import ModelRequest, UserPromptPart  # noqa: F401
+
+    text = w.render_frontmatter(fm) + "\n## Trigger Conditions\n\n触发场景\n\n## Actions\n\n步骤：跑脚本\n"
+    w.atomic_write(path, text)
+    return path
+
+
+def test_list_skills_and_load_skill(bundle: Path):
+    _write_skill(bundle, "deploy-guide")
+    (bundle / "skills" / "scripts").mkdir(exist_ok=True)
+    (bundle / "skills" / "scripts" / "deploy-guide_check.py").write_text("print(1)", encoding="utf-8")
+
+    assert w.list_skills(bundle) == [("deploy-guide", "何时用：测试技能")]
+    loaded = w.load_skill(bundle, "deploy-guide")
+    assert loaded is not None
+    body, resources = loaded
+    assert "## Actions" in body and "步骤：跑脚本" in body
+    assert "type:" not in body  # frontmatter 已去掉
+    assert any("deploy-guide_check.py" in r for r in resources)
+
+
+def test_load_skill_rejects_bad_id_missing_and_low_trust(bundle: Path):
+    _write_skill(bundle, "safe-skill")
+    assert w.load_skill(bundle, "../config") is None
+    assert w.load_skill(bundle, "Bad_ID") is None
+    assert w.load_skill(bundle, "not-exist") is None
+    assert w.load_skill(bundle, "safe-skill", min_trust="human-reviewed") is None
+
+
+def test_load_skill_rejects_secret(bundle: Path):
+    _write_skill(bundle, "leaky", desc="何时用：含密钥")
+    path = bundle / "skills" / "leaky.md"
+    path.write_text(path.read_text(encoding="utf-8") + "\npassword=supersecret123\n", encoding="utf-8")
+    assert w.load_skill(bundle, "leaky") is None
+
+
+def test_log_skill_usage(tmp_path: Path):
+    w.log_skill_usage(tmp_path, "deploy-guide", ok=True)
+    w.log_skill_usage(tmp_path, "missing", ok=False, reason="not_found_or_denied")
+    lines = (tmp_path / w.SKILL_USAGE_LOG).read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    first = json.loads(lines[0])
+    assert first["skill"] == "deploy-guide" and first["ok"] is True
+    assert "ts" in first
+    second = json.loads(lines[1])
+    assert second["ok"] is False and second["reason"] == "not_found_or_denied"
+
+
+def test_list_skills_no_dir(tmp_path: Path):
+    assert w.list_skills(tmp_path / "not-exist") == []
+
+
+def test_load_skill_trust_filter_with_verified(bundle: Path):
+    _write_skill(bundle, "trusted", verified=[{"by": "human:admin", "at": "2026-01-01"}])
+    # unverified 门槛放行；human-reviewed 门槛也放行（human: 前缀）
+    assert w.load_skill(bundle, "trusted", min_trust="unverified") is not None
+    assert w.load_skill(bundle, "trusted", min_trust="human-reviewed") is not None
+    # 无 verified 的 skill 在 human-reviewed 门槛被拒 -> 覆盖信任过滤 return None
+    _write_skill(bundle, "plain")
+    assert w.load_skill(bundle, "plain", min_trust="human-reviewed") is None
+
+
+def test_load_skill_rejects_non_skill_frontmatter(bundle: Path):
+    path = bundle / "skills" / "wrong-type.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w.atomic_write(path, w.render_frontmatter({"type": "fact", "title": "wrong"}) + "\n正文\n")
+    assert w.load_skill(bundle, "wrong-type") is None

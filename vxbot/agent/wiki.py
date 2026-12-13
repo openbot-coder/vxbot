@@ -15,7 +15,7 @@ import logging
 import os
 import re
 import threading
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +37,10 @@ TYPE_DIRS = {
     "user_profile": "entities",  # 用户画像归入 entities/，不单列目录
     "skill": "skills",
 }
-INDEX_INJECT_LINES = 300  # index.md 注入上下文的默认行数上限
+INDEX_INJECT_LINES = 500  # index.md 注入上下文的默认行数上限
+SKILL_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")  # kebab-case skill ID
+SKILL_RESOURCE_DIRS = ("scripts", "references", "assets")
+SKILL_USAGE_LOG = "skills-usage.jsonl"  # 相对 state_dir 的调用日志
 
 INDEX_GROUPS = (
     ("fact", "事实"),
@@ -333,6 +336,10 @@ def _default_schema() -> str:
 6. 用户说「记住」的，verified[].by 用 human: 前缀。
 7. 写完必须同步 index.md 与 log.md（由 write_page 自动完成）。
 8. 禁止把 API key/token/密码写进 memory。
+9. skill 类写成单文件 skills/<name>.md：description 写清「何时用」，
+   ## Trigger Conditions 写触发场景，## Actions 写编号步骤（可引用
+   skills/scripts/<name>_*.py、skills/references/<name>_*.md、skills/assets/<name>_* 资源）；
+   三资源目录共用，资源文件名以 <name> 前缀命名便于关联。模型用 use_skill(id) 加载全文。
 """
 
 
@@ -685,6 +692,77 @@ def format_query(bundle: Path, question: str, top_k: int = 5, min_trust: str = "
     lines = [f"命中 {len(hits)} 页："]
     lines += [f"- [[{pid}]] {title} · {desc}" for pid, title, desc in hits]
     return "\n".join(lines)
+
+
+# ── Skills：扁平化 skill 条目的读取、按需加载与调用日志 ──────────────────
+
+
+def list_skills(bundle: Path) -> list[tuple[str, str]]:
+    """列出可用 skill：(id, description)。供 recall/内部使用；广告由 rebuild_index 写进 index.md。"""
+    skills: list[tuple[str, str]] = []
+    root = Path(bundle) / "skills"
+    if not root.is_dir():
+        return skills
+    for path in sorted(root.glob("*.md")):
+        try:
+            fm = parse_frontmatter(path.read_text(encoding="utf-8"))
+        except OSError:  # pragma: no cover - 读取失败跳过
+            continue
+        if fm and normalize_type(fm.get("type")) == "skill":
+            desc = str(fm.get("description") or "").strip()
+            if desc:
+                skills.append((path.stem, desc))
+    return skills
+
+
+def _skill_resources(bundle: Path, skill_id: str, limit: int = 10) -> list[str]:
+    """收集与该 skill 相关的资源路径（文件名以 <id> 前缀或后缀匹配），最多 limit 个。"""
+    found: list[str] = []
+    for kind in SKILL_RESOURCE_DIRS:
+        root = Path(bundle) / "skills" / kind
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and (path.stem.startswith(skill_id) or skill_id in path.stem):
+                found.append(path.relative_to(bundle).as_posix())
+    return found[:limit]
+
+
+def load_skill(bundle: Path, skill_id: str, min_trust: str = "unverified") -> tuple[str, list[str]] | None:
+    """按需加载 skill：返回 (去 frontmatter 的正文, 相关资源路径)；不合法/不存在/信任不足返回 None。"""
+    if not skill_id or not SKILL_ID_RE.fullmatch(skill_id):
+        return None
+    path = Path(bundle) / "skills" / f"{skill_id}.md"  # kebab-case 校验挡住 .. 与绝对路径
+    try:
+        fm, body = split_frontmatter(path.read_text(encoding="utf-8"))
+    except OSError:  # pragma: no cover - 文件不可读
+        return None
+    if not fm or normalize_type(fm.get("type")) != "skill":
+        return None
+    if _TRUST_ORDER.index(trust_tier_of(fm)) < (_TRUST_ORDER.index(min_trust) if min_trust in _TRUST_ORDER else 0):
+        return None
+    if any(pat.search(body) for pat in SECRET_PATTERNS):
+        return None
+    return body.strip(), _skill_resources(bundle, skill_id)
+
+
+def log_skill_usage(state_dir: Path, skill_id: str, *, ok: bool, reason: str = "") -> None:
+    """把一次 use_skill 调用追加到 <state_dir>/skills-usage.jsonl（append-only，供统计分析）。"""
+    record = {
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "skill": skill_id,
+        "ok": ok,
+        "reason": reason,
+    }
+    path = Path(state_dir) / SKILL_USAGE_LOG
+    try:
+        with _WRITE_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            path.chmod(0o600)
+    except OSError as exc:  # pragma: no cover - 日志失败不影响使用
+        logger.warning(f"skill 调用日志写入失败：{type(exc).__name__}: {exc}")
 
 
 # ── 关系图（第一阶段实施） ────────────────────────────────────────────────

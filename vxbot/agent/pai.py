@@ -144,7 +144,7 @@ def make_context_processor(bundle: Path | None, max_rounds: int, min_rounds: int
 
 
 def make_index_injector(bundle: Path | None):
-    """构造 ProcessHistory 处理器：每轮把 memory/index.md 前 300 行注入历史最前。
+    """构造 ProcessHistory 处理器：每轮把 memory/index.md 前 500 行注入历史最前。
 
     注入点内容不变时返回原列表（保护 prompt cache）；内容变化时原地替换；不存在时插入。
     """
@@ -294,13 +294,14 @@ def load_workspace_instructions(workdir: Path | None) -> str:
 
 def build_instructions(shell: str, workdir: Path | None = None) -> str:
     wiki_clause = (
-        "\n\n长期记忆库（memory）：index.md 的前 300 行会在每轮自动注入上下文；"
-        "索引还有正文时，可用 read_file 读取 index.md 全文或用 recall 精确查询。可用三个专用工具：\n"
+        "\n\n长期记忆库（memory）：index.md 的前 500 行会在每轮自动注入上下文；"
+        "索引还有正文时，可用 read_file 读取 index.md 全文或用 recall 精确查询。可用四个专用工具：\n"
         "- remember（记住）：把一条可复用知识（事实/决策/教训/实体/用户画像/技能）写入 memory，"
         "并同步重建关系图；用户明确说「记住」时用 user_profile 类型。工具写入的条目一律 unverified，"
-        "人工审核需由维护者直接编辑页面 frontmatter。索引超过 300 行会提醒，请合并同类条目。\n"
+        "人工审核需由维护者直接编辑页面 frontmatter。索引超过 500 行会提醒，请合并同类条目。\n"
         "- recall（回忆）：按关键词召回 memory 知识，答案带引用路径。\n"
         "- reflex（反思）：体检记忆库（孤儿页/断链/过期/索引超长/矛盾候选）。\n"
+        "- use_skill（加载技能）：按 ID 从 index.md 的技能条目加载 memory/skills/<name>.md 全文与资源路径；判断要用某技能时用它取完整步骤，不要靠 recall 摘要猜。\n"
         "这些工具会自动同步 index.md/log.md/graph.json，不要自己手写索引；不要把密钥/token 写进 memory。\n"
     )
     bash_clause = (
@@ -309,7 +310,7 @@ def build_instructions(shell: str, workdir: Path | None = None) -> str:
         "联网用 web_search/web_fetch；并行子任务用 subagent（子代理无 subagent，防递归）。"
         "工具参数见各自定义，保持输出精简。\n"
     )
-    bash_clause += "memory 专用工具：remember / recall / reflex（见下）。\n"
+    bash_clause += "memory 专用工具：remember / recall / reflex（见下）；技能索引起后用 use_skill(id) 加载技能全文。\n"
     workspace_clause = load_workspace_instructions(workdir)
     return f"""你是一个编码 Agent。
 框架负责调度模型与工具：执行你调用的工具并把输出作为工具结果回传，自动注入长期记忆索引（memory/index.md）与工作区指令（如存在 AGENTS.md），上下文接近上限时自动裁剪。你负责拆解任务、选择工具、判断何时完成。
@@ -345,7 +346,7 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
         instructions=build_instructions(shell, getattr(cfg, "workdir", None)),
         deps_type=AgentDeps,
         # CompactionThreshold 只负责按上下文占比喊裁剪，算法在 VxHarness.compact_history
-        # ProcessHistory 负责每轮注入 memory/index.md 前 300 行（内容不变则不动，保护缓存）
+        # ProcessHistory 负责每轮注入 memory/index.md 前 500 行（内容不变则不动，保护缓存）
         capabilities=capabilities,
         # 空回复/截断 nudge 走 ModelRetry：预算放开到步数上限，真正的上限由
         # UsageLimits(request_limit) 与 VxHarness 的空回复计数负责
@@ -530,10 +531,10 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
             f"({s['inferred_edges']} inferred), {s['orphans']} orphans"
         ]
         count = wiki_mod.index_line_count(bundle)
-        if count >= 250:
+        if count >= 450:
             lines.append(
-                f"提示：index.md 已有 {count} 行（目标 ≤300），请合并同类条目或缩短描述；"
-                "注入上下文时只取前 300 行，正文可用 read_file 读取。"
+                f"提示：index.md 已有 {count} 行（目标 ≤500），请合并同类条目或缩短描述；"
+                "注入上下文时只取前 500 行，正文可用 read_file 读取。"
             )
         return "\n".join(lines)
 
@@ -571,6 +572,26 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
             f"lint: {len(report['errors'])} error(s), {len(report['warns'])} warn(s), "
             f"{report['summary']['total_pages']} pages"
         )
+        return "\n".join(lines)
+
+    @agent.tool
+    async def use_skill(ctx: RunContext[AgentDeps], id: str) -> str:
+        """按 ID 加载一个技能：返回 SKILL 主文档全文与相关资源路径；id 来自 index.md 的技能条目。"""
+        bundle = await asyncio.to_thread(_wiki_bundle, ctx.deps.cfg)
+        min_trust = str(getattr(ctx.deps.cfg, "wiki_min_trust", "unverified") or "unverified")
+        loaded = await asyncio.to_thread(wiki_mod.load_skill, bundle, id, min_trust)
+
+        state_dir = Path(getattr(ctx.deps.cfg, "state_dir", ".") or ".")
+        if loaded is None:
+            await asyncio.to_thread(wiki_mod.log_skill_usage, state_dir, id, ok=False, reason="not_found_or_denied")
+            return f"技能 {id!r} 不存在、信任级别不足或含敏感信息，无法加载。"
+
+        body, resources = loaded
+        await asyncio.to_thread(wiki_mod.log_skill_usage, state_dir, id, ok=True)
+        lines = [body]
+        if resources:
+            lines += ["", "相关资源（按需用 read_file 读取）："]
+            lines += [f"- {res}" for res in resources]
         return "\n".join(lines)
 
     return agent
