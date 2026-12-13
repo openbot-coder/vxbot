@@ -1,0 +1,41 @@
+name: Mirror from Gitea
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout GitHub mirror
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch all branches and tags from Gitea
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          git remote add gitea "https://openbot:${GITEA_TOKEN}@git.vxquant.com/vxquant/vxbot.git"
+          git fetch --prune --tags gitea '+refs/heads/*:refs/remotes/gitea/*'
+          git fetch --prune --tags gitea
+
+      - name: Map Gitea refs to local branches
+        run: |
+          git for-each-ref --format='%(refname)' refs/remotes/gitea/ | while read -r ref; do
+            case "$ref" in
+              refs/remotes/gitea/HEAD) continue ;;
+            esac
+            branch=${ref#refs/remotes/gitea/}
+            git update-ref "refs/heads/$branch" "$ref"
+          done
+
+      - name: Force push branches and tags to GitHub
+        run: |
+          git push --force origin 'refs/heads/*:refs/heads/*'
+          git push --force origin --tags
