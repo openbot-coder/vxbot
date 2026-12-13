@@ -179,6 +179,8 @@ def test_memory_tool_registration(tmp_path):
         "web_fetch",
         "subagent",
         "bash",
+        "ask_user_question",
+        "send_user_file",
     }
     cfg = make_cfg(tmp_path)
     agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))

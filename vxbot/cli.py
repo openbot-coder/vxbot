@@ -53,8 +53,9 @@ async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
     if not (cfg.wecom_bot_id and cfg.wecom_secret):
         raise SystemExit("未配置 wecom.bot_id / wecom.secret，无法启动企业微信长连接")
     bus = MessageBus()
-    TaskRunner(cfg, bus)  # 构造即注册 im.message 处理器
     bridge = WeComBridge(cfg, bus)
+    # 构造即注册 im.message 处理器；im_factory 让 Agent 工具能向本会话提问/发文件
+    TaskRunner(cfg, bus, im_factory=bridge.channel_for)
     await supervise("WeCom 长连接", bridge.run)
 
 

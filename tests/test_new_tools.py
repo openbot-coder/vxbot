@@ -193,3 +193,64 @@ def test_subagent_failure(tmp_path, monkeypatch):
     result = asyncio.run(agent.run("任务", deps=AgentDeps(cfg=cfg)))
     texts = "\n".join(str(getattr(p, "content", "")) for m in result.all_messages() for p in getattr(m, "parts", []))
     assert "子代理失败" in texts
+
+
+class _FakeChannel:
+    """记录 ask/send_file 调用的假 IM 通道。"""
+
+    def __init__(self, answer="42"):
+        self.answer = answer
+        self.asked = []
+        self.sent = []
+
+    async def ask(self, question, options=None, timeout=300.0):
+        self.asked.append((question, options, timeout))
+        return self.answer
+
+    async def send_file(self, data, filename, kind="file"):
+        self.sent.append((data, filename, kind))
+        return f"已发送 {filename}（{len(data)} 字节）"
+
+
+def test_ask_user_question_via_agent(tmp_path):
+    channel = _FakeChannel(answer="42")
+    deps = AgentDeps(cfg=make_cfg(tmp_path), im=channel)
+    out, texts = run_tool(
+        "ask_user_question",
+        {"question": "选哪个方案？", "options": ["方案A", "方案B"], "timeout": 60},
+        tmp_path,
+        deps=deps,
+    )
+    assert out == "完成" and "42" in texts
+    question, options, timeout = channel.asked[0]
+    assert question == "选哪个方案？" and options == ["方案A", "方案B"] and timeout == 60
+
+
+def test_ask_user_question_without_channel(tmp_path):
+    out, texts = run_tool("ask_user_question", {"question": "在吗？"}, tmp_path)
+    assert out == "完成" and "不支持与用户交互" in texts
+
+
+def test_send_user_file_via_agent(tmp_path):
+    (tmp_path / "report.md").write_text("# 报告\n", encoding="utf-8")
+    channel = _FakeChannel()
+    deps = AgentDeps(cfg=make_cfg(tmp_path), im=channel)
+    out, texts = run_tool("send_user_file", {"path": "report.md"}, tmp_path, deps=deps)
+    assert out == "完成" and "已发送 report.md" in texts
+    assert channel.sent == [("# 报告\n".encode(), "report.md", "file")]
+
+    (tmp_path / "chart.png").write_bytes(b"PNG")
+    out, texts = run_tool("send_user_file", {"path": "chart.png"}, tmp_path, deps=deps)
+    assert "已发送 chart.png" in texts
+    assert channel.sent[-1] == (b"PNG", "chart.png", "image")
+
+
+def test_send_user_file_errors_via_agent(tmp_path):
+    out, texts = run_tool("send_user_file", {"path": "nope.txt"}, tmp_path)
+    assert out == "完成" and "不支持与用户交互" in texts
+
+    channel = _FakeChannel()
+    deps = AgentDeps(cfg=make_cfg(tmp_path), im=channel)
+    out, texts = run_tool("send_user_file", {"path": "nope.txt"}, tmp_path, deps=deps)
+    assert out == "完成" and "文件不存在" in texts
+    assert not channel.sent

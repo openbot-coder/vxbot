@@ -37,7 +37,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
 
 from ..config import Config
-from . import basic_tools, web_tools
+from . import basic_tools, interact, web_tools
 from . import wiki as wiki_mod
 from .compaction import make_compaction_result
 from .tools import SHELL_BASH, SHELL_CMD, SHELL_POWERSHELL, resolve_shell, run_command
@@ -81,6 +81,7 @@ class AgentDeps(BaseModel):
     last_thinking: str = ""
     model: Any = None  # 子代理复用主代理模型（测试注入 FunctionModel 时尤其重要）
     store: SkipValidation[Any] = None  # 会话存储 recall 时检索 FTS 历史
+    im: Any = None  # 出站交互通道（IM 层绑定会话的 WeComChannel）；无 IM 时为 None
     allow_subagent: bool = True  # 子代理置 False，防止无限递归
 
 
@@ -308,6 +309,7 @@ def build_instructions(shell: str, workdir: Path | None = None) -> str:
         f"工具：bash 执行命令，command + description 必填。{SHELL_HINTS[shell]}"
         "文件操作优先用 ls/read_file/glob/grep/write_file/str_replace（路径相对工作目录，绝对路径也可用）；"
         "联网用 web_search/web_fetch；并行子任务用 subagent（子代理无 subagent，防递归）。"
+        "与用户交互用 ask_user_question（提问并阻塞等回答）与 send_user_file（把产出文件/图片发给用户）。"
         "工具参数见各自定义，保持输出精简。\n"
     )
     bash_clause += "memory 专用工具：remember / recall / reflex（见下）；技能索引起后用 use_skill(id) 加载技能全文。\n"
@@ -597,5 +599,96 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
             lines += ["", "相关资源（按需用 read_file 读取）："]
             lines += [f"- {res}" for res in resources]
         return "\n".join(lines)
+
+    @agent.tool
+    async def ask_user_question(
+        ctx: RunContext[AgentDeps],
+        question: str,
+        options: list[str] | None = None,
+        timeout: float = interact.ASK_TIMEOUT_DEFAULT,
+    ) -> str:
+        """向用户提问并阻塞等待回答：问题作为独立消息发给用户，收到回复后返回其内容。
+
+        仅企业微信常驻服务可用（其他环境返回错误文本）。需要用户确认方向、补充信息或
+        在多个方案间做选择时用；问题要说清背景与要确认的点。等待期间任务暂停，超时返回
+        超时说明，由你决定继续还是终止。
+
+        Args:
+            question: 要问用户的问题（一句话，含必要背景）。
+            options: 可选的候选答案列表（渲染成 1. 2. 3. 编号，用户回复序号或文字都算回答）。
+            timeout: 等待回答的秒数（5~3600，超出自动钳制；默认 300）。
+        """
+        deps = ctx.deps
+        notify_progress(
+            deps.on_progress,
+            phase="running_tool",
+            turn=deps.step,
+            input_tokens=deps.input_tokens,
+            cached_tokens=deps.cached_tokens,
+            output_tokens=deps.output_tokens,
+            description="向用户提问，等待回答",
+            command=question,
+            thinking=deps.last_thinking,
+        )
+        answer = await interact.ask(getattr(deps, "im", None), question, options, timeout)
+        notify_progress(
+            deps.on_progress,
+            phase="tool_done",
+            turn=deps.step,
+            input_tokens=deps.input_tokens,
+            cached_tokens=deps.cached_tokens,
+            output_tokens=deps.output_tokens,
+            description="收到用户回答",
+            output=answer,
+            thinking=deps.last_thinking,
+        )
+        deps.last_tool = {"description": "向用户提问", "command": question, "output": answer}
+        return answer
+
+    @agent.tool
+    async def send_user_file(
+        ctx: RunContext[AgentDeps],
+        path: str,
+        kind: str = "auto",
+        filename: str = "",
+    ) -> str:
+        """把工作目录里的文件作为文件（或图片）消息发送给当前用户，返回发送结果。
+
+        仅企业微信常驻服务可用。上限 20MB；png/jpg/jpeg/gif/webp/bmp 后缀默认按图片发送，
+        可用 kind 强制指定。产出交付物（报告、数据、图表）后用它发给用户，不要只留在磁盘上。
+
+        Args:
+            path: 文件路径（相对工作目录，绝对路径也可用）。
+            kind: "auto"（默认，按后缀判断）/"file" / "image"。
+            filename: 发给用户时显示的文件名（默认用原文件名）。
+        """
+        deps = ctx.deps
+        notify_progress(
+            deps.on_progress,
+            phase="running_tool",
+            turn=deps.step,
+            input_tokens=deps.input_tokens,
+            cached_tokens=deps.cached_tokens,
+            output_tokens=deps.output_tokens,
+            description="发送文件给用户",
+            command=path,
+            thinking=deps.last_thinking,
+        )
+        result = await interact.send_file(
+            getattr(deps, "im", None), path, Path(getattr(deps.cfg, "workdir", ".") or "."), kind, filename
+        )
+        notify_progress(
+            deps.on_progress,
+            phase="tool_done",
+            turn=deps.step,
+            input_tokens=deps.input_tokens,
+            cached_tokens=deps.cached_tokens,
+            output_tokens=deps.output_tokens,
+            description="文件发送完成",
+            output=result,
+            thinking=deps.last_thinking,
+        )
+        deps.last_tool = {"description": "发送文件给用户", "command": path, "output": result}
+        return result
 
     return agent

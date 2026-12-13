@@ -208,7 +208,7 @@ def test_task_timeout_awaits_cancel_cleanup(tmp_path, monkeypatch):
     """超时取消后要 await 收尾完成（保底落盘/清理），不能撒手不管 cancelled task。"""
     cleaned = []
 
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
         try:
             await asyncio.sleep(1)
         finally:
@@ -234,7 +234,7 @@ def test_task_timeout_awaits_cancel_cleanup(tmp_path, monkeypatch):
 def test_progress_callback_survives_worker_thread(tmp_path, monkeypatch):
     """工具进度回调从 AnyIO 工作线程发起：必须经 call_soon_threadsafe 回到事件循环上总线。"""
 
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
         def emit_from_worker_thread():
             on_progress({"phase": "running_tool", "turn": 1, "description": "跑一下", "command": "echo hi"})
             return "ok"
@@ -638,7 +638,7 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
     async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
         sent.append((stream_id, content, finish))
 
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
         if on_progress:
             on_progress({"phase": "running_tool", "turn": 1, "description": "跑长任务", "command": "sleep 100"})
         await asyncio.sleep(0.15)
@@ -667,7 +667,7 @@ def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
 
 
 def test_task_timeout_is_optional(tmp_path, monkeypatch):
-    async def slow_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+    async def slow_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
         await asyncio.sleep(0.2)
         return "跑完了"
 
@@ -691,7 +691,7 @@ def test_task_timeout_is_optional(tmp_path, monkeypatch):
 
 
 def test_runner_wraps_agent_exception(tmp_path, monkeypatch):
-    async def boom_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+    async def boom_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(runner_mod, "run_agent", boom_agent)
@@ -915,7 +915,7 @@ def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
                 raise RuntimeError("Reply ack error: errcode=40001, errmsg=invalid stream")
             sent.append((stream_id, content, finish))
 
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
         return "最终结果"
 
     monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
@@ -1385,7 +1385,7 @@ def test_media_message_downloads_and_attaches(tmp_path, monkeypatch):
 
     bridge.sdk.reply_stream = fake_reply
 
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
         captured.append((task, list(attachments or [])))
         return "看完"
 
@@ -1508,7 +1508,7 @@ def test_media_download_failure_skips_item_but_keeps_text(tmp_path, monkeypatch)
     bridge.sdk.download_file = fake_download
     bridge.sdk.reply_stream = fake_reply
 
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
         captured.append((task, list(attachments or [])))
         return "ok"
 
@@ -1572,7 +1572,7 @@ def test_second_message_in_same_chat_steers_running_task(tmp_path, monkeypatch):
     results = {}
     bus.on("agent.result", lambda payload: results.setdefault(payload.msgid, payload.text))
 
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
         deadline = time.time() + 2.0
         while time.time() < deadline:
             extra = steer.drain()
@@ -1601,7 +1601,7 @@ def test_different_chats_run_in_parallel(tmp_path, monkeypatch):
     TaskRunner(cfg, bus)
     timeline = []
 
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
         timeline.append(("start", task))
         await asyncio.sleep(0.15)
         timeline.append(("end", task))
@@ -1653,7 +1653,7 @@ def test_unconsumed_steer_promotes_to_new_task(tmp_path, monkeypatch):
     results = {}
     bus.on("agent.result", lambda payload: results.setdefault(payload.msgid, payload.text))
 
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
         if task == "任务A":
             await asyncio.sleep(0.1)  # 不消费 steer，模拟 race 窗口
             return "A完成"

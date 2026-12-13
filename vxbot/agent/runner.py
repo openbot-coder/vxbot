@@ -38,9 +38,11 @@ class TaskRunner:
     race 语义：任务收尾时仍未被消费的 steer 补充会转成新任务继续执行，消息不会丢失。
     """
 
-    def __init__(self, cfg: Config, bus: MessageBus):
+    def __init__(self, cfg: Config, bus: MessageBus, im_factory=None):
         self.cfg = cfg
         self.bus = bus
+        # im_factory(msg) → 出站交互通道（桥层绑定会话），供 ask_user_question/send_user_file 使用
+        self.im_factory = im_factory
         self.semaphore = asyncio.Semaphore(max(1, cfg.wecom_max_concurrency))
         self.chat_runs: dict[str, Steer] = {}
         bus.on(TOPIC_IM_MESSAGE, self._on_message)
@@ -66,7 +68,8 @@ class TaskRunner:
             # 否则 pyee 在工作线程里找不到 event loop
             loop.call_soon_threadsafe(self.bus.emit, TOPIC_AGENT_PROGRESS, AgentEvent(msgid=msg.msgid, event=event))
 
-        agent_task = asyncio.create_task(run_agent(msg.task, self.cfg, on_progress, msg.attachments, steer))
+        im = self.im_factory(msg) if self.im_factory is not None else None
+        agent_task = asyncio.create_task(run_agent(msg.task, self.cfg, on_progress, msg.attachments, steer, im=im))
         timeout = float(getattr(self.cfg, "wecom_task_timeout", 0) or 0) or None
         done, _ = await asyncio.wait({agent_task}, timeout=timeout)
         if not done:

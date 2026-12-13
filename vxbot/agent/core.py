@@ -113,8 +113,9 @@ async def run_agent(
     attachments: list | None = None,
     steer: Steer | None = None,
     model: Any = None,
+    im: Any = None,
 ) -> str:
-    deps = AgentDeps(cfg=cfg, on_progress=on_progress, steer=steer, model=model)
+    deps = AgentDeps(cfg=cfg, on_progress=on_progress, steer=steer, model=model, im=im)
     store = SQLiteConversationStore(Path(cfg.state_dir) / "sessions.db")
     deps.store = store
     agent = build_agent(cfg, model=model)

@@ -239,6 +239,8 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 | `web_search(query, engine, max_results)` | 联网搜索，基于 primp；默认 `bing`（cn.bing.com），失败回落 DuckDuckGo；`engine="duckduckgo"` 可只用后者 |
 | `web_fetch(url)` | primp 抓 URL 并转 Markdown；SSRF 防护（拒环回/私网/元数据）、下载字节与内容长度上限 |
 | `subagent(prompt, max_steps)` | 派发独立子任务给子代理，返回其最终答复；子代理不再注册 `subagent`，防止递归 |
+| `ask_user_question(question, options, timeout)` | 向用户提问并**阻塞等待回答**：问题作为独立消息发出（可带编号选项），返回用户回复文本；超时返回超时说明（默认 300 秒，钳制 5~3600）。仅企微常驻服务可用，`--once` 返回错误文本 |
+| `send_user_file(path, kind, filename)` | 把工作目录里的文件作为 file/image 消息**主动发给当前用户**（临时素材三步分片上传，上限 20MB）；图片后缀自动按 image，可用 `kind` 强制指定。仅企微常驻服务可用 |
 
 文件路径相对工作目录解析（与 `bash` 一致），绝对路径照常可用；所有工具结果均按 `agent.output_limit` 截断。联网工具支持代理与超时等配置（见下表）。
 
@@ -264,7 +266,7 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 ### 多媒体消息（入站已支持，出站开发中）
 
-用户发送的图片/文件会被下载（含 aeskey 解密）并落盘到 `.vxbot/media/`：**图片以视觉内容（base64 `image_url`）直接传给模型**，文件以路径 + 元信息进上下文，图文混排（mixed）会拆开处理；单个媒体超过 20MB、下载失败或文件名含路径穿越时安全降级（跳过该条 / 只保留文件名）。Agent 主动发送图片/文件的工具在开发中（见 [GitHub #1](https://github.com/openbot-coder/vxbot/issues/1)）。
+用户发送的图片/文件会被下载（含 aeskey 解密）并落盘到 `.vxbot/media/`：**图片以视觉内容（base64 `image_url`）直接传给模型**，文件以路径 + 元信息进上下文，图文混排（mixed）会拆开处理；单个媒体超过 20MB、下载失败或文件名含路径穿越时安全降级（跳过该条 / 只保留文件名）。Agent 侧通过 `send_user_file` 主动向用户发送文件/图片（临时素材分片上传后以 `aibot_send_msg` 主动推送），通过 `ask_user_question` 向用户提问并等待回答（提问在桥层 `QuestionBoard` 按会话/用户配对，回答直接投喂工具、不进任务调度）。两个工具仅在企微常驻服务下可用。
 
 ## Agent 会话与上下文管理
 
@@ -387,6 +389,8 @@ docker run -d --name vxbot --restart unless-stopped \
 9. 配置文件、会话库、日志与工具输出已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。
 
 ## 当前状态
+
+v0.6.4：新增 `ask_user_question`（向用户提问并阻塞等待回答，桥层 `QuestionBoard` 按会话/用户配对，回答直接投喂工具、不进任务调度）与 `send_user_file`（文件/图片经临时素材三步分片上传后主动推送，上限 20MB）两个出站工具，关闭「Agent 主动发送多媒体」缺口（GitHub #1）；SDK 1.0.2 无 `upload_media`，按长连接协议自实现 `aibot_upload_media_init/chunk/finish` 上传（`vxbot/im/wecom/outbound.py`）；工具经 `AgentDeps.im`（企微桥 `channel_for(msg)` 按会话绑定）获得出站通道，`--once` 无 IM 时返回错误文本。
 
 v0.6.3：修复 issue #9——`atomic_write` 临时文件名改用 uuid 唯一化、`finally` 只清理自己创建的 tmp，消除同进程并发写 log.md 时 tmp 竞态导致的 `FileNotFoundError`；`remember` 落盘失败降级为提示，不再终止 LLM 主调用。
 

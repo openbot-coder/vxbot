@@ -15,7 +15,9 @@ from aibot import WSClient, WSClientOptions, generate_req_id
 from ...bus import TOPIC_AGENT_PROGRESS, TOPIC_AGENT_RESULT, TOPIC_IM_MESSAGE, MessageBus
 from ...config import Config
 from ...util import as_dict, as_list, clip, redact_secrets, sdk_logger
-from ..base import IMAdapter, InboundMessage, MediaRef
+from ..base import IMAdapter, InboundMessage, MediaRef, QuestionBoard, format_answer
+from . import outbound
+from .outbound import WeComChannel
 from .token import WeComTokenManager
 
 logger = logging.getLogger(__name__)
@@ -194,6 +196,7 @@ class WeComBridge(IMAdapter):
         super().__init__(bus or MessageBus())
         self.cfg = cfg
         self.sessions: dict[str, StreamSession] = {}
+        self.questions = QuestionBoard()  # ask_user_question 的提问/回答配对
         self.bus.on(TOPIC_AGENT_PROGRESS, self._on_agent_progress)
         self.bus.on(TOPIC_AGENT_RESULT, self._on_agent_result)
         self.sdk = WSClient(
@@ -296,6 +299,30 @@ class WeComBridge(IMAdapter):
             self.sdk.reply_stream(frame, stream_id, content, finish=finish),
             timeout=self.SEND_TIMEOUT,
         )
+
+    async def _send_proactive(self, chatid: str, body: dict) -> bool:
+        """主动推送消息（aibot_send_msg）：提问与文件发送用，不占用回调回复窗口。"""
+        try:
+            await asyncio.wait_for(self.sdk.send_message(chatid, body), timeout=self.SEND_TIMEOUT)
+            self._send_failures = 0
+            return True
+        except Exception as exc:
+            logger.warning(f"WeCom 主动发送失败：{type(exc).__name__}: {exc}")
+            self._note_send_failure()
+            return False
+
+    def _frame_send(self):
+        """素材上传帧发送器：SDK 1.0.2 无公开 upload_media，走底层连接 send_reply 自实现三步协议。"""
+        ws_send = self.sdk._ws_manager.send_reply
+
+        async def send(req_id: str, body: dict, cmd: str):
+            return await asyncio.wait_for(ws_send(req_id, body, cmd), timeout=self.SEND_TIMEOUT)
+
+        return send
+
+    async def _upload_media(self, data: bytes, kind: str, filename: str) -> str:
+        """上传临时素材并返回 media_id（outbound.upload_media 的桥层入口）。"""
+        return await outbound.upload_media(self._frame_send(), data, type=kind, filename=filename)
 
     async def _recover_connection(self) -> None:
         """连续发送无响应时重建长连接，修掉半开连接导致的永久静默。"""
@@ -477,6 +504,23 @@ class WeComBridge(IMAdapter):
             lines.append(f"{index}. [{label}] {ref.path}（{ref.mime}，{ref.size} 字节）")
         return head + "\n" + "\n".join(lines)
 
+    def channel_for(self, msg) -> WeComChannel:
+        """为一条入站消息绑定出站能力（Agent 工具经 deps.im 使用）。
+
+        主动发送寻址：单聊用 userid，群聊用 chatid（msg.chat 合成型 "single:xxx" 除外）。
+        """
+        chat = str(getattr(msg, "chat", "") or "")
+        user = str(getattr(msg, "user", "") or "")
+        chattype = str(getattr(msg, "chattype", "") or "single")
+        return WeComChannel(
+            questions=self.questions,
+            send_message=self._send_proactive,
+            upload=self._upload_media,
+            chat=chat,
+            user=user,
+            chatid=user if chattype == "single" else chat,
+        )
+
     async def _on_message(self, frame) -> None:
         try:
             body = as_dict(frame.get("body"))
@@ -504,6 +548,11 @@ class WeComBridge(IMAdapter):
                 logger.warning(f"WeCom 拒绝未授权用户：user={user}, msgid={msgid}")
                 await self._reply(frame, "抱歉，您没有使用该机器人的权限。", session.stream_id, True)
                 return
+            # 提问的回答：直接投喂等待中的 ask_user_question，不再进任务/steer 调度
+            if self.questions.offer(chat, user, format_answer(text, attachments)):
+                logger.info(f"WeCom 消息已作为提问回答消费：chat={chat}, user={user}, msgid={msgid}")
+                await self._reply(frame, "✓ 已收到回答，正在继续…", session.stream_id, True)
+                return
             task = self._build_task(chattype, chat, user, text, attachments)
             if not await self._reply(
                 frame, "已收到任务，正在执行…", session.stream_id
@@ -514,7 +563,9 @@ class WeComBridge(IMAdapter):
             session.watcher = asyncio.create_task(self._watch_session(session))
             self.bus.emit(
                 TOPIC_IM_MESSAGE,
-                InboundMessage(chat=chat, user=user, text=text, task=task, msgid=key, attachments=attachments),
+                InboundMessage(
+                    chat=chat, user=user, text=text, task=task, msgid=key, attachments=attachments, chattype=chattype
+                ),
             )
         except asyncio.CancelledError:  # pragma: no cover - 取消透传
             raise
