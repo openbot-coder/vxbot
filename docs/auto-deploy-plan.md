@@ -1,6 +1,6 @@
 # 方案：Release 后自动部署到 qbot@100.88.77.77
 
-> 状态：**待审批**，审批通过后才动手。2026-12-14
+> 状态：**已实施**（2026-12-13）。实际落地按 P2 变体：目标机 cron 每 5 分钟轮询 Gitea Release API（token 存 `/home/qbot/.gitea-token`），发现新 tag 即部署到 `/home/qbot/vxbot`、`uv tool install --reinstall . -e`（清华镜像）、supervisor 重启，失败自动回滚；首次 v0.6.3 与 v0.6.4 均部署成功。原方案讨论保留如下。
 
 ## 1. 目标
 
