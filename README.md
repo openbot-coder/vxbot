@@ -106,7 +106,7 @@ uv run vxbot init
 | `vxbot [--workspace DIR] --once "任务"` | 一次性执行任务 |
 | `vxbot serve` | 常驻服务的兼容别名（0.3.0 起可省略，等价于不带子命令的 `vxbot`） |
 | `vxbot --help` | 帮助 |
-| `bot-cli session-search <query> [--session ID] [--limit N]` | 全文检索会话内容；`--session` 同时接受 conversation_id 或 task scope |
+| `bot-cli session-search <query> [--session ID] [--limit N]` | 全文检索会话内容；`--session` 同时接受 conversation_id 或会话 scope（chat / task 哈希） |
 | `bot-cli session-list [--limit N]` | 列出最近会话 |
 | `bot-cli wiki-init` | 初始化 LLM Memory 记忆库目录（`<state_dir>/memory/`；命令名暂保留 wiki-*） |
 | `bot-cli wiki-ingest <file> [--type TYPE]` | 从文件沉淀一条知识（类型：`fact`/`decision`/`lesson`/`entity`/`user_profile`/`skill`） |
@@ -288,7 +288,7 @@ Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：工具用类型
 构造步骤（代码路径）：
 
 1. **system prompt**：`pai.py:build_instructions()` 拼装；`load_workspace_instructions()` 读 `<workdir>/AGENTS.md`（严格大写、整文件、无上限）嵌在末尾。静态，只在改代码/换 workspace 时变。
-2. **加载会话**：`core.py:run_agent` → `session.py:load_latest()`，按 `scope = task_key(task)` 取 `.vxbot/sessions.db` 里最近一次会话的完整 conversation。历史 append-only，只增不减。
+2. **加载会话**：`core.py:run_agent` → `session.py:load_latest()`，按 `scope` 取 `.vxbot/sessions.db` 里最近一次会话的完整 conversation：**IM 会话按 `msg.chat` 续接**（追问自动带上一轮上下文，即短期记忆），`--once` 一次性任务按任务文本哈希 `task_key(task)`。历史 append-only，只增不减。
 3. **每轮请求前的三层加工**（capabilities）：
    - `CompactionThreshold`（占上下文窗 85%，窗口默认 128000）触发 `compact_messages`：保头尾、固定栏目摘要（目标/已完成/待办/关键决策/文件路径），切口只落 user turn 边界，绝不拆散工具调用与结果；超窗时框架自动压缩重试
    - `ProcessHistory`（`make_context_processor`）：**先轮次截断**（历史 > `MAX_IMPORT_ROUNDS`=100 轮 → 保留头部原始任务 + 最近 `MIN_KEEP_ROUNDS`=50 轮 + 中间省略提示），**再注入 `memory/index.md` 前 500 行**（追加到末尾，内容未变则不动以护缓存）
@@ -308,7 +308,7 @@ Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：工具用类型
 
 ### 其它语义
 
-- **会话（append-only）**：每个任务按文本哈希对应 `scope`，消息日志存 `.vxbot/sessions.db`（`conversations` + `entries` + FTS5），存储只增不改；同任务复跑自动续上下文；失败路径（含步数上限）保底落盘可续。
+- **会话（append-only）**：IM 会话按 `chat` 对应 `scope`（同一企微会话的追问续接上一轮历史——短期记忆；`--once` 一次性任务按任务文本哈希），消息日志存 `.vxbot/sessions.db`（`conversations` + `entries` + FTS5），存储只增不改；失败路径（含步数上限）保底落盘可续。
 - **日志**：标准 `logging` 直调，落盘 `<state_dir>/logs/vxbot.log`（10MB×5 轮转）并镜像 stderr；级别 `agent.log_level` / `AGENT_LOG_LEVEL` / `--log-level`（默认 `INFO`）。企微 SDK 日志接入同一管道，压掉回执/队列等 DEBUG 噪音。
 - **steer**：同会话后续消息在工具间隙并入当前对话（`enqueue`），已并入的随主任务收口，收尾 race 窗口里未消费的转成新任务，不丢消息。
 - **nudge**：空回复（连续 3 次以诊断结束）与输出截断以 retry feedback 提示模型重试。
@@ -389,6 +389,8 @@ docker run -d --name vxbot --restart unless-stopped \
 9. 配置文件、会话库、日志与工具输出已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。
 
 ## 当前状态
+
+v0.6.5：修复追问丢上下文——会话 scope 由「任务文本哈希」改为「IM 会话 chat」（`run_agent` 新增 `scope` 参数，TaskRunner 传 `msg.chat`），同一企微会话的追问自动续接上一轮历史（短期记忆）；`--once` 一次性任务仍按任务文本哈希。不同 chat 互不污染。
 
 v0.6.4：新增 `ask_user_question`（向用户提问并阻塞等待回答，桥层 `QuestionBoard` 按会话/用户配对，回答直接投喂工具、不进任务调度）与 `send_user_file`（文件/图片经临时素材三步分片上传后主动推送，上限 20MB）两个出站工具，关闭「Agent 主动发送多媒体」缺口（GitHub #1）；SDK 1.0.2 无 `upload_media`，按长连接协议自实现 `aibot_upload_media_init/chunk/finish` 上传（`vxbot/im/wecom/outbound.py`）；工具经 `AgentDeps.im`（企微桥 `channel_for(msg)` 按会话绑定）获得出站通道，`--once` 无 IM 时返回错误文本。
 

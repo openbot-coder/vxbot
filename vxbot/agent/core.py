@@ -114,12 +114,14 @@ async def run_agent(
     steer: Steer | None = None,
     model: Any = None,
     im: Any = None,
+    scope: str | None = None,
 ) -> str:
     deps = AgentDeps(cfg=cfg, on_progress=on_progress, steer=steer, model=model, im=im)
     store = SQLiteConversationStore(Path(cfg.state_dir) / "sessions.db")
     deps.store = store
     agent = build_agent(cfg, model=model)
-    scope = task_key(task)
+    # 会话 scope：调用方给定（IM 按 chat 续接，追问带上文）；缺省按任务文本哈希（--once 一次性任务）
+    scope = scope or task_key(task)
     try:
         conversation = await load_latest(store, scope)
 

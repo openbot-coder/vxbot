@@ -69,7 +69,10 @@ class TaskRunner:
             loop.call_soon_threadsafe(self.bus.emit, TOPIC_AGENT_PROGRESS, AgentEvent(msgid=msg.msgid, event=event))
 
         im = self.im_factory(msg) if self.im_factory is not None else None
-        agent_task = asyncio.create_task(run_agent(msg.task, self.cfg, on_progress, msg.attachments, steer, im=im))
+        # scope=msg.chat：同一企微会话的追问续接同一份历史（短期记忆），而不是按任务文本新开会话
+        agent_task = asyncio.create_task(
+            run_agent(msg.task, self.cfg, on_progress, msg.attachments, steer, im=im, scope=msg.chat)
+        )
         timeout = float(getattr(self.cfg, "wecom_task_timeout", 0) or 0) or None
         done, _ = await asyncio.wait({agent_task}, timeout=timeout)
         if not done:

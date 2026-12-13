@@ -551,7 +551,7 @@ def test_runner_injects_im_channel(tmp_path, monkeypatch):
 
     captured = {}
 
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
         captured["im"] = im
         return "ok"
 
@@ -577,7 +577,7 @@ def test_runner_without_factory_passes_none(tmp_path, monkeypatch):
 
     captured = {"im": "unset"}
 
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None):
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
         captured["im"] = im
         return "ok"
 
@@ -595,6 +595,32 @@ def test_runner_without_factory_passes_none(tmp_path, monkeypatch):
 
     asyncio.run(scenario())
     assert captured["im"] is None
+
+
+def test_runner_passes_chat_scope(tmp_path, monkeypatch):
+    """run_agent 的 scope 应是 msg.chat：同会话追问续接同一份历史（短期记忆）。"""
+    from vxbot.agent import runner as runner_mod
+
+    captured = {}
+
+    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
+        captured["scope"] = scope
+        return "ok"
+
+    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
+
+    async def scenario():
+        cfg = make_cfg(tmp_path)
+        bus = MessageBus()
+        TaskRunner(cfg, bus)
+        bus.emit(
+            TOPIC_IM_MESSAGE,
+            InboundMessage(chat="single:u1", user="u1", text="追问", task="t", msgid="m"),
+        )
+        await bus.drain()
+
+    asyncio.run(scenario())
+    assert captured["scope"] == "single:u1"
 
 
 def test_run_agent_threads_im_into_deps(tmp_path):
