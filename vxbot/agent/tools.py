@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 from ..config import Config
-from ..util import truncate
+from ..util import redact_secrets, truncate
 
 SHELL_BASH = "bash"
 SHELL_CMD = "cmd"
@@ -59,4 +59,5 @@ def run_command(command: str, cfg: Config, full_path: Path | None = None) -> str
     output = (result.stdout or "") + (result.stderr or "")
     if result.returncode:  # pragma: no cover - 非零退出码展示
         output += f"\n[exit code {result.returncode}]"
-    return truncate(output, cfg.output_limit, full_path)
+    # 脱敏后再截断：tool result 回模型与落盘文件都不保留明文密钥
+    return truncate(redact_secrets(output), cfg.output_limit, full_path)

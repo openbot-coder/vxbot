@@ -110,6 +110,8 @@ PROGRESS_PHASES = {
     "empty_retry": "模型空回复，提示重试",
     "truncated_retry": "输出被截断，提示继续",
     "steered": "收到补充消息，已并入当前任务",
+    "compacting": "正在压缩上下文",
+    "compacted": "上下文压缩完成",
 }
 
 
@@ -128,10 +130,12 @@ def format_progress(event: dict[str, Any], started: float) -> str:
         f"缓存 {cached_tokens / 10_000:.2f} 万，"
         f"输出 {output_tokens / 10_000:.2f} 万"
     )
+    fraction = event.get("context_fraction")
+    context_note = f"，context: {float(fraction) * 100:.0f}%" if fraction is not None else ""
     head = (
-        f"仍在执行中（第 {turn} 步，已 {minutes:.1f} 分钟，{usage}）"
+        f"仍在执行中（第 {turn} 步，已 {minutes:.1f} 分钟，{usage}{context_note}）"
         if turn
-        else f"仍在执行中（已 {minutes:.1f} 分钟，{usage}）"
+        else f"仍在执行中（已 {minutes:.1f} 分钟，{usage}{context_note}）"
     )
     description = clip(redact_secrets(str(event.get("description") or "")), 80)
     command = clip(redact_secrets(str(event.get("command") or "")).replace("`", "'"), 120)
@@ -381,14 +385,21 @@ class WeComBridge(IMAdapter):
         logger.debug(f"[harness] WeCom stream 已切换第 {session.switches} 次，继续推送进度")
         return True
 
-    def _progress(self, session: StreamSession, text: str) -> None:
-        """非阻塞进度刷新：上一条未回执时只留最新文案，回执后立刻补发，不丢更新。"""
+    def _progress(self, session: StreamSession, text: str, bypass: bool = False) -> None:
+        """非阻塞进度刷新：上一条未回执时只留最新文案，回执后立刻补发，不丢更新。
+
+        bypass=True 的关键事件（压缩开始/完成）绕过节流，立即发送，避免被吞。
+        """
         session.pending_progress = wecom_truncate(text)
+        if bypass:
+            session.last_progress_at = 0.0  # 重置节流窗口，保证下一次发送不被 5s 间隔拦截
         task = session.progress_task
         if task is not None and not task.done():
             logger.debug("[harness] WeCom 进度已合并（上一条回执未完成）")
             return
-        if self._now() - session.last_progress_at < self.PROGRESS_MIN_INTERVAL:  # pragma: no cover - 节流
+        if (
+            not bypass and self._now() - session.last_progress_at < self.PROGRESS_MIN_INTERVAL
+        ):  # pragma: no cover - 节流
             return
         self._start_progress_send(session)
 
@@ -431,7 +442,12 @@ class WeComBridge(IMAdapter):
         session = self.sessions.get(payload.msgid)
         if session is None:  # pragma: no cover - 会话已结束
             return
-        self._progress(session, format_progress(payload.event or {}, session.started))
+        event = payload.event or {}
+        self._progress(
+            session,
+            format_progress(event, session.started),
+            bypass=bool(event.get("bypass")),
+        )
 
     async def _on_agent_result(self, payload) -> None:
         session = self.sessions.pop(payload.msgid, None)
@@ -441,10 +457,11 @@ class WeComBridge(IMAdapter):
             session.watcher.cancel()
         await self._drain_progress(session)
         await self._rotate_if_due(session)
-        if not await self._reply(session.frame, payload.text, session.stream_id, True, retry=3):
+        text = redact_secrets(payload.text or "")
+        if not await self._reply(session.frame, text, session.stream_id, True, retry=3):
             # 旧 stream 可能已被服务端作废：换一个新 id 再发一次，保证结果至少落在一个气泡里
             session.stream_id = generate_req_id("stream")  # pragma: no cover - 换新 stream 兜底
-            if not await self._reply(session.frame, payload.text, session.stream_id, True, retry=1):
+            if not await self._reply(session.frame, text, session.stream_id, True, retry=1):
                 logger.error(
                     "WeCom 最终结果发送失败（换新 stream 后仍未送达），用户可能只看到执行中提示"
                 )  # pragma: no cover

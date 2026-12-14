@@ -37,9 +37,8 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
 
 from ..config import Config
-from . import basic_tools, interact, web_tools
+from . import basic_tools, compaction, interact, web_tools, worklog
 from . import wiki as wiki_mod
-from .compaction import make_compaction_result
 from .tools import SHELL_BASH, SHELL_CMD, SHELL_POWERSHELL, resolve_shell, run_command
 
 logger = logging.getLogger(__name__)
@@ -82,6 +81,7 @@ class AgentDeps(BaseModel):
     model: Any = None  # 子代理复用主代理模型（测试注入 FunctionModel 时尤其重要）
     store: SkipValidation[Any] = None  # 会话存储 recall 时检索 FTS 历史
     im: Any = None  # 出站交互通道（IM 层绑定会话的 WeComChannel）；无 IM 时为 None
+    scope: str = ""  # 当前会话 scope，recall 默认只搜本会话
     allow_subagent: bool = True  # 子代理置 False，防止无限递归
 
 
@@ -177,6 +177,18 @@ def notify_progress(callback, **event: Any) -> None:
         logger.warning(f"进度回调异常：{type(exc).__name__}: {exc}")
 
 
+def _context_fraction(ctx: RunContext[AgentDeps], deps: AgentDeps) -> float | None:
+    """上下文占用率：优先框架按 token 的精确值，首次响应前用字符估算回退。"""
+    used = ctx.context_window_used
+    if used is not None:
+        return round(float(used), 4)
+    window = int(getattr(deps.cfg, "context_window", 0) or 0)
+    if window <= 0:
+        return None
+    chars = sum(len(str(m)) for m in ctx.messages)
+    return round(min(1.0, chars * 4 / window), 4)  # 每字符≈4token 粗估
+
+
 class VxHarness(AbstractCapability[Any]):
     """v0.4 循环语义的框架挂点：steer 注入、空回复/截断 nudge、进度与计费。
 
@@ -203,6 +215,7 @@ class VxHarness(AbstractCapability[Any]):
             cached_tokens=deps.cached_tokens,
             output_tokens=deps.output_tokens,
             thinking=deps.last_thinking,
+            context_fraction=_context_fraction(ctx, deps),
             **deps.last_tool,
         )
         return request_context
@@ -250,9 +263,23 @@ class VxHarness(AbstractCapability[Any]):
         return response
 
     async def compact_history(self, ctx: RunContext[AgentDeps], request: CompactionRequest) -> CompactionResult | None:
-        """自写裁剪：保头尾 + CompactionPart 摘要（CompactionThreshold 触发后由框架调用）。"""
+        """自写裁剪：保头尾 + 主模型事实摘要（阈值触发，只改视图、不动尾部）。"""
         limit = max(4000, ctx.deps.cfg.output_limit * 3)
-        return make_compaction_result(request, limit)
+        notify_progress(ctx.deps.on_progress, phase="compacting", turn=ctx.deps.step, bypass=True)
+        # 找出将被省略的消息，用主模型抽事实；失败回退固定模板
+        kept, _ = compaction.compact_messages(request.messages, limit)
+        kept_ids = {id(m) for m in kept}
+        omitted = [m for m in request.messages if id(m) not in kept_ids]
+        summary = await compaction.summarize_omitted(ctx.agent, omitted)
+        result = compaction.make_compaction_result(request, limit, omitted_text=summary)
+        notify_progress(
+            ctx.deps.on_progress,
+            phase="compacted",
+            turn=ctx.deps.step,
+            omitted=len(omitted),
+            bypass=True,
+        )
+        return result
 
 
 def build_model(cfg: Config):
@@ -281,6 +308,9 @@ def load_workspace_instructions(workdir: Path | None) -> str:
         return ""
     path = Path(workdir) / "AGENTS.md"
     try:
+        # Windows 文件系统大小写不敏感：显式核对条目名，避免误读 agents.md
+        if not any(p.name == "AGENTS.md" for p in Path(workdir).iterdir() if p.is_file()):
+            return ""
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return ""
@@ -300,7 +330,8 @@ def build_instructions(shell: str, workdir: Path | None = None) -> str:
         "- remember（记住）：把一条可复用知识（事实/决策/教训/实体/用户画像/技能）写入 memory，"
         "并同步重建关系图；用户明确说「记住」时用 user_profile 类型。工具写入的条目一律 unverified，"
         "人工审核需由维护者直接编辑页面 frontmatter。索引超过 500 行会提醒，请合并同类条目。\n"
-        "- recall（回忆）：按关键词召回 memory 知识，答案带引用路径。\n"
+        "- recall（回忆）：按关键词召回 memory 知识与会话历史（FTS5）。默认只搜当前会话；"
+        "需要跨会话时传 all_sessions=True 或指定 scope。结果标注来源会话。\n"
         "- reflex（反思）：体检记忆库（孤儿页/断链/过期/索引超长/矛盾候选）。\n"
         "- use_skill（加载技能）：按 ID 从 index.md 的技能条目加载 memory/skills/<name>.md 全文与资源路径；判断要用某技能时用它取完整步骤，不要靠 recall 摘要猜。\n"
         "这些工具会自动同步 index.md/log.md/graph.json，不要自己手写索引；不要把密钥/token 写进 memory。\n"
@@ -310,6 +341,8 @@ def build_instructions(shell: str, workdir: Path | None = None) -> str:
         "文件操作优先用 ls/read_file/glob/grep/write_file/str_replace（路径相对工作目录，绝对路径也可用）；"
         "联网用 web_search/web_fetch；并行子任务用 subagent（子代理无 subagent，防递归）。"
         "与用户交互用 ask_user_question（提问并阻塞等回答）与 send_user_file（把产出文件/图片发给用户）。"
+        "上下文占用高时用 compact(focus) 主动请求压缩，focus 指明要保留的重点。"
+        "大输出会存 WorkLog：用 search_work_log 检索、read_work_log(id, offset, limit) 分页回读，不要重跑昂贵命令。"
         "工具参数见各自定义，保持输出精简。\n"
     )
     bash_clause += "memory 专用工具：remember / recall / reflex（见下）；技能索引起后用 use_skill(id) 加载技能全文。\n"
@@ -380,6 +413,12 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
         output_path = Path(deps.cfg.state_dir) / "outputs" / f"{uuid4().hex[:12]}.txt"
         # 放到线程池：长命令不堵事件循环（企微进度/stream 换流仍可推进）
         result = await asyncio.to_thread(run_command, command, deps.cfg, output_path)
+        # 全量结果写入 WorkLog（压缩后可回读，不必重跑命令）；失败不影响主流程
+        meta = await asyncio.to_thread(
+            worklog.append_result, Path(deps.cfg.state_dir), deps.scope, "bash", command + "\n" + result
+        )
+        if "error" not in meta and ("已截断" in result or len(result) > 2000):
+            result += f"\n[完整输出已存 WorkLog，id={meta['id']}，可用 read_work_log 回读]"
         notify_progress(
             deps.on_progress,
             phase="tool_done",
@@ -545,8 +584,14 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
         return "\n".join(lines)
 
     @agent.tool
-    async def recall(ctx: RunContext[AgentDeps], question: str, top_k: int = 5) -> str:
-        """回忆：召回 memory 知识 + SQLite 会话历史全文检索（FTS5）的结果。"""
+    async def recall(
+        ctx: RunContext[AgentDeps], question: str, top_k: int = 5, scope: str = "", all_sessions: bool = False
+    ) -> str:
+        """回忆：召回 memory 知识 + SQLite 会话历史全文检索（FTS5）。
+
+        默认只搜当前会话（deps.scope）；scope 显式指定或 all_sessions=True 时跨会话召回。
+        结果标注来源会话，便于区分本会话与历史会话。
+        """
         bundle = await asyncio.to_thread(_wiki_bundle, ctx.deps.cfg)
         min_trust = str(getattr(ctx.deps.cfg, "wiki_min_trust", "unverified") or "unverified")
         wiki_text = await asyncio.to_thread(wiki_mod.format_query, bundle, question, top_k, min_trust)
@@ -554,18 +599,21 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
         store = getattr(ctx.deps, "store", None)
         if store is None:
             return wiki_text
+        search_scope = None if all_sessions else (scope or str(getattr(ctx.deps, "scope", "") or ""))
         try:
-            hits = await asyncio.to_thread(store.search, question, limit=top_k)
+            hits = await asyncio.to_thread(store.search, question, scope=search_scope or None, limit=top_k)
         except Exception as exc:  # pragma: no cover - 检索失败不打断主流程
             logger.warning(f"会话历史检索失败：{type(exc).__name__}: {exc}")
             return wiki_text
         if not hits:
             return wiki_text
+        current = str(getattr(ctx.deps, "scope", "") or "")
         lines = [wiki_text, "", "## 会话历史命中（SQLite FTS）"]
         for hit in hits:
-            scope = hit.get("scope") or "?"
+            hit_scope = hit.get("scope") or "?"
+            kind = "本会话" if hit_scope == current else "其它会话"
             snippet = " ".join(str(hit.get("snippet") or "").split())[:200]
-            lines.append(f"- [{scope}] {snippet}")
+            lines.append(f"- [{kind}:{hit_scope}] {snippet}")
         return "\n".join(lines)
 
     @agent.tool
@@ -690,5 +738,31 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
         )
         deps.last_tool = {"description": "发送文件给用户", "command": path, "output": result}
         return result
+
+    @agent.tool
+    async def search_work_log(ctx: RunContext[AgentDeps], query: str, top_k: int = 5) -> str:
+        """检索本会话的完整工具结果（WorkLog），返回命中记录 id 与摘要。"""
+        state_dir = Path(getattr(ctx.deps.cfg, "state_dir", ".") or ".")
+        hits = await asyncio.to_thread(worklog.search_work_log, state_dir, ctx.deps.scope, query, top_k)
+        if not hits:
+            return "WorkLog 中未找到相关内容。"
+        return "\n".join(f"- [{h['id']}] ({h['tool']}) {h['snippet']}" for h in hits)
+
+    @agent.tool
+    async def read_work_log(ctx: RunContext[AgentDeps], id: str, offset: int = 0, limit: int = 2000) -> str:
+        """按 id 分页回读一条完整工具结果（已脱敏）。"""
+        state_dir = Path(getattr(ctx.deps.cfg, "state_dir", ".") or ".")
+        text = await asyncio.to_thread(worklog.read_work_log, state_dir, ctx.deps.scope, id, offset, limit)
+        return text or "未找到该 WorkLog 记录（id 可能属于其它会话）。"
+
+    @agent.tool
+    async def compact(ctx: RunContext[AgentDeps], focus: str = "") -> str:
+        """主动请求压缩上下文（/compact）；focus 指明需要重点保留的内容。
+
+        压缩在下一轮模型请求前执行；原始历史仍在会话库中，只改发送视图。
+        """
+        ctx.request_compaction(focus=focus or None)
+        notify_progress(ctx.deps.on_progress, phase="compacting", turn=ctx.deps.step, bypass=True)
+        return f"已请求压缩上下文{focus and f'，重点保留：{focus}' or ''}；下一轮生效。"
 
     return agent

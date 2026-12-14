@@ -16,6 +16,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -126,17 +127,27 @@ def atomic_write(path: Path, text: str) -> None:
     （issue #9：pid 同名 tmp 竞态导致 os.replace FileNotFoundError）。
     """
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=f".{uuid4().hex}.tmp")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp, path)
-    finally:
-        # 只清理自己创建的那个 tmp，绝不按 pid 重新拼共享名（避免 TOCTOU 误删他人文件）
-        if tmp.exists():  # pragma: no cover - 写入失败的清理
-            tmp.unlink()
+    for attempt in range(10):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=f".{uuid4().hex}.tmp")
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                os.replace(tmp, path)
+            finally:
+                # 只清理自己创建的 tmp，不按 pid 拼共享名（避免 TOCTOU 误删他人文件）
+                if tmp.exists():  # pragma: no cover - 写入失败的清理
+                    try:
+                        tmp.unlink()
+                    except OSError:  # Windows 句柄未释放，交给系统回收
+                        pass
+            return
+        except PermissionError:  # Windows 并发写同目标：短暂文件锁，重试
+            if attempt == 9:  # pragma: no cover - 10 次重试仍失败（极端 IO 故障）
+                raise
+            time.sleep(0.01 * (attempt + 1))
 
 
 # ── frontmatter（PyYAML 安全生成/解析） ───────────────────────────────────

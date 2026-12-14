@@ -241,8 +241,11 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 | `subagent(prompt, max_steps)` | 派发独立子任务给子代理，返回其最终答复；子代理不再注册 `subagent`，防止递归 |
 | `ask_user_question(question, options, timeout)` | 向用户提问并**阻塞等待回答**：问题作为独立消息发出（可带编号选项），返回用户回复文本；超时返回超时说明（默认 300 秒，钳制 5~3600）。仅企微常驻服务可用，`--once` 返回错误文本 |
 | `send_user_file(path, kind, filename)` | 把工作目录里的文件作为 file/image 消息**主动发给当前用户**（临时素材三步分片上传，上限 20MB）；图片后缀自动按 image，可用 `kind` 强制指定。仅企微常驻服务可用 |
+| `recall(question, top_k, scope, all_sessions)` | 回忆：召回 memory 知识与会话历史（FTS5）。默认只搜当前 scope；`all_sessions=True` 或显式 `scope` 可跨会话，结果标注「本会话/其它会话」 |
+| `compact(focus)` | 主动请求压缩上下文（/compact），focus 指明重点保留内容；原始历史仍在会话库 |
+| `search_work_log(query, top_k)` / `read_work_log(id, offset, limit)` | 检索/分页回读本会话的完整工具结果（WorkLog，已脱敏），避免重跑昂贵命令；大输出截断时结果会附 WorkLog id |
 
-文件路径相对工作目录解析（与 `bash` 一致），绝对路径照常可用；所有工具结果均按 `agent.output_limit` 截断。联网工具支持代理与超时等配置（见下表）。
+文件路径相对工作目录解析（与 `bash` 一致），绝对路径照常可用；所有工具结果均按 `agent.output_limit` 截断，并在 tool result、`outputs` 落盘与企微最终回复三处统一脱敏。联网工具支持代理与超时等配置（见下表）。长任务进度显示 `context: N%` 占用率，压缩开始/完成有可见提示（绕过 5 秒节流）。
 
 ## 企业微信智能机器人长连接接入
 
@@ -389,6 +392,8 @@ docker run -d --name vxbot --restart unless-stopped \
 9. 配置文件、会话库、日志与工具输出已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。
 
 ## 当前状态
+
+v0.7.0：上下文治理五项（圆桌评审后实施）——① P0 密钥脱敏补强，`sk-`/Bearer/`key=value`/JSON 密钥形态在 tool result、`outputs` 落盘、企微最终回复三处统一脱敏；② 分级压缩：修 `break` 让更早小块不被浪费、主模型抽真实事实摘要（失败回退固定栏目）、提供去重/清旧工具结果/钳制三个预处理器；③ `recall` 增强 scope 限定与跨会话召回（`all_sessions`/`scope`，结果标注本会话/其它会话）；④ 上下文仪表（进度显示 `context: N%`）、压缩开始/完成事件绕过节流、`compact(focus)` 主动压缩工具；⑤ WorkLog 全量工具结果留档（`search_work_log`/`read_work_log` 分页回读、scope 隔离、脱敏）。顺带修复 Windows 平台三处既有测试问题（CRLF、AGENTS.md 大小写、并发写文件锁）。
 
 v0.6.6：会话 scope 显式带 channel——`wecom_bot_id:chat`（单聊=同用户、群聊=同群、换机器人=换会话），多 channel 共享 sessions.db 也不串；v0.6.5 的 chat 续接语义不变。
 

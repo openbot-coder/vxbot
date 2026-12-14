@@ -112,20 +112,31 @@ def truncate(text: str, limit: int, full_path: Path | None = None) -> str:  # pr
     if full_path is not None:
         try:
             full_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            full_path.write_text(text, encoding="utf-8")
+            full_path.write_text(redact_secrets(text), encoding="utf-8")
             full_path.chmod(0o600)
-            note += f"；完整输出：{full_path}"
+            note += f"；完整输出（已脱敏）：{full_path}"
         except OSError:
             pass
     note += "]…"
     return f"{text[:half]}\n{note}\n{text[-half:]}"
 
 
-SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_-]{8,})|((?:token|secret|password|api_key)\s*=\s*[^\s&]+)", re.IGNORECASE)
+# 覆盖：sk-* / Bearer / 常见 key=value 与 JSON "key": "value" / key: value
+# 保留原有的 token|secret|password|api_key 关键字，并补 access_token/refresh_token/authorization/credential
+_SECRET_WORD = r"api[_-]?key|secret|password|passwd|token|access[_-]?token|refresh[_-]?token|authorization|credential"
+SECRET_RE = re.compile(
+    rf"Bearer\s+[A-Za-z0-9._\-/+=]{{8,}}"
+    rf"|[\"']?(?:{_SECRET_WORD})[\"']?\s*[:=]\s*(?!bearer\s)[\"']?[^\s,;&\"']+[\"']?"
+    rf"|sk-[A-Za-z0-9_-]{{8,}}",
+    re.IGNORECASE,
+)
 
 
 def redact_secrets(text: str) -> str:
-    return SECRET_RE.sub("***", text)
+    """把常见密钥形态打成 ***；用于工具结果、落盘文件与最终回复。"""
+    if not text:
+        return text
+    return SECRET_RE.sub("***", str(text))
 
 
 def clip(text: str, limit: int) -> str:

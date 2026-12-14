@@ -232,7 +232,8 @@ def test_ask_user_question_without_channel(tmp_path):
 
 
 def test_send_user_file_via_agent(tmp_path):
-    (tmp_path / "report.md").write_text("# 报告\n", encoding="utf-8")
+    with (tmp_path / "report.md").open("w", encoding="utf-8", newline="") as f:
+        f.write("# 报告\n")
     channel = _FakeChannel()
     deps = AgentDeps(cfg=make_cfg(tmp_path), im=channel)
     out, texts = run_tool("send_user_file", {"path": "report.md"}, tmp_path, deps=deps)

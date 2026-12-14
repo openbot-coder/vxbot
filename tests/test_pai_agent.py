@@ -181,6 +181,9 @@ def test_memory_tool_registration(tmp_path):
         "bash",
         "ask_user_question",
         "send_user_file",
+        "compact",
+        "search_work_log",
+        "read_work_log",
     }
     cfg = make_cfg(tmp_path)
     agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))
