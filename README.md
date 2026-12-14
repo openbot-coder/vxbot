@@ -101,7 +101,7 @@ uv run vxbot init
 
 | 命令 | 说明 |
 | --- | --- |
-| `vxbot init [--workspace DIR] [--config PATH] [--force]` | 交互式初始化：绑定提供商与模型、扫码创建企微机器人、验证管理员、写配置文件；`--force` 重新绑定并覆盖已有配置（更新模式），`--config` 指定配置文件（默认 `<workspace>/config.json`） |
+| `vxbot init [--workspace DIR] [--config PATH] [--force]` | 交互式初始化：绑定提供商与模型、**可选**绑定企业微信（扫码+管理员验证）、选择事件后端（inprocess/nats）、添加渠道插件（Telegram/Email/Webhook）、写配置文件；`--force` 重新绑定所有段并覆盖已有配置，`--config` 指定配置文件（默认 `<workspace>/config.json`）。企微可跳过，改由其它渠道驱动服务 |
 | `vxbot [--workspace DIR] [--config PATH] [--log-level LEVEL]` | 常驻服务；`config.json` 优先，缺失时回落环境变量；日志级别 `DEBUG`/`INFO`/`WARNING`/`ERROR`（默认 `INFO`） |
 | `vxbot [--workspace DIR] --once "任务"` | 一次性执行任务 |
 | `vxbot serve` | 常驻服务的兼容别名（0.3.0 起可省略，等价于不带子命令的 `vxbot`） |
@@ -421,6 +421,8 @@ docker run -d --name vxbot --restart unless-stopped \
 9. 配置文件、会话库、日志与工具输出已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。
 
 ## 当前状态
+
+v0.7.0：`vxbot init` 适配消息总线架构——企业微信改为可选绑定（跳过时由其它渠道插件驱动服务）；新增事件后端选择（inprocess/nats）与渠道插件配置（Telegram/Email/Webhook 的参数引导）；`--force` 扩展为重新绑定所有段。`cli.build_plugins` 仅在有企微凭据时注册 WeComPlugin，serve 在无企微时由其它插件驱动。326 测试、100% 覆盖率。
 
 v0.6.9：消息总线阶段 2+3——① 配置化插件：`config.json` 的 `agent.plugins`（`spec='module:Class'` / `enabled` / `options`）由 `cli.build_plugins` 动态加载，core 插件强制、可选插件失败只告警；`agent.event_backend` / `nats_url` 配置后端。② 多渠道插件：`TelegramPlugin`（primp Bot API 长轮询 + 发消息）、`EmailPlugin`（IMAP 收 + SMTP 发）、`WebhookPlugin`（HTTP POST 收），入站转 `im.message`、出站经 `OutboundDispatcher` 按 target 路由。③ 热插拔：`EventBus.reload_plugin(spec, plugin_name)` 停旧→卸载→加载→启动。④ `NATSBackend`（可选依赖 `nats-py`，延迟导入，JSON 信封序列化/订阅/drain），`EventBackend` 可切 NATS/MQTT。320 测试、100% 覆盖率。
 

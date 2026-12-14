@@ -1,4 +1,4 @@
-"""init 向导：交互式绑定大模型提供商与企业微信，写入 config.json。"""
+"""init 向导：交互式绑定大模型、企业微信（可选）与消息总线插件，写入 config.json。"""
 
 from __future__ import annotations
 
@@ -344,10 +344,61 @@ async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxb
         client.disconnect()
 
 
+PLUGIN_SPECS = {
+    "Telegram": "vxbot.agent.channels:TelegramPlugin",
+    "Email": "vxbot.agent.channels:EmailPlugin",
+    "Webhook": "vxbot.agent.channels:WebhookPlugin",
+}
+PLUGIN_OPTION_KEYS = {
+    "Telegram": ("token", "allowed_users"),
+    "Email": ("imap_host", "smtp_host", "username", "password"),
+    "Webhook": ("port", "path", "token"),
+}
+
+
+def build_plugin_spec(kind: str, options: dict) -> dict:
+    """把渠道名 + 参数转成 config.json 的插件条目；未知渠道返回空 spec（不写入）。"""
+    spec = PLUGIN_SPECS.get(str(kind).strip())
+    if not spec:
+        return {}
+    keys = PLUGIN_OPTION_KEYS.get(kind, ())
+    clean = {k: options[k] for k in keys if str(options.get(k) or "").strip()}
+    if kind == "Webhook" and "port" in clean:
+        clean["port"] = int(clean["port"])
+    return {"spec": spec, "enabled": True, "options": clean}
+
+
+def prompt_plugins() -> list[dict]:  # pragma: no cover - TTY 交互
+    """交互式选择要启用的渠道插件（None/留空 = 不添加）。"""
+    CONSOLE.print("可添加额外消息渠道（当前已默认启用企业微信；可稍后在 config.json 手动编辑）。")
+    selected = _ask_text("要添加的渠道（逗号分隔：Telegram / Email / Webhook，留空跳过）：")
+    result = []
+    for raw in str(selected or "").split(","):
+        kind = raw.strip()
+        if kind not in PLUGIN_SPECS:
+            continue
+        options = {}
+        for key in PLUGIN_OPTION_KEYS[kind]:
+            options[key] = _ask_text(f"  {kind} {key}：", secret=(key == "password" or key == "token"))
+        spec = build_plugin_spec(kind, options)
+        if spec:
+            result.append(spec)
+    return result
+
+
+def prompt_event_backend() -> tuple[str, str]:  # pragma: no cover - TTY 交互
+    """交互式选择事件后端，返回 (backend, nats_url)。"""
+    backend = _ask_select("事件后端：", ["inprocess", "nats"])
+    nats_url = ""
+    if backend == "nats":
+        nats_url = _ask_text("NATS 地址（默认 nats://127.0.0.1:4222）：", default="nats://127.0.0.1:4222")
+    return backend, nats_url
+
+
 def cmd_init(argv: list[str]) -> int:  # pragma: no cover - TTY 交互向导
     parser = argparse.ArgumentParser(
         prog="vxbot init",
-        description="初始化 workspace：绑定大模型提供商与企业微信，验证管理员并配置机器人名称（--force 重新绑定并覆盖已有配置）",
+        description="初始化 workspace：绑定大模型、可选绑定企业微信、配置消息总线插件（--force 重新绑定并覆盖已有配置）",
     )
     parser.add_argument("--workspace", default=".", help="workspace 目录（默认当前目录）")
     parser.add_argument("--config", default=None, help="配置文件路径（默认 <workspace>/config.json）")
@@ -382,27 +433,51 @@ def cmd_init(argv: list[str]) -> int:  # pragma: no cover - TTY 交互向导
         write_config_json(config_path, config)
     CONSOLE.print(f"[green]✓[/] 已绑定提供商 {provider['provider_name']}，模型：[bold]{provider['model']}[/]")
 
+    use_wecom = _ask_select("是否绑定企业微信？", ["是", "否"])
     wecom = as_dict(config.get("wecom"))
-    if wecom.get("bot_id") and wecom.get("secret") and not args.force:
-        CONSOLE.print(f"[green]✓[/] 企业微信已绑定：{wecom.get('bot_id')}")
-    else:
-        CONSOLE.print("开始扫码绑定企业微信…" if args.force else "企业微信未绑定，开始扫码绑定…")
-        bot_id, secret = wecom_scan_bind()
-        wecom["bot_id"] = bot_id
-        wecom["secret"] = secret
+    if use_wecom == "是":
+        if wecom.get("bot_id") and wecom.get("secret") and not args.force:
+            CONSOLE.print(f"[green]✓[/] 企业微信已绑定：{wecom.get('bot_id')}")
+        else:
+            CONSOLE.print("开始扫码绑定企业微信…" if args.force else "企业微信未绑定，开始扫码绑定…")
+            bot_id, secret = wecom_scan_bind()
+            wecom["bot_id"] = bot_id
+            wecom["secret"] = secret
+            config["wecom"] = wecom
+            write_config_json(config_path, config)
+            CONSOLE.print(f"[green]✓[/] 绑定成功：bot_id={bot_id}")
+
+        try:
+            info = asyncio.run(wecom_setup_session(str(wecom.get("bot_id")), str(wecom.get("secret"))))
+        except (RuntimeError, OSError) as exc:
+            raise SystemExit(str(exc)) from exc
+        wecom.update(info)
+        wecom.pop("admin_chatid", None)  # 旧字段已由 allow_from 取代
         config["wecom"] = wecom
         write_config_json(config_path, config)
-        CONSOLE.print(f"[green]✓[/] 绑定成功：bot_id={bot_id}")
+    elif args.force:
+        config.pop("wecom", None)  # --force 且跳过企微：移除旧绑定
+        write_config_json(config_path, config)
 
-    try:
-        info = asyncio.run(wecom_setup_session(str(wecom.get("bot_id")), str(wecom.get("secret"))))
-    except (RuntimeError, OSError) as exc:
-        raise SystemExit(str(exc)) from exc
-    wecom.update(info)
-    wecom.pop("admin_chatid", None)  # 旧字段已由 allow_from 取代
-    config["wecom"] = wecom
-    write_config_json(config_path, config)
+    # 消息总线：事件后端 + 渠道插件
+    agent = as_dict(config.get("agent"))
+    if args.force or not agent.get("event_backend"):
+        backend, nats_url = prompt_event_backend()
+        agent["event_backend"] = backend
+        if backend == "nats":
+            agent["nats_url"] = nats_url
+    if args.force or not agent.get("plugins"):
+        agent["plugins"] = prompt_plugins()
+    if agent:
+        config["agent"] = agent
+        write_config_json(config_path, config)
+
     CONSOLE.print(
-        Panel(f"配置完成，已写入 {config_path}\n允许使用的用户：[bold]{info['allow_from']}[/]", border_style="green")
+        Panel(
+            f"配置完成，已写入 {config_path}\n"
+            f"消息渠道：{'企业微信' if use_wecom == '是' else '（未绑定企微，请手动配置其它渠道）'}"
+            f"\n事件后端：{agent.get('event_backend', 'inprocess')}",
+            border_style="green",
+        )
     )
     return 0

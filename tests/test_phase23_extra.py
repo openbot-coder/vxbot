@@ -51,13 +51,33 @@ def test_build_plugins_registers_core_and_optional(tmp_path):
         plugins=[
             {"spec": "", "enabled": True},  # 空 spec → continue
             {"spec": "vxbot.agent.channels:WebhookPlugin", "enabled": False},  # 禁用 → continue
-            {"spec": "vxbot.agent.channels:TelegramPlugin", "enabled": True, "options": {"token": "t", "client": object()}},
+            {
+                "spec": "vxbot.agent.channels:TelegramPlugin",
+                "enabled": True,
+                "options": {"token": "t", "client": object()},
+            },
             {"spec": "bad.module:NoClass", "enabled": True},  # 可选失败容错
         ],
     )
     bus = EventBus()
     build_plugins(cfg, bus)
     assert {"wecom", "task_runner", "outbound_dispatcher", "scheduler", "telegram"} <= set(bus._plugins)
+
+
+def test_build_plugins_without_wecom_credentials(tmp_path):
+    from vxbot.cli import build_plugins
+
+    cfg = types.SimpleNamespace(
+        wecom_bot_id="",
+        wecom_secret="",
+        state_dir=tmp_path,
+        plugins=[],
+        wecom_max_concurrency=2,
+        wecom_task_timeout=0,
+    )
+    bus = EventBus()
+    build_plugins(cfg, bus)
+    assert "wecom" not in bus._plugins and "task_runner" in bus._plugins
 
 
 def test_nats_connect_with_injected_client():

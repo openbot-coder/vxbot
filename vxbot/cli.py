@@ -55,9 +55,13 @@ def build_plugins(cfg, bus) -> None:
     from .agent.plugins import OutboundDispatcher, TaskRunnerPlugin, WeComPlugin
     from .agent.scheduler import SchedulerPlugin
 
-    wecom = WeComPlugin(bus, cfg)
-    bus.register(wecom)
-    bus.register(TaskRunnerPlugin(bus, cfg, im_factory=wecom.bridge.channel_for))
+    has_wecom = bool(getattr(cfg, "wecom_bot_id", "") and getattr(cfg, "wecom_secret", ""))
+    if has_wecom:
+        wecom = WeComPlugin(bus, cfg)
+        bus.register(wecom)
+        bus.register(TaskRunnerPlugin(bus, cfg, im_factory=wecom.bridge.channel_for))
+    else:
+        bus.register(TaskRunnerPlugin(bus, cfg, im_factory=None))
     bus.register(OutboundDispatcher(bus))
     bus.register(SchedulerPlugin(bus))
 
@@ -74,15 +78,17 @@ def build_plugins(cfg, bus) -> None:
 
 
 async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
-    """运行企业微信长连接（异常自动重启）。"""
-    if not (cfg.wecom_bot_id and cfg.wecom_secret):
-        raise SystemExit("未配置 wecom.bot_id / wecom.secret，无法启动企业微信长连接")
+    """运行常驻服务：有企微则长连接，否则由其它插件驱动，任一渠道收到消息即处理。"""
     bus = MessageBus()
     build_plugins(cfg, bus)
-    wecom = bus._plugins["wecom"]
+    wecom = bus._plugins.get("wecom")
     await bus.start_plugins()
     try:
-        await supervise("WeCom 长连接", wecom.bridge.run)
+        if wecom is not None:
+            await supervise("WeCom 长连接", wecom.bridge.run)
+        else:
+            # 无企微：由其它渠道插件驱动，保持事件循环运行
+            await asyncio.Event().wait()
     finally:
         await bus.stop_plugins()
         await bus.drain()
