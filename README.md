@@ -247,16 +247,32 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 
 文件路径相对工作目录解析（与 `bash` 一致），绝对路径照常可用；所有工具结果均按 `agent.output_limit` 截断，并在 tool result、`outputs` 落盘与企微最终回复三处统一脱敏。联网工具支持代理与超时等配置（见下表）。长任务进度显示 `context: N%` 占用率，压缩开始/完成有可见提示（绕过 5 秒节流）。
 
-## 消息总线与插件（v0.6.8）
+## 消息总线与插件（v0.6.8 ~ v0.6.9）
 
-`vxbot.bus.EventBus` 是架构中枢：IM 渠道、Agent 任务、定时任务、出站路由都通过它交流，未来新增 Telegram/Email/Webhook 只需实现插件，核心不动。
+`vxbot.bus.EventBus` 是架构中枢：IM 渠道、Agent 任务、定时任务、出站路由都通过它交流，新增渠道只需实现插件，核心不动。
 
-- **EventEnvelope**：每条事件带 `source`（来源）、`topic`、`target`（目标渠道/topic）、`reply_to`（可选回复 topic）、`correlation_id`（贯穿一次任务）与 `scope`。
+- **EventEnvelope**：每条事件带 `source`、`topic`、`target`、`reply_to`（可选）、`correlation_id`（贯穿一次任务）与 `scope`。
 - **事件分层**：事实层（`im.message`/`agent.result`）同步写 `events.db` 并进 FTS5 检索；状态层（`task.*`/`context.compacted`）异步批量写；流式层（`agent.progress`）只走内存、不落库。
 - **events.db**：`<state_dir>/events.db`，统一存事件，写入前脱敏；对话历史与审计共用同一库，不再有单独 worklog 文件。
-- **插件**：`BusPlugin` 自描述 `topics`，显式 `bus.register(plugin)`；支持配置驱动 `bus.load_plugin('module:Class')` 动态加载（配置来源必须可信）；`core=True` 的 `TaskRunnerPlugin` 必须加载成功。`start/stop` 按注册顺序/逆序调用。
-- **内置插件**：`TaskRunnerPlugin`（core，订阅 `im.message`）、`WeComPlugin`（企微长连接）、`OutboundDispatcher`（按 `target` 路由出站）、`SchedulerPlugin`（`once(id, at, target, text)` / `interval(...)` / `cron(id, expr, target, text)`，触发时往 `outbound` topic 发消息，可定时向 IM 推送）。
-- **EventBackend**：Protocol 抽象 `publish/subscribe`，当前 `InProcessBackend`；未来可换 NATS/MQTT，可靠性语义由 backend 自己负责。
+- **插件**：`BusPlugin` 自描述 `topics`，显式 `bus.register(plugin)`；`bus.load_plugin('module:Class', **options)` 配置驱动加载；`bus.reload_plugin(spec, plugin_name)` 热插拔（停旧→卸载→加载→启动）。配置来源必须可信（会执行任意代码）。
+- **内置插件**：`TaskRunnerPlugin`（core，订阅 `im.message`）、`WeComPlugin`（企微长连接）、`OutboundDispatcher`（按 `target` 路由出站）、`SchedulerPlugin`（`once`/`interval`/`cron`，触发时往 `outbound` 发消息，可定时向 IM 推送）。
+- **多渠道插件**（v0.6.9）：`TelegramPlugin`（primp Bot API 长轮询）、`EmailPlugin`（IMAP 收 + SMTP 发）、`WebhookPlugin`（HTTP POST 收）；入站转 `im.message`，出站经 `OutboundDispatcher` 按 `target` 路由。
+- **EventBackend**：Protocol 抽象 `publish/subscribe/drain`，默认 `InProcessBackend`；`NATSBackend`（可选依赖 `nats-py`，延迟导入）可切换，可靠性语义由 backend 自己负责。
+
+配置示例（`config.json` 的 `agent` 段）：
+
+```json
+{
+  "event_backend": "inprocess",
+  "nats_url": "nats://127.0.0.1:4222",
+  "plugins": [
+    {"spec": "vxbot.agent.channels:TelegramPlugin", "enabled": true,
+     "options": {"token": "123:ABC", "allowed_users": "uid1,uid2"}},
+    {"spec": "vxbot.agent.channels:WebhookPlugin", "enabled": true,
+     "options": {"port": 8080, "path": "/webhook", "token": "secret"}}
+  ]
+}
+```
 
 > 注：`agent.progress` 是流式展示信号，不是事实记录，不落入 events.db。审计关注的事实/状态/终态都在库里。
 
@@ -405,6 +421,8 @@ docker run -d --name vxbot --restart unless-stopped \
 9. 配置文件、会话库、日志与工具输出已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。
 
 ## 当前状态
+
+v0.6.9：消息总线阶段 2+3——① 配置化插件：`config.json` 的 `agent.plugins`（`spec='module:Class'` / `enabled` / `options`）由 `cli.build_plugins` 动态加载，core 插件强制、可选插件失败只告警；`agent.event_backend` / `nats_url` 配置后端。② 多渠道插件：`TelegramPlugin`（primp Bot API 长轮询 + 发消息）、`EmailPlugin`（IMAP 收 + SMTP 发）、`WebhookPlugin`（HTTP POST 收），入站转 `im.message`、出站经 `OutboundDispatcher` 按 target 路由。③ 热插拔：`EventBus.reload_plugin(spec, plugin_name)` 停旧→卸载→加载→启动。④ `NATSBackend`（可选依赖 `nats-py`，延迟导入，JSON 信封序列化/订阅/drain），`EventBackend` 可切 NATS/MQTT。320 测试、100% 覆盖率。
 
 v0.6.8：消息总线架构升级（阶段 1）——自研精简 EventEmitter 替换 pyee（API 兼容、去依赖）；`EventEnvelope` 统一事件元数据（source/topic/target/reply_to/correlation_id/scope）；`events.db` 统一事件存储（事实层同步写+FTS5、状态层异步批量、流式层 `agent.progress` 不落库、写入脱敏）；`BusPlugin` 基类 + 显式注册 + 配置驱动 importlib 动态加载，`TaskRunnerPlugin`(core)/`WeComPlugin`/`OutboundDispatcher`/`SchedulerPlugin`（once/interval/cron）；`EventBackend` Protocol 预留 NATS/MQTT。302 测试、100% 覆盖率。
 

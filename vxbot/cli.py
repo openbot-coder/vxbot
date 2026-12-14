@@ -12,10 +12,8 @@ import traceback
 from pathlib import Path
 
 from .agent.core import run_agent
-from .agent.runner import TaskRunner
 from .bus import MessageBus
 from .config import CONFIG_NAME, config_from_config_json, load_config, read_config_json
-from .im.wecom.bridge import WeComBridge
 from .util import normalize_log_level, setup_logging
 
 logger = logging.getLogger(__name__)
@@ -48,15 +46,46 @@ async def supervise(name: str, factory) -> None:  # pragma: no cover - 常驻重
         delay = min(delay * 2, 60)
 
 
+def build_plugins(cfg, bus) -> None:
+    """按配置动态加载插件：core 插件强制，可选插件失败只记日志。
+
+    默认仍加载 WeComPlugin/TaskRunnerPlugin（向后兼容），配置里 `plugins` 可追加
+    其它渠道插件（spec='module:Class'）。
+    """
+    from .agent.plugins import OutboundDispatcher, TaskRunnerPlugin, WeComPlugin
+    from .agent.scheduler import SchedulerPlugin
+
+    wecom = WeComPlugin(bus, cfg)
+    bus.register(wecom)
+    bus.register(TaskRunnerPlugin(bus, cfg, im_factory=wecom.bridge.channel_for))
+    bus.register(OutboundDispatcher(bus))
+    bus.register(SchedulerPlugin(bus))
+
+    for spec_item in getattr(cfg, "plugins", None) or []:
+        spec = str(spec_item.get("spec") or "").strip()
+        if not spec or not spec_item.get("enabled", True):
+            continue
+        options = dict(spec_item.get("options") or {})
+        try:
+            bus.load_plugin(spec, **options)
+            logger.info(f"插件已加载：{spec}")
+        except Exception as exc:
+            logger.error(f"可选插件加载失败（{spec}）：{type(exc).__name__}: {exc}")
+
+
 async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
     """运行企业微信长连接（异常自动重启）。"""
     if not (cfg.wecom_bot_id and cfg.wecom_secret):
         raise SystemExit("未配置 wecom.bot_id / wecom.secret，无法启动企业微信长连接")
     bus = MessageBus()
-    bridge = WeComBridge(cfg, bus)
-    # 构造即注册 im.message 处理器；im_factory 让 Agent 工具能向本会话提问/发文件
-    TaskRunner(cfg, bus, im_factory=bridge.channel_for)
-    await supervise("WeCom 长连接", bridge.run)
+    build_plugins(cfg, bus)
+    wecom = bus._plugins["wecom"]
+    await bus.start_plugins()
+    try:
+        await supervise("WeCom 长连接", wecom.bridge.run)
+    finally:
+        await bus.stop_plugins()
+        await bus.drain()
 
 
 def _force_exit(code: int) -> None:  # pragma: no cover - os._exit 会杀死测试进程

@@ -267,6 +267,20 @@ class EventBus:
         if plugin is not None:
             plugin.detach()
 
+    async def reload_plugin(self, spec: str, plugin_name: str = "", **kwargs: Any) -> BusPlugin:
+        """热插拔：停旧插件 → 卸载 → 按 spec 重新加载并启动。
+
+        plugin_name 指定要替换的旧插件名；缺省用 spec 的模块末段推断。
+        """
+        old_name = plugin_name or spec.partition(":")[0].rsplit(".", 1)[-1]
+        old = self._plugins.get(old_name)
+        if old is not None:
+            await old.stop()
+            self.unregister(old_name)
+        plugin = self.load_plugin(spec, **kwargs)
+        await plugin.start()
+        return plugin
+
     def load_plugin(self, spec: str, **kwargs: Any) -> BusPlugin:
         """配置驱动动态加载：spec = 'module.path:ClassName'。"""
         module_path, _, cls_name = spec.partition(":")

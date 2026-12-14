@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -57,6 +58,10 @@ class Config(BaseModel):
     web_max_chars: int = Field(default=20000, ge=1)
     web_allow_local: bool = False
     subagent_max_steps: int = Field(default=20, ge=1)
+    # 消息总线：插件列表（spec='module:Class', enabled, options）与 backend
+    plugins: list[dict[str, Any]] = Field(default_factory=list)
+    event_backend: str = "inprocess"  # inprocess | nats（nats 需可选依赖）
+    nats_url: str = "nats://127.0.0.1:4222"
 
     @field_validator("provider_name")
     @classmethod
@@ -75,6 +80,19 @@ def env_int(name: str, default: int) -> int:
         return int(os.environ.get(name) or str(default))
     except ValueError as exc:  # pragma: no cover - 非整数环境变量，运行期配置错误
         raise SystemExit(f"{name} 必须是整数") from exc
+
+
+def _parse_plugins_env(raw: str) -> list[dict[str, Any]]:
+    """从环境变量解析插件列表（JSON 数组）；空/非法返回空列表。"""
+    if not raw.strip():
+        return []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:  # pragma: no cover - 配置错误防御
+        return []
+    if not isinstance(data, list):  # pragma: no cover - 配置错误防御
+        return []
+    return [item for item in data if isinstance(item, dict)]
 
 
 def _log_level(agent: dict) -> str:
@@ -135,6 +153,9 @@ def load_config() -> Config:
         web_max_chars=env_int("AGENT_WEB_MAX_CHARS", 20000),
         web_allow_local=(os.environ.get("AGENT_WEB_ALLOW_LOCAL") or "").strip().lower() in ("1", "true", "yes", "on"),
         subagent_max_steps=env_int("AGENT_SUBAGENT_MAX_STEPS", 20),
+        plugins=_parse_plugins_env(os.environ.get("AGENT_PLUGINS") or ""),
+        event_backend=(os.environ.get("AGENT_EVENT_BACKEND") or "inprocess").strip().lower(),
+        nats_url=(os.environ.get("AGENT_NATS_URL") or "nats://127.0.0.1:4222").strip(),
     )
 
 
@@ -255,4 +276,9 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         web_allow_local=agent.get("web_allow_local") is True
         or str(agent.get("web_allow_local") or "").strip().lower() in ("1", "true", "yes", "on"),
         subagent_max_steps=section_int(agent, "subagent_max_steps", "AGENT_SUBAGENT_MAX_STEPS", 20),
+        plugins=[p for p in (agent.get("plugins") or []) if isinstance(p, dict)],
+        event_backend=str(agent.get("event_backend") or os.environ.get("AGENT_EVENT_BACKEND") or "inprocess")
+        .strip()
+        .lower(),
+        nats_url=str(agent.get("nats_url") or os.environ.get("AGENT_NATS_URL") or "nats://127.0.0.1:4222").strip(),
     )
