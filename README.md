@@ -247,6 +247,19 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 
 文件路径相对工作目录解析（与 `bash` 一致），绝对路径照常可用；所有工具结果均按 `agent.output_limit` 截断，并在 tool result、`outputs` 落盘与企微最终回复三处统一脱敏。联网工具支持代理与超时等配置（见下表）。长任务进度显示 `context: N%` 占用率，压缩开始/完成有可见提示（绕过 5 秒节流）。
 
+## 消息总线与插件（v0.6.8）
+
+`vxbot.bus.EventBus` 是架构中枢：IM 渠道、Agent 任务、定时任务、出站路由都通过它交流，未来新增 Telegram/Email/Webhook 只需实现插件，核心不动。
+
+- **EventEnvelope**：每条事件带 `source`（来源）、`topic`、`target`（目标渠道/topic）、`reply_to`（可选回复 topic）、`correlation_id`（贯穿一次任务）与 `scope`。
+- **事件分层**：事实层（`im.message`/`agent.result`）同步写 `events.db` 并进 FTS5 检索；状态层（`task.*`/`context.compacted`）异步批量写；流式层（`agent.progress`）只走内存、不落库。
+- **events.db**：`<state_dir>/events.db`，统一存事件，写入前脱敏；对话历史与审计共用同一库，不再有单独 worklog 文件。
+- **插件**：`BusPlugin` 自描述 `topics`，显式 `bus.register(plugin)`；支持配置驱动 `bus.load_plugin('module:Class')` 动态加载（配置来源必须可信）；`core=True` 的 `TaskRunnerPlugin` 必须加载成功。`start/stop` 按注册顺序/逆序调用。
+- **内置插件**：`TaskRunnerPlugin`（core，订阅 `im.message`）、`WeComPlugin`（企微长连接）、`OutboundDispatcher`（按 `target` 路由出站）、`SchedulerPlugin`（`once(id, at, target, text)` / `interval(...)` / `cron(id, expr, target, text)`，触发时往 `outbound` topic 发消息，可定时向 IM 推送）。
+- **EventBackend**：Protocol 抽象 `publish/subscribe`，当前 `InProcessBackend`；未来可换 NATS/MQTT，可靠性语义由 backend 自己负责。
+
+> 注：`agent.progress` 是流式展示信号，不是事实记录，不落入 events.db。审计关注的事实/状态/终态都在库里。
+
 ## 企业微信智能机器人长连接接入
 
 在企业微信管理后台创建智能机器人，开启 **API 模式 → 长连接**，把 Bot ID 与 Secret 写入 `config.json`（`init` 可扫码自动完成）或 `.env`：
@@ -392,6 +405,8 @@ docker run -d --name vxbot --restart unless-stopped \
 9. 配置文件、会话库、日志与工具输出已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。
 
 ## 当前状态
+
+v0.6.8：消息总线架构升级（阶段 1）——自研精简 EventEmitter 替换 pyee（API 兼容、去依赖）；`EventEnvelope` 统一事件元数据（source/topic/target/reply_to/correlation_id/scope）；`events.db` 统一事件存储（事实层同步写+FTS5、状态层异步批量、流式层 `agent.progress` 不落库、写入脱敏）；`BusPlugin` 基类 + 显式注册 + 配置驱动 importlib 动态加载，`TaskRunnerPlugin`(core)/`WeComPlugin`/`OutboundDispatcher`/`SchedulerPlugin`（once/interval/cron）；`EventBackend` Protocol 预留 NATS/MQTT。302 测试、100% 覆盖率。
 
 v0.6.7：上下文治理五项（圆桌评审后实施）——① P0 密钥脱敏补强，`sk-`/Bearer/`key=value`/JSON 密钥形态在 tool result、`outputs` 落盘、企微最终回复三处统一脱敏；② 分级压缩：修 `break` 让更早小块不被浪费、主模型抽真实事实摘要（失败回退固定栏目）、提供去重/清旧工具结果/钳制三个预处理器；③ `recall` 增强 scope 限定与跨会话召回（`all_sessions`/`scope`，结果标注本会话/其它会话）；④ 上下文仪表（进度显示 `context: N%`）、压缩开始/完成事件绕过节流、`compact(focus)` 主动压缩工具；⑤ WorkLog 全量工具结果留档（`search_work_log`/`read_work_log` 分页回读、scope 隔离、脱敏）。顺带修复 Windows 平台三处既有测试问题（CRLF、AGENTS.md 大小写、并发写文件锁）。
 
