@@ -393,7 +393,7 @@ docker run -d --name vxbot --restart unless-stopped \
 
 ## 当前状态
 
-v0.7.0：上下文治理五项（圆桌评审后实施）——① P0 密钥脱敏补强，`sk-`/Bearer/`key=value`/JSON 密钥形态在 tool result、`outputs` 落盘、企微最终回复三处统一脱敏；② 分级压缩：修 `break` 让更早小块不被浪费、主模型抽真实事实摘要（失败回退固定栏目）、提供去重/清旧工具结果/钳制三个预处理器；③ `recall` 增强 scope 限定与跨会话召回（`all_sessions`/`scope`，结果标注本会话/其它会话）；④ 上下文仪表（进度显示 `context: N%`）、压缩开始/完成事件绕过节流、`compact(focus)` 主动压缩工具；⑤ WorkLog 全量工具结果留档（`search_work_log`/`read_work_log` 分页回读、scope 隔离、脱敏）。顺带修复 Windows 平台三处既有测试问题（CRLF、AGENTS.md 大小写、并发写文件锁）。
+v0.6.7：上下文治理五项（圆桌评审后实施）——① P0 密钥脱敏补强，`sk-`/Bearer/`key=value`/JSON 密钥形态在 tool result、`outputs` 落盘、企微最终回复三处统一脱敏；② 分级压缩：修 `break` 让更早小块不被浪费、主模型抽真实事实摘要（失败回退固定栏目）、提供去重/清旧工具结果/钳制三个预处理器；③ `recall` 增强 scope 限定与跨会话召回（`all_sessions`/`scope`，结果标注本会话/其它会话）；④ 上下文仪表（进度显示 `context: N%`）、压缩开始/完成事件绕过节流、`compact(focus)` 主动压缩工具；⑤ WorkLog 全量工具结果留档（`search_work_log`/`read_work_log` 分页回读、scope 隔离、脱敏）。顺带修复 Windows 平台三处既有测试问题（CRLF、AGENTS.md 大小写、并发写文件锁）。
 
 v0.6.6：会话 scope 显式带 channel——`wecom_bot_id:chat`（单聊=同用户、群聊=同群、换机器人=换会话），多 channel 共享 sessions.db 也不串；v0.6.5 的 chat 续接语义不变。
 
