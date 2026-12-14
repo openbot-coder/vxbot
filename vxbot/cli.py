@@ -52,8 +52,9 @@ def build_plugins(cfg, bus) -> None:
     默认仍加载 WeComPlugin/TaskRunnerPlugin（向后兼容），配置里 `plugins` 可追加
     其它渠道插件（spec='module:Class'）。
     """
-    from .agent.plugins import OutboundDispatcher, TaskRunnerPlugin, WeComPlugin
-    from .agent.scheduler import SchedulerPlugin
+    from .im.wecom.plugin import WeComPlugin
+    from .plugins import OutboundDispatcher, TaskRunnerPlugin
+    from .plugins.scheduler import SchedulerPlugin
 
     has_wecom = bool(getattr(cfg, "wecom_bot_id", "") and getattr(cfg, "wecom_secret", ""))
     if has_wecom:
@@ -63,7 +64,22 @@ def build_plugins(cfg, bus) -> None:
     else:
         bus.register(TaskRunnerPlugin(bus, cfg, im_factory=None))
     bus.register(OutboundDispatcher(bus))
-    bus.register(SchedulerPlugin(bus))
+
+    from .agent.core import run_agent
+    from .bus import EventEnvelope as _Envelope
+    from .bus.events import EventStore
+
+    workdir = Path(getattr(cfg, "workdir", ".") or ".")
+    state_dir = Path(getattr(cfg, "state_dir", ".") or ".")
+    event_store = EventStore(state_dir / "events.db")
+
+    async def _scheduled_prompt(prompt: str, job) -> None:
+        result = await run_agent(prompt, cfg, scope=f"scheduler:{job.id}")
+        await bus.publish(
+            _Envelope(topic="outbound", payload=result, source="scheduler", target=job.target, scope=job.target)
+        )
+
+    bus.register(SchedulerPlugin(bus, workdir=workdir, store=event_store, on_prompt=_scheduled_prompt))
 
     for spec_item in getattr(cfg, "plugins", None) or []:
         spec = str(spec_item.get("spec") or "").strip()

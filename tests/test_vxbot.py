@@ -29,8 +29,8 @@ from vxbot import init_wizard as wizard
 from vxbot.agent import core as agent_core
 from vxbot.agent import pai as pai_mod
 from vxbot.agent import runner as runner_mod
-from vxbot.agent import tools as tools_mod
 from vxbot.agent.runner import TaskRunner
+from vxbot.agent.tools import shell as tools_mod
 from vxbot.bus import MessageBus
 from vxbot.cli import _run_service
 from vxbot.cli import main as cli_main
@@ -1236,10 +1236,12 @@ def test_safe_send_swallows_errors():
 def test_setup_session_survives_send_failure(monkeypatch):
     sent = []
     instances = []
+    options_seen = []
 
     class FakeWS:
         def __init__(self, options):
             self.handlers = {}
+            options_seen.append(options)
             instances.append(self)
 
         def on(self, name, handler):
@@ -1287,6 +1289,7 @@ def test_setup_session_survives_send_failure(monkeypatch):
     assert info == {"admin_userid": "adminX", "allow_from": "adminX", "bot_name": "vxbot"}
     assert len(sent) == 2 and sent[0]["msgtype"] == "markdown"
     assert {"message.text", "event.enter_chat", "error"} <= set(instances[0].handlers)
+    assert "logger" in options_seen[0]  # SDK 日志走 vxbot sdk_logger（噪音过滤生效）
     assert [item[1] for item in asked] == ["vxbot", "adminX"]
 
 

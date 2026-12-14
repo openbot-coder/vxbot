@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
-from vxbot.agent.channels import EmailPlugin, TelegramPlugin
 from vxbot.bus import EventBus
+from vxbot.im.email import EmailPlugin
+from vxbot.im.telegram import TelegramPlugin
 
 
 def test_telegram_start_stop(tmp_path):
@@ -62,7 +63,7 @@ def test_email_send_configured(monkeypatch):
 def test_telegram_handle_update_skips_empty():
     async def scenario():
         bus = EventBus()
-        from vxbot.agent.channels import TelegramPlugin
+        from vxbot.im.telegram import TelegramPlugin
 
         class C:
             def post(self, *a, **kw):

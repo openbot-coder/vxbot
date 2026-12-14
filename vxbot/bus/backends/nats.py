@@ -10,7 +10,7 @@ import asyncio
 import json
 from typing import Any, Callable
 
-from ..bus import EventEnvelope
+from ..core import EventEnvelope
 
 
 class NATSBackend:

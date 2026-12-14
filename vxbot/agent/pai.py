@@ -37,9 +37,13 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
 
 from ..config import Config
-from . import basic_tools, compaction, interact, web_tools, worklog
-from . import wiki as wiki_mod
-from .tools import SHELL_BASH, SHELL_CMD, SHELL_POWERSHELL, resolve_shell, run_command
+from . import compaction
+from .memory import wiki as wiki_mod
+from .memory import worklog
+from .tools import basic as basic_tools
+from .tools import interact
+from .tools import web as web_tools
+from .tools.shell import SHELL_BASH, SHELL_CMD, SHELL_POWERSHELL, resolve_shell, run_command
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +86,7 @@ class AgentDeps(BaseModel):
     store: SkipValidation[Any] = None  # 会话存储 recall 时检索 FTS 历史
     im: Any = None  # 出站交互通道（IM 层绑定会话的 WeComChannel）；无 IM 时为 None
     scope: str = ""  # 当前会话 scope，recall 默认只搜本会话
+    scheduler: Any = None  # 定时任务插件（由 bus._plugins["scheduler"] 注入）
     allow_subagent: bool = True  # 子代理置 False，防止无限递归
 
 
@@ -346,14 +351,35 @@ def build_instructions(shell: str, workdir: Path | None = None) -> str:
         "工具参数见各自定义，保持输出精简。\n"
     )
     bash_clause += "memory 专用工具：remember / recall / reflex（见下）；技能索引起后用 use_skill(id) 加载技能全文。\n"
+    bash_clause += (
+        "定时任务用 schedule_job / cancel_schedule / list_schedules（见下）：用户说「X 秒后提醒」「每天某时做某事」时用它创建。"
+        "注意脚本会后台自动运行并可能调用模型产生费用，只创建来源可信的脚本。\n"
+    )
     workspace_clause = load_workspace_instructions(workdir)
+    schedule_clause = """
+定时任务用法（schedule_job / cancel_schedule / list_schedules）：
+- schedule_job(type, name, py_script_path, kwargs, mode="prompt", on_error="silent", remark="", start_time=None, end_time=None, target=None)。
+  id 由系统生成并返回；name 必须唯一；remark 写清「为什么设这个任务」便于以后追查。
+- type + kwargs：once={"at": Unix时间戳}；interval={"seconds": 秒数}；
+  cron={"expr": "秒 分 时 日 月 周"}，6 字段，支持 * / 单值 / 逗号列表 / */N 步长。
+  示例："0 0 9 * * *" = 每天 09:00:00；"*/5 * * * * *" = 每 5 秒。
+- 必须先写脚本：用 write_file 写一个 .py 脚本（保存在工作目录内），脚本的 stdout 就是消息内容或交给模型的提示词；
+  脚本可通过环境变量 VXBOT_JOB_ID / VXBOT_JOB_NAME / VXBOT_JOB_TARGET 知道自己是谁。
+- mode="notify"：脚本 stdout 直接发给用户，不调用模型（零成本、内容不被改写）；
+  mode="prompt"：stdout 作为提示词交给模型，模型结论发给用户。
+- 脚本无输出则不调用模型、不发消息；on_error="notify" 可在脚本失败/超时时收到报警。
+- start_time/end_time 为 Unix 时间戳有效期，留空不限；取消用 cancel_schedule(id 或 name)，查看用 list_schedules。
+"""
     return f"""你是一个编码 Agent。
 框架负责调度模型与工具：执行你调用的工具并把输出作为工具结果回传，自动注入长期记忆索引（memory/index.md）与工作区指令（如存在 AGENTS.md），上下文接近上限时自动裁剪。你负责拆解任务、选择工具、判断何时完成。
 
 {bash_clause}
 命令和输出都要精简（例如用 head、grep、tail 截取）：每条工具结果都会留在上下文中并持续占用空间。收到结果后继续下一步。
 {wiki_clause}
-任务完成时不要调用工具（这是结束信号）。最终回复客户时，回复内容控制在 500 字以内；超过 500 字的内容改用 HTML 格式回复客户（用 <h2>/<p>/<ul>/<li>/<pre>/<table> 等标签组织，便于阅读）。说明产出了什么、放在哪里。{workspace_clause}"""
+{schedule_clause}
+任务完成时不要调用工具（这是结束信号）。最终回复客户时遵守回复长度规则：
+- 500 字以内：直接用纯文本回复，说明产出了什么、放在哪里。
+- 超过 500 字：不要把 HTML 源码贴在消息里。先用 write_file 把完整内容写成 UTF-8 的 .html 文件（保存到工作目录，如 report.html），再用 send_user_file(path="report.html") 把文件发给用户；最终文本回复只写一句简短说明（例如「详细报告已生成为 report.html 并发送给您」）。若当前环境无 IM 通道（send_user_file 返回错误），则在回复里给出文件路径让用户自行取用，不要把 HTML 内容贴进消息。{workspace_clause}"""
 
 
 def _wiki_bundle(cfg: Config) -> Path:
@@ -764,5 +790,86 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
         ctx.request_compaction(focus=focus or None)
         notify_progress(ctx.deps.on_progress, phase="compacting", turn=ctx.deps.step, bypass=True)
         return f"已请求压缩上下文{focus and f'，重点保留：{focus}' or ''}；下一轮生效。"
+
+    @agent.tool
+    async def schedule_job(
+        ctx: RunContext[AgentDeps],
+        type: str,
+        name: str,
+        py_script_path: str,
+        kwargs: dict[str, Any],
+        mode: str = "prompt",
+        on_error: str = "silent",
+        remark: str = "",
+        start_time: float | None = None,
+        end_time: float | None = None,
+        target: str = "",
+    ) -> str:
+        """创建定时任务：到点运行脚本，stdout 按 mode 分派（prompt=交给模型，notify=直接发用户）。"""
+        scheduler = ctx.deps.scheduler
+        if scheduler is None:
+            from ..plugins.scheduler import get_current_scheduler
+
+            scheduler = get_current_scheduler()
+        if scheduler is None:
+            return "错误：当前会话未启用定时任务插件"
+        dest = target or str(getattr(ctx.deps, "scope", "") or "")
+        job, err = scheduler.create(
+            type,
+            name,
+            py_script_path,
+            kwargs,
+            mode=mode,
+            on_error=on_error,
+            remark=remark,
+            start_time=start_time,
+            end_time=end_time,
+            target=dest,
+        )
+        if err:
+            return f"错误：{err}"
+        assert job is not None
+        return (
+            f"已创建定时任务 id={job.id} name={job.name} type={job.kind} mode={job.mode}；"
+            f"用户可用 cancel_schedule(id='{job.id}') 取消。"
+        )
+
+    @agent.tool
+    async def cancel_schedule(ctx: RunContext[AgentDeps], id: str = "", name: str = "") -> str:
+        """取消定时任务：按 id 或 name（二选一）。"""
+        scheduler = ctx.deps.scheduler
+        if scheduler is None:
+            from ..plugins.scheduler import get_current_scheduler
+
+            scheduler = get_current_scheduler()
+        if scheduler is None:
+            return "错误：当前会话未启用定时任务插件"
+        if not id and not name:
+            return "错误：需提供 id 或 name"
+        if scheduler.cancel(id=id, name=name):
+            return f"已取消定时任务 {id or name}"
+        return f"未找到定时任务 {id or name}"
+
+    @agent.tool
+    async def list_schedules(ctx: RunContext[AgentDeps]) -> str:
+        """列出全部定时任务（id/name/type/mode/下次触发/备注）。"""
+        scheduler = ctx.deps.scheduler
+        if scheduler is None:
+            from ..plugins.scheduler import get_current_scheduler
+
+            scheduler = get_current_scheduler()
+        if scheduler is None:
+            return "错误：当前会话未启用定时任务插件"
+        jobs = scheduler.list_jobs()
+        if not jobs:
+            return "（暂无定时任务）"
+        lines = []
+        for job in jobs:
+            kind_info = job.kwargs.get("at") or job.kwargs.get("seconds") or job.kwargs.get("expr") or ""
+            lines.append(
+                f"- {job.id} | {job.name} | {job.kind}({kind_info}) | {job.mode} | "
+                f"run={job.run_count} | {job.remark or '-'}"
+            )
+        return "\n".join(lines)
 
     return agent

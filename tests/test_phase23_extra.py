@@ -6,8 +6,8 @@ import asyncio
 import json
 import types
 
-from vxbot.agent.nats_backend import NATSBackend
 from vxbot.bus import EventBus
+from vxbot.bus.backends.nats import NATSBackend
 from vxbot.config import _parse_plugins_env, config_from_config_json
 
 
@@ -24,7 +24,7 @@ def test_config_from_json_plugins(tmp_path):
         "provider": {"api_key": "k", "model": "m"},
         "wecom": {"bot_id": "b", "secret": "s", "allow_from": "*"},
         "agent": {
-            "plugins": [{"spec": "vxbot.agent.channels:TelegramPlugin", "enabled": False}],
+            "plugins": [{"spec": "vxbot.im.telegram:TelegramPlugin", "enabled": False}],
             "event_backend": "nats",
             "nats_url": "nats://x:4222",
         },
@@ -44,15 +44,16 @@ def test_build_plugins_registers_core_and_optional(tmp_path):
         wecom_heartbeat=30,
         wecom_reconnect_delay=5,
         state_dir=tmp_path,
+        workdir=str(tmp_path),
         wecom_bot_name="vxbot",
         wecom_allow_from="*",
         wecom_max_concurrency=2,
         wecom_task_timeout=0,
         plugins=[
             {"spec": "", "enabled": True},  # 空 spec → continue
-            {"spec": "vxbot.agent.channels:WebhookPlugin", "enabled": False},  # 禁用 → continue
+            {"spec": "vxbot.im.webhook:WebhookPlugin", "enabled": False},  # 禁用 → continue
             {
-                "spec": "vxbot.agent.channels:TelegramPlugin",
+                "spec": "vxbot.im.telegram:TelegramPlugin",
                 "enabled": True,
                 "options": {"token": "t", "client": object()},
             },
@@ -71,6 +72,7 @@ def test_build_plugins_without_wecom_credentials(tmp_path):
         wecom_bot_id="",
         wecom_secret="",
         state_dir=tmp_path,
+        workdir=str(tmp_path),
         plugins=[],
         wecom_max_concurrency=2,
         wecom_task_timeout=0,

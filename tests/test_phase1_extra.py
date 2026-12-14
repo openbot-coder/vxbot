@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from vxbot.agent.events import EventStore
-from vxbot.agent.scheduler import SchedulerPlugin
 from vxbot.bus import EventBus, EventEnvelope, InProcessBackend
+from vxbot.bus.events import EventStore
+from vxbot.plugins.scheduler import SchedulerPlugin
 
 
 def test_bus_with_custom_backend_and_store(tmp_path):
@@ -58,7 +58,7 @@ def test_backend_subscribe_unsubscribe():
 
 
 def test_wecom_plugin_wraps_bridge(tmp_path):
-    from vxbot.agent.plugins import WeComPlugin
+    from vxbot.im.wecom.plugin import WeComPlugin
 
     cfg = SimpleNamespace(
         wecom_bot_id="bot",
@@ -76,22 +76,26 @@ def test_wecom_plugin_wraps_bridge(tmp_path):
     assert plugin.topics == ()
 
 
-def test_cron_fires_outbound():
+def test_cron_fires_outbound(tmp_path):
+    """新版：定时触发 → notify 直接 outbound（用 interval 避免秒边界偶发）。"""
+
     async def scenario():
-        from datetime import datetime
+        from vxbot.plugins import OutboundDispatcher
 
         bus = EventBus()
-        seen = []
-        bus.on("outbound", lambda e: seen.append(e))
-        scheduler = SchedulerPlugin(bus, tick=0.01)
-        now = datetime.now()
-        expr = f"{now.minute} {now.hour} * * *"
-        scheduler.cron("c", expr, "wecom:chat1", "定时消息")
-        scheduler.jobs["c"].last_run = 0  # 允许触发
+        bus.register(OutboundDispatcher(bus))
+        sent = []
+        bus._plugins["outbound_dispatcher"].register_channel("wecom", lambda text, addr="": sent.append(text))
+
+        script = tmp_path / "job.py"
+        script.write_text("print('定时消息')", encoding="utf-8")
+        scheduler = SchedulerPlugin(bus, tick=0.05, workdir=tmp_path)
+        job, err = scheduler.create("interval", "c", str(script), {"seconds": 0.1}, mode="notify", target="wecom:chat1")
+        assert err == "" and job is not None
         await scheduler.start()
         try:
-            await asyncio.sleep(0.05)
-            assert any(e.payload == "定时消息" for e in seen)
+            await asyncio.sleep(0.5)
+            assert any("定时消息" in s for s in sent)
         finally:
             await scheduler.stop()
 

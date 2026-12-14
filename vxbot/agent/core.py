@@ -21,8 +21,8 @@ from pydantic_ai.messages import BinaryContent, UserPromptPart
 from pydantic_ai.usage import UsageLimits
 
 from ..config import Config
+from .memory.session import SQLiteConversationStore, load_latest, task_key
 from .pai import EMPTY_LIMIT, AgentDeps, EmptyReplyExceeded, build_agent
-from .session import SQLiteConversationStore, load_latest, task_key
 
 logger = logging.getLogger(__name__)
 

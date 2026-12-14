@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from vxbot.agent import wiki as wiki_mod
+from vxbot.agent.memory import wiki as wiki_mod
 
 
 def test_memory_root_migrates_legacy_wiki(tmp_path):

@@ -14,14 +14,15 @@ import asyncio
 import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
-from ..bus import EventEnvelope
 from ..util import redact_secrets
+from .core import EventEnvelope
 
 FACT_TOPICS = ("im.message", "agent.result")
-STATE_TOPICS = ("task.started", "task.completed", "task.error", "context.compacted")
+STATE_TOPICS = ("task.started", "task.completed", "task.error", "context.compacted", "scheduled_job.executed")
 
 
 class EventStore:
@@ -66,6 +67,23 @@ class EventStore:
                 CREATE INDEX IF NOT EXISTS idx_events_scope ON events(scope, ts);
                 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
                     payload_text, event_id UNINDEXED, tokenize='trigram'
+                );
+                CREATE TABLE IF NOT EXISTS schedules (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    kwargs_json TEXT NOT NULL,
+                    py_script_path TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'prompt',
+                    on_error TEXT NOT NULL DEFAULT 'silent',
+                    remark TEXT NOT NULL DEFAULT '',
+                    start_time REAL,
+                    end_time REAL,
+                    target TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_run REAL NOT NULL DEFAULT 0,
+                    run_count INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
                 );
                 """
             )
@@ -218,6 +236,60 @@ class EventStore:
                 (f'"{q}"', limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # -- schedules (v0.7.1) ----------------------------------------------
+    def save_job(self, data: dict[str, Any]) -> None:
+        """新增或更新一条定时任务（按 id）。"""
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO schedules
+                   (id, name, kind, kwargs_json, py_script_path, mode, on_error, remark,
+                    start_time, end_time, target, enabled, last_run, run_count, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     name=excluded.name, kind=excluded.kind, kwargs_json=excluded.kwargs_json,
+                     py_script_path=excluded.py_script_path, mode=excluded.mode,
+                     on_error=excluded.on_error, remark=excluded.remark,
+                     start_time=excluded.start_time, end_time=excluded.end_time,
+                     target=excluded.target, enabled=excluded.enabled,
+                     last_run=excluded.last_run, run_count=excluded.run_count""",
+                (
+                    data["id"],
+                    data["name"],
+                    data["kind"],
+                    json.dumps(data["kwargs"], ensure_ascii=False),
+                    data["py_script_path"],
+                    data["mode"],
+                    data["on_error"],
+                    data["remark"],
+                    data.get("start_time"),
+                    data.get("end_time"),
+                    data.get("target", ""),
+                    int(bool(data.get("enabled", True))),
+                    data.get("last_run", 0.0),
+                    data.get("run_count", 0),
+                    data.get("created_at", time.time()),
+                ),
+            )
+            self._conn.commit()
+
+    def load_jobs(self) -> list[dict[str, Any]]:
+        """加载全部定时任务（含禁用），供 SchedulerPlugin 启动时恢复。"""
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM schedules ORDER BY created_at").fetchall()
+        jobs = []
+        for r in rows:
+            d = dict(r)
+            d["kwargs"] = json.loads(d.pop("kwargs_json"))
+            d["enabled"] = bool(d["enabled"])
+            jobs.append(d)
+        return jobs
+
+    def delete_job(self, job_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM schedules WHERE id = ?", (job_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
 
 
 def _jsonable(value: Any) -> Any:

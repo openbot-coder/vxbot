@@ -151,23 +151,7 @@ class EventBackend(Protocol):
     async def drain(self) -> None: ...
 
 
-class InProcessBackend:
-    """进程内后端：基于精简 EventEmitter，emit 同步不阻塞。"""
-
-    def __init__(self) -> None:
-        self._emitter = _AsyncEmitter()
-
-    async def publish(self, envelope: EventEnvelope) -> bool:
-        return self._emitter.emit(envelope.topic, envelope)
-
-    def subscribe(self, topic: str, handler: Callable[..., Any]) -> None:
-        self._emitter.on(topic, handler)
-
-    def unsubscribe(self, topic: str, handler: Callable[..., Any]) -> None:
-        self._emitter.off(topic, handler)
-
-    async def drain(self) -> None:
-        await self._emitter.wait_for_complete()
+from .backends.inprocess import InProcessBackend  # noqa: E402 - 延迟布局：避免包初始化循环
 
 
 class BusPlugin:

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
-from vxbot.agent import worklog
+from vxbot.agent.memory import worklog
 from vxbot.agent.pai import AgentDeps, _context_fraction, build_agent
 
 

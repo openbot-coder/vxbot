@@ -75,7 +75,7 @@ def test_file_tools_via_agent(tmp_path):
 
 
 def test_web_tools_via_agent(tmp_path, monkeypatch):
-    from vxbot.agent import web_tools as wt
+    from vxbot.agent.tools import web as wt
 
     class Resp:
         status_code = 200
@@ -102,7 +102,7 @@ def test_web_tools_via_agent(tmp_path, monkeypatch):
 
 def test_grep_non_file_entry(tmp_path):
     """目录内 rglob 命中非文件的边界（basic_tools.py:80 continue）。"""
-    from vxbot.agent.basic_tools import grep_files
+    from vxbot.agent.tools.basic import grep_files
 
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "a.txt").write_text("hit\n", encoding="utf-8")

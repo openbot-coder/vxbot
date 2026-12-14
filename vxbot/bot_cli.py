@@ -15,8 +15,8 @@ import argparse
 import sys
 from pathlib import Path
 
-from .agent import wiki as wiki_mod
-from .agent.session import SQLiteConversationStore
+from .agent.memory import wiki as wiki_mod
+from .agent.memory.session import SQLiteConversationStore
 from .config import CONFIG_NAME, read_config_json
 from .util import normalize_log_level, setup_logging
 

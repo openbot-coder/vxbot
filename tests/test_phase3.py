@@ -7,8 +7,8 @@ import json
 import sys
 import types
 
-from vxbot.agent.nats_backend import NATSBackend
 from vxbot.bus import BusPlugin, EventBus, EventEnvelope
+from vxbot.bus.backends.nats import NATSBackend
 
 
 class FakeNATSClient:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from vxbot.agent import worklog
+from vxbot.agent.memory import worklog
 
 
 def test_append_and_read_worklog(tmp_path):

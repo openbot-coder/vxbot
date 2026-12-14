@@ -23,7 +23,7 @@ from rich.table import Table
 
 from .config import CONFIG_NAME, read_config_json, write_config_json
 from .im.wecom.bridge import wecom_text
-from .util import CONSOLE, as_dict
+from .util import CONSOLE, as_dict, normalize_log_level, sdk_logger, setup_logging
 
 logger = logging.getLogger(__name__)
 
@@ -245,7 +245,10 @@ async def _wait_admin(events: asyncio.Queue, timeout: float) -> tuple[str, str]:
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:  # pragma: no cover - 超时分支
-            raise RuntimeError("等待管理员消息超时（5 分钟），请重新运行 init")
+            raise RuntimeError(
+                "等待管理员消息超时（5 分钟）：没有收到企业微信消息。请确认已用管理员账号"
+                "在企微中给该机器人发过一条消息（文字即可），然后重新运行 vxbot init。"
+            )
         _, body = await asyncio.wait_for(events.get(), timeout=remaining)
         user = str(as_dict(body.get("from")).get("userid") or "")
         if not user:  # pragma: no cover - 无 userid 跳过
@@ -279,7 +282,9 @@ async def _wait_code(client: WSClient, events: asyncio.Queue, code: str, target:
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:  # pragma: no cover - 超时分支
-            raise RuntimeError("验证码确认超时（5 分钟），请重新运行 init")
+            raise RuntimeError(
+                f"验证码确认超时（5 分钟）：未在企微中回复验证码 {code}。请重新运行 vxbot init 获取新的验证码。"
+            )
         kind, body = await asyncio.wait_for(events.get(), timeout=remaining)
         if kind != "text":  # pragma: no cover - 非文本事件跳过
             continue
@@ -293,7 +298,7 @@ async def _wait_code(client: WSClient, events: asyncio.Queue, code: str, target:
 
 async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxbot") -> dict:
     """连接企业微信完成管理员验证、授权范围与机器人命名，返回 admin/allow/name 信息。"""
-    client = WSClient(WSClientOptions(bot_id=bot_id, secret=secret))
+    client = WSClient(WSClientOptions(bot_id=bot_id, secret=secret, logger=sdk_logger()))
     events: asyncio.Queue = asyncio.Queue()
 
     def on_text(frame) -> None:
@@ -319,8 +324,11 @@ async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxb
     try:
         await _ensure_connected(client)
         CONSOLE.print(
-            "[green]已连接企业微信[/]。请在企业微信中找到该机器人进入会话并发送任意消息，"
-            "识别后验证码会显示在本终端（等待中，5 分钟超时）…"
+            "[green]已连接企业微信[/]。\n"
+            "下一步：在企业微信里找到这个机器人（通讯录/会话列表），进入对话并发送任意一条文字消息"
+            "（例如「初始化」）。终端识别到你的 userid 后会显示验证码，届时再在企微里回复该验证码即完成绑定。\n"
+            "[dim]若 5 分钟内未收到消息会超时退出，重新运行 vxbot init 即可重试。"
+            "消息没被识别通常是发错了机器人，或企微端未开启长连接。[/]"
         )
         admin_userid, target = await _wait_admin(events, ADMIN_WAIT_TIMEOUT)
         CONSOLE.print(f"识别到管理员用户：[bold]{admin_userid}[/]")
@@ -329,7 +337,7 @@ async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxb
             Panel(
                 f"[bold yellow]{code}[/]",
                 title="管理员验证码",
-                subtitle="请在企业微信中回复此验证码",
+                subtitle="请在企业微信的这个机器人对话里原样回复此验证码（5 分钟内）",
                 border_style="yellow",
             )
         )
@@ -345,9 +353,9 @@ async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxb
 
 
 PLUGIN_SPECS = {
-    "Telegram": "vxbot.agent.channels:TelegramPlugin",
-    "Email": "vxbot.agent.channels:EmailPlugin",
-    "Webhook": "vxbot.agent.channels:WebhookPlugin",
+    "Telegram": "vxbot.im.telegram:TelegramPlugin",
+    "Email": "vxbot.im.email:EmailPlugin",
+    "Webhook": "vxbot.im.webhook:WebhookPlugin",
 }
 PLUGIN_OPTION_KEYS = {
     "Telegram": ("token", "allowed_users"),
@@ -410,6 +418,8 @@ def cmd_init(argv: list[str]) -> int:  # pragma: no cover - TTY 交互向导
     workspace.mkdir(parents=True, exist_ok=True)
     config_path = Path(args.config).expanduser().resolve() if args.config else workspace / CONFIG_NAME
     config = read_config_json(config_path)
+    agent_cfg = as_dict(config.get("agent"))
+    setup_logging(normalize_log_level(str(agent_cfg.get("log_level") or "INFO")))
     CONSOLE.rule("[bold]vxbot init[/]")
     if not config_path.exists():
         CONSOLE.print(f"未找到 {config_path}，将创建新的配置文件。")

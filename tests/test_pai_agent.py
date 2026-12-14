@@ -167,6 +167,16 @@ def test_build_instructions_memory_clause(tmp_path):
         assert old not in p
 
 
+def test_build_instructions_long_reply_uses_html_file_not_html_text(tmp_path):
+    from vxbot.agent.pai import build_instructions
+
+    p = build_instructions("bash")
+    assert "不要把 HTML 源码贴在消息里" in p
+    assert "write_file" in p and "send_user_file" in p
+    assert "超过 500 字" in p and "无 IM 通道" in p
+    assert "改用 HTML 格式回复客户" not in p
+
+
 def test_memory_tool_registration(tmp_path):
     base = {
         "ls",
@@ -184,6 +194,9 @@ def test_memory_tool_registration(tmp_path):
         "compact",
         "search_work_log",
         "read_work_log",
+        "schedule_job",
+        "cancel_schedule",
+        "list_schedules",
     }
     cfg = make_cfg(tmp_path)
     agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))
@@ -240,7 +253,7 @@ def test_wiki_remember_tool_writes_page_and_graph(tmp_path):
 
 def test_wiki_recall_tool_returns_hits(tmp_path):
     cfg = _wiki_cfg(tmp_path)
-    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.memory import wiki as wiki_mod
 
     wiki_mod.write_page(
         wiki_mod.memory_root(tmp_path), "fact", "查询目标", "正文", description="关键词 alpha", tags=["alpha"]
@@ -259,7 +272,7 @@ def test_run_agent_save_conflict_is_nonfatal(tmp_path, monkeypatch):
     from pydantic_ai.conversation_store import ConversationConflict
 
     from vxbot.agent.core import run_agent
-    from vxbot.agent.session import SQLiteConversationStore
+    from vxbot.agent.memory.session import SQLiteConversationStore
 
     cfg = make_cfg(tmp_path)
     model = FunctionModel(function=lambda messages, info: ModelResponse(parts=[TextPart(content="任务完成")]))
@@ -277,7 +290,7 @@ def test_index_injector_process_history(tmp_path):
     """每轮注入 index.md 前 500 行；内容不变不动（护缓存），变了原地替换。"""
     from pydantic_ai.messages import ModelRequest, UserPromptPart
 
-    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.memory import wiki as wiki_mod
     from vxbot.agent.pai import INDEX_MARKER, make_index_injector
 
     root = wiki_mod.memory_root(tmp_path)
@@ -301,7 +314,7 @@ def test_index_injector_moves_to_end(tmp_path):
     """历史中残留的旧注入点每轮被移到末尾，避免高频变更打穿历史 cache。"""
     from pydantic_ai.messages import ModelRequest, UserPromptPart
 
-    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.memory import wiki as wiki_mod
     from vxbot.agent.pai import INDEX_MARKER, make_index_injector
 
     root = wiki_mod.memory_root(tmp_path)
@@ -323,7 +336,7 @@ def test_index_injector_moves_to_end(tmp_path):
 
 
 def test_remember_warns_near_index_limit(tmp_path, monkeypatch):
-    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.memory import wiki as wiki_mod
 
     monkeypatch.setattr(wiki_mod, "index_line_count", lambda bundle: 460)
     _out, texts = _run_tool_script("remember", {"title": "提醒测试", "content": "正文"}, tmp_path)
@@ -333,7 +346,7 @@ def test_remember_warns_near_index_limit(tmp_path, monkeypatch):
 def test_index_injector_skips_when_empty_or_disabled(tmp_path):
     from pydantic_ai.messages import ModelRequest, UserPromptPart
 
-    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.memory import wiki as wiki_mod
     from vxbot.agent.pai import make_index_injector
 
     messages = [ModelRequest(parts=[UserPromptPart(content="任务")])]
@@ -394,7 +407,7 @@ def test_recall_includes_session_search_hits(tmp_path):
     from pydantic_ai.conversation import Conversation
     from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 
-    from vxbot.agent.session import SQLiteConversationStore
+    from vxbot.agent.memory.session import SQLiteConversationStore
 
     store = SQLiteConversationStore(tmp_path / "sessions.db")
     conv = Conversation(
@@ -412,7 +425,7 @@ def test_recall_includes_session_search_hits(tmp_path):
 
 def test_recall_no_session_hits(tmp_path):
     """会话库无命中时只返回 memory 结果。"""
-    from vxbot.agent.session import SQLiteConversationStore
+    from vxbot.agent.memory.session import SQLiteConversationStore
 
     store = SQLiteConversationStore(tmp_path / "sessions.db")
     _out, texts = _run_tool_script("recall", {"question": "不存在的关键词 ABCXYZ"}, tmp_path, store=store)
@@ -424,9 +437,9 @@ def test_store_append_only_after_round_trim(tmp_path):
     """轮次截断只作用于模型视图；SQLite 会话历史始终 append-only。"""
     from pydantic_ai.messages import ModelResponse, TextPart
 
-    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.memory import wiki as wiki_mod
+    from vxbot.agent.memory.session import SQLiteConversationStore, load_latest
     from vxbot.agent.pai import build_agent
-    from vxbot.agent.session import SQLiteConversationStore, load_latest
 
     root = wiki_mod.memory_root(tmp_path)
     wiki_mod.init_bundle(root)
@@ -460,7 +473,7 @@ def test_use_skill_tool_loads_body_and_logs(tmp_path):
     """use_skill 返回去 frontmatter 正文 + 资源路径，并写调用日志。"""
     import json
 
-    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.memory import wiki as wiki_mod
 
     cfg = _wiki_cfg(tmp_path)
     root = wiki_mod.memory_root(tmp_path)
@@ -491,7 +504,7 @@ def test_use_skill_tool_bad_id_logs_failure(tmp_path):
     """不存在的 skill 返回错误提示并记录失败。"""
     import json
 
-    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.memory import wiki as wiki_mod
 
     cfg = _wiki_cfg(tmp_path)
     _out, texts = _run_tool_script("use_skill", {"id": "not-exist"}, tmp_path, cfg=cfg)
@@ -503,7 +516,7 @@ def test_use_skill_tool_bad_id_logs_failure(tmp_path):
 
 def test_remember_write_failure_degrades(tmp_path, monkeypatch):
     """issue #9：memory 写入失败时降级返回提示，不抛异常终止主流程。"""
-    from vxbot.agent import wiki as wiki_mod
+    from vxbot.agent.memory import wiki as wiki_mod
 
     def boom(*args, **kwargs):
         raise FileNotFoundError("simulated tmp race")

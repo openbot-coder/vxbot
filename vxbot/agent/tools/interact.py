@@ -10,7 +10,7 @@ import asyncio
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from . import basic_tools
+from . import basic
 
 NO_CHANNEL = "错误：当前会话不支持与用户交互（没有 IM 通道）"
 
@@ -68,7 +68,7 @@ async def send_file(channel: Any, path: str, workdir: Path, kind: str = "auto", 
     """解析路径、读文件并交给通道发送；无通道/文件非法返回错误文本。"""
     if channel is None:
         return NO_CHANNEL
-    target = basic_tools.resolve_path(workdir, path)
+    target = basic.resolve_path(workdir, path)
     if not target.is_file():
         return f"错误：文件不存在或不是文件：{target}"
     size = target.stat().st_size

@@ -6,8 +6,8 @@ import os
 import subprocess
 from pathlib import Path
 
-from ..config import Config
-from ..util import redact_secrets, truncate
+from ...config import Config
+from ...util import redact_secrets, truncate
 
 SHELL_BASH = "bash"
 SHELL_CMD = "cmd"

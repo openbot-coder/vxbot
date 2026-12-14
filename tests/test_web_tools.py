@@ -6,7 +6,7 @@ import socket
 
 import pytest
 
-from vxbot.agent import web_tools as wt
+from vxbot.agent.tools import web as wt
 
 
 class FakeResponse:

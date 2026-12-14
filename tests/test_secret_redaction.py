@@ -41,7 +41,7 @@ def test_truncate_spill_file_is_redacted(tmp_path):
 
 def test_bash_tool_result_is_redacted(tmp_path, monkeypatch):
     """bash 工具回模型的结果经脱敏。"""
-    from vxbot.agent import tools
+    from vxbot.agent.tools import shell as tools
 
     cfg = SimpleNamespace(
         workdir=str(tmp_path),

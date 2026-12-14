@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 
-from vxbot.agent.channels import EmailPlugin, TelegramPlugin, WebhookPlugin
 from vxbot.bus import EventBus
+from vxbot.im.email import EmailPlugin
+from vxbot.im.telegram import TelegramPlugin
+from vxbot.im.webhook import WebhookPlugin
 
 
 class FakeResponse:
@@ -35,7 +37,7 @@ class FakeTelegramClient:
 def test_telegram_inbound_and_outbound():
     async def scenario():
         bus = EventBus()
-        from vxbot.agent.plugins import OutboundDispatcher
+        from vxbot.plugins import OutboundDispatcher
 
         bus.register(OutboundDispatcher(bus))
         client = FakeTelegramClient(
@@ -87,7 +89,7 @@ def test_telegram_allowed_filter():
 
 def test_email_config_and_sender():
     bus = EventBus()
-    from vxbot.agent.plugins import OutboundDispatcher
+    from vxbot.plugins import OutboundDispatcher
 
     bus.register(OutboundDispatcher(bus))
     plugin = EmailPlugin(bus, imap_host="", smtp_host="", username="me@x.com", password="p")

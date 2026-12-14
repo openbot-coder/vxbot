@@ -18,7 +18,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RunUsage
 
-from vxbot.agent.session import SQLiteConversationStore, extract_entry_text
+from vxbot.agent.memory.session import SQLiteConversationStore, extract_entry_text
 
 
 def _conv(conversation_id: str = "c1") -> Conversation:

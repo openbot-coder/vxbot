@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from uuid import uuid4
 
-from ..util import truncate
+from ...util import truncate
 
 
 def resolve_path(workdir: Path, path: str) -> Path:

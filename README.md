@@ -8,65 +8,100 @@ Agent 通过 `bash` 工具执行大模型给出的命令，命令输出以结构
 
 ```
 vxbot/
-├── bus.py               # 消息总线（pyee 风格 on/once/off/emit，async handler）
-├── cli.py               # 入口：常驻服务 / --once / init 向导
-├── bot_cli.py           # 管理命令行：session-search / session-list
-├── config.py            # config.json 与环境变量 → 统一 Config
-├── util.py              # 日志、截断、脱敏
-├── agent/
-│   ├── core.py          # 任务编排：run_agent（会话恢复/落盘、steer、页脚）
-│   ├── pai.py           # pydantic-ai 适配：Agent 构造、VxHarness 能力（steer/nudge/进度/计费/裁剪钩子）
-│   ├── compaction.py    # 上下文裁剪：compact_messages（保头尾 + 固定栏目摘要 + tool 配对）
-│   ├── session.py       # SQLite 会话存储（sessions.db + FTS5）
-│   ├── runner.py        # TaskRunner：消费 im.message，同会话 steer 并入、不同会话并行
-│   └── tools.py         # 命令执行：bash / cmd / powershell
-└── im/
-    ├── base.py          # IMAdapter 抽象 + InboundMessage
-    └── wecom/           # bridge（长连接/流式/换流）· token（OpenAPI 凭据缓存）
+├── bus/                    # 消息总线 + 事件存储
+│   ├── core.py             #   EventBus / EventEnvelope / EventEmitter / BusPlugin 基类
+│   ├── events.py           #   EventStore：events.db（事件 + schedules 表）
+│   └── backends/           #   InProcessBackend（默认）· NATSBackend（可选）
+├── cli.py                  # 入口：常驻服务 / --once / init 向导
+├── bot_cli.py              # 管理命令行：session-search / session-list / wiki-*
+├── config.py               # config.json 与环境变量 → 统一 Config
+├── util.py                 # 日志、截断、脱敏
+├── init_wizard.py          # init 向导
+├── im/                     # 接入层：所有渠道统一在此
+│   ├── base.py             #   IMAdapter 抽象 + InboundMessage + QuestionBoard
+│   ├── wecom/              #   企微子包：bridge（长连接/流式）· outbound（主动发送）· token · plugin
+│   ├── telegram.py         #   TelegramPlugin（Bot API 长轮询）
+│   ├── email.py            #   EmailPlugin（IMAP 收 + SMTP 发）
+│   └── webhook.py          #   WebhookPlugin（HTTP 接收）
+├── plugins/                # 总线插件（非渠道）
+│   ├── task_runner.py      #   TaskRunnerPlugin（core）：订阅 im.message 驱动 run_agent
+│   ├── dispatcher.py       #   OutboundDispatcher：按 target 路由出站
+│   └── scheduler.py        #   SchedulerPlugin：定时任务（once/interval/cron）
+└── agent/                  # agent 运行时（loop 本体在 pydantic-ai，此处为接线与编排）
+    ├── core.py             #   run_agent 编排：会话恢复/落盘、steer、页脚
+    ├── pai.py              #   pydantic-ai 适配：Agent 构造、VxHarness、工具注册
+    ├── runner.py           #   TaskRunner：同会话 steer 并入、不同会话并行
+    ├── compaction.py       #   上下文裁剪算法
+    ├── tools/              #   Agent 能力工具
+    │   ├── basic.py        #     ls/read_file/glob/grep/write_file/str_replace
+    │   ├── shell.py        #     bash/cmd/powershell
+    │   ├── web.py          #     web_search/web_fetch
+    │   └── interact.py     #     ask_user_question/send_user_file
+    └── memory/             #   agent 记忆（bot_cli 也读写）
+        ├── session.py      #     SQLite 会话存储（sessions.db + FTS5）
+        ├── wiki.py         #     长期知识库 memory/
+        └── worklog.py      #     完整工具结果留档
 ```
 
 三个模块只通过**消息总线**交流，互不感知对方实现：
 
 ```mermaid
 flowchart LR
-    IM[IM 接入层<br/>im/wecom] -->|"im.message"| BUS((消息总线<br/>bus.py))
-    BUS -->|im.message| RUN[Agent 调度器<br/>agent/runner]
+    IM[接入层 im/<br/>wecom·telegram·email·webhook] -->|"im.message"| BUS((消息总线<br/>bus/))
+    BUS -->|im.message| RUN[TaskRunnerPlugin<br/>plugins/task_runner]
     RUN -->|agent.progress| BUS
     RUN -->|agent.result| BUS
-    BUS -->|progress / result| IM
+    BUS -->|outbound| DISP[OutboundDispatcher<br/>plugins/dispatcher]
+    DISP -->|按 target 路由| IM
+    BUS -.->|定时触发| SCH[SchedulerPlugin<br/>plugins/scheduler]
 ```
 
-v0.5.0 的模块依赖（Agent 层内部）：
+模块依赖（单向，无环）：
 
 ```mermaid
 flowchart LR
-    subgraph IM["im/"]
-        bridge["wecom/bridge · token"]
+    subgraph ENTRY["入口"]
+        cli["cli.py"]
+        botcli["bot_cli.py"]
+        init["init_wizard.py"]
     end
-    subgraph AGENT["agent/"]
-        runner["runner.py<br/>调度 · steer 并入"]
-        core["core.py<br/>run_agent 编排"]
-        pai["pai.py<br/>Agent · VxHarness"]
-        session["session.py<br/>SQLite + FTS + memory"]
-        compaction["compaction.py<br/>裁剪算法"]
+    subgraph AGENT["agent/ 运行时"]
+        runner["runner · core · pai · compaction"]
+        tools["agent/tools/"]
+        memory["agent/memory/"]
     end
-    framework["pydantic-ai<br/>模型循环 · provider 分发"]
-    bridge <-->|消息事件| BUS((bus.py))
-    BUS <--> runner
-    runner --> core
-    core --> pai
-    core --> session
-    pai --> compaction
-    pai --> session
-    pai --> framework
-    botcli["bot_cli.py<br/>session-search · session-list"]
-    botcli --> session
+    subgraph PLUGINS["plugins/"]
+        tr["task_runner"]
+        disp["dispatcher"]
+        sch["scheduler"]
+    end
+    subgraph IM["im/ 接入层"]
+        wecom["wecom/"]
+        tg["telegram · email · webhook"]
+    end
+    BUSX["bus/ 总线+事件存储"]:::bus
+    subgraph BASE["基础设施"]
+        cfg["config.py"]
+        util["util.py"]
+    end
+    ENTRY --> AGENT
+    ENTRY --> PLUGINS
+    AGENT --> PLUGINS
+    AGENT --> BUSX
+    AGENT --> tools
+    AGENT --> memory
+    PLUGINS --> BUSX
+    IM --> BUSX
+    BUSX --> BASE
+    AGENT --> BASE
+    classDef bus fill:#dbeafe,stroke:#2563eb
 ```
 
 - `im.message`（`InboundMessage`）：用户消息进 Agent，`msgid` 是关联键；
-- `agent.progress` / `agent.result`：进度与最终结果回 IM，由 IM 渲染成流式回复。
+- `agent.progress` / `agent.result`：进度与最终结果回 IM，由 IM 渲染成流式回复；
+- `outbound`：定时任务/出站消息按 `target` 路由到渠道插件。
 
-换飞书 / 钉钉 / Telegram 时只需实现 `IMAdapter`，Agent 侧零改动。
+换飞书 / 钉钉 / Telegram 时只需在 `im/` 下实现渠道插件，Agent 侧零改动。
 
 ## 技术栈
 
@@ -244,8 +279,14 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 | `recall(question, top_k, scope, all_sessions)` | 回忆：召回 memory 知识与会话历史（FTS5）。默认只搜当前 scope；`all_sessions=True` 或显式 `scope` 可跨会话，结果标注「本会话/其它会话」 |
 | `compact(focus)` | 主动请求压缩上下文（/compact），focus 指明重点保留内容；原始历史仍在会话库 |
 | `search_work_log(query, top_k)` / `read_work_log(id, offset, limit)` | 检索/分页回读本会话的完整工具结果（WorkLog，已脱敏），避免重跑昂贵命令；大输出截断时结果会附 WorkLog id |
+| `schedule_job(type, name, py_script_path, kwargs, mode, on_error, remark, start_time, end_time, target)` | 创建定时任务：到点运行 Python 脚本，stdout 按 mode 分派。id 系统生成；name 唯一；type=once/interval/cron，kwargs 见下节。返回 id 供取消 |
+| `cancel_schedule(id, name)` / `list_schedules()` | 取消定时任务（id 或 name 二选一）/ 列出全部定时任务 |
+
+**定时任务 kwargs**：`once={"at": Unix时间戳}`；`interval={"seconds": 秒数}`；`cron={"expr": "秒 分 时 日 月 周"}`（6 字段，支持 `*` / 单值 / 逗号列表 / `*/N`，如 `0 0 9 * * *` = 每天 09:00:00，`*/5 * * * * *` = 每 5 秒）。`mode="notify"` 时脚本 stdout 直接发给用户（零 LLM 成本）；`mode="prompt"` 时 stdout 作为提示词交给模型。`on_error="notify"` 可在脚本失败时收到报警。`start_time`/`end_time` 为 Unix 时间戳有效期，留空不限。
 
 文件路径相对工作目录解析（与 `bash` 一致），绝对路径照常可用；所有工具结果均按 `agent.output_limit` 截断，并在 tool result、`outputs` 落盘与企微最终回复三处统一脱敏。联网工具支持代理与超时等配置（见下表）。长任务进度显示 `context: N%` 占用率，压缩开始/完成有可见提示（绕过 5 秒节流）。
+
+**长回复规则**：500 字以内直接用纯文本回复；超过 500 字时 Agent 会先用 `write_file` 写成 UTF-8 的 `.html` 文件，再用 `send_user_file` 把文件发给用户，最终消息只带一句简短说明——**不会把 HTML 源码贴在聊天里**。无 IM 通道（`--once`）时在回复中给出文件路径。
 
 ## 消息总线与插件（v0.6.8 ~ v0.6.9）
 
@@ -255,7 +296,8 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 - **事件分层**：事实层（`im.message`/`agent.result`）同步写 `events.db` 并进 FTS5 检索；状态层（`task.*`/`context.compacted`）异步批量写；流式层（`agent.progress`）只走内存、不落库。
 - **events.db**：`<state_dir>/events.db`，统一存事件，写入前脱敏；对话历史与审计共用同一库，不再有单独 worklog 文件。
 - **插件**：`BusPlugin` 自描述 `topics`，显式 `bus.register(plugin)`；`bus.load_plugin('module:Class', **options)` 配置驱动加载；`bus.reload_plugin(spec, plugin_name)` 热插拔（停旧→卸载→加载→启动）。配置来源必须可信（会执行任意代码）。
-- **内置插件**：`TaskRunnerPlugin`（core，订阅 `im.message`）、`WeComPlugin`（企微长连接）、`OutboundDispatcher`（按 `target` 路由出站）、`SchedulerPlugin`（`once`/`interval`/`cron`，触发时往 `outbound` 发消息，可定时向 IM 推送）。
+- **内置插件**：`TaskRunnerPlugin`（core，订阅 `im.message`）、`WeComPlugin`（企微长连接 + 出站 sender）、`OutboundDispatcher`（按 `target` 前缀路由出站）、`SchedulerPlugin`（定时任务，cron 精确到秒，见下）。
+- **定时任务**：`SchedulerPlugin` 运行 Python 脚本 → stdout 按 `mode` 分派（`notify` 直发出站 / `prompt` 交模型处理）→ `OutboundDispatcher` 推到渠道；任务持久化在 `events.db` 的 `schedules` 表，重启恢复；每次执行写 `scheduled_job.executed` 审计事件。脚本可用环境变量 `VXBOT_JOB_ID` / `VXBOT_JOB_NAME` / `VXBOT_JOB_TARGET` 感知上下文。并发上限默认 2、脚本超时 120s。
 - **多渠道插件**（v0.6.9）：`TelegramPlugin`（primp Bot API 长轮询）、`EmailPlugin`（IMAP 收 + SMTP 发）、`WebhookPlugin`（HTTP POST 收）；入站转 `im.message`，出站经 `OutboundDispatcher` 按 `target` 路由。
 - **EventBackend**：Protocol 抽象 `publish/subscribe/drain`，默认 `InProcessBackend`；`NATSBackend`（可选依赖 `nats-py`，延迟导入）可切换，可靠性语义由 backend 自己负责。
 
@@ -419,8 +461,13 @@ docker run -d --name vxbot --restart unless-stopped \
 7. **容器内 `.env`、环境变量和绑定挂载的目录对 Agent 完全可读**：模型可自行 `cat .env`，输出会进入日志、LLM 上下文，并可能经企业微信回复外发。只放可泄露的凭据，并限制出站网络。
 8. 代码内已限制单条命令超时、Agent 最大轮数和输出长度，但这些不是权限边界；危险操作仍需人工确认或审计日志。
 9. 配置文件、会话库、日志与工具输出已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。
+10. **定时任务脚本以工作目录权限后台无人值守运行**：只创建来源可信的脚本；脚本路径被限制在工作目录内、超时 120s、输出上限并按 `output_limit` 截断。脚本 stdout 在进入 LLM 上下文或发送给用户前会脱敏，但脱敏不是唯一防线——不要在脚本里打印凭据。`mode="prompt"` 会调用模型产生费用。
 
 ## 当前状态
+
+v0.7.2：代码模块重组（纯物理移动，不改行为）——按架构层拆分为 `bus/`（总线核心 + events.db + backends）、`im/`（所有渠道统一：wecom 子包 + telegram/email/webhook）、`plugins/`（task_runner/dispatcher/scheduler）、`agent/`（core/pai/runner/compaction + `tools/` + `memory/`）；旧 `agent/events.py`、`nats_backend.py`、`channels.py`、`plugins.py`、`scheduler.py` 及 tools/memory 模块全部迁入新位置，import 全量修正。355 测试、100% 覆盖率。
+
+v0.7.1：定时任务（ScheduleJob）完整落地——`schedule_job`/`cancel_schedule`/`list_schedules` 三个工具；type+kwargs（once/interval/cron，cron 6 字段精确到秒）、系统生成 id、name 唯一+remark 审计、start_time/end_time 窗口；mode=prompt/notify 显式决定调不调 LLM，on_error=silent/notify；运行 Python 脚本、stdout 驱动；任务持久化在 events.db 的 schedules 表、重启恢复、执行写审计事件；WeComPlugin 补出站 sender 打通 outbound→企微；System Prompt 增加完整使用说明。355 测试、100% 覆盖率。
 
 v0.7.0：`vxbot init` 适配消息总线架构——企业微信改为可选绑定（跳过时由其它渠道插件驱动服务）；新增事件后端选择（inprocess/nats）与渠道插件配置（Telegram/Email/Webhook 的参数引导）；`--force` 扩展为重新绑定所有段。`cli.build_plugins` 仅在有企微凭据时注册 WeComPlugin，serve 在无企微时由其它插件驱动。326 测试、100% 覆盖率。
 

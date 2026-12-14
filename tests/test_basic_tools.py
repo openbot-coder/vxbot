@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from vxbot.agent import basic_tools as bt
+from vxbot.agent.tools import basic as bt
 
 
 @pytest.fixture()

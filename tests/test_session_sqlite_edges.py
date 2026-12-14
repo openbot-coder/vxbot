@@ -25,7 +25,7 @@ from pydantic_ai.messages import (
 )
 
 from vxbot import bot_cli
-from vxbot.agent.session import SQLiteConversationStore, extract_entry_text, message_role
+from vxbot.agent.memory.session import SQLiteConversationStore, extract_entry_text, message_role
 
 
 def _entry(message) -> ConversationEntry:
@@ -66,7 +66,7 @@ def test_extract_entry_text_edge_cases():
     # _content_texts 对鸭子类型对象的兜底分支
     from types import SimpleNamespace
 
-    from vxbot.agent.session import _content_texts
+    from vxbot.agent.memory.session import _content_texts
 
     assert _content_texts(None) == []
     assert _content_texts(123) == ["123"]

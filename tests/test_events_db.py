@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
-from vxbot.agent.events import EventStore
 from vxbot.bus import EventEnvelope
+from vxbot.bus.events import EventStore
 
 
 def test_fact_sync_write_and_query(tmp_path):

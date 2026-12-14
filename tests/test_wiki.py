@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from vxbot.agent import wiki as w
+from vxbot.agent.memory import wiki as w
 
 
 @pytest.fixture()

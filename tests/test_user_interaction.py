@@ -15,9 +15,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from vxbot.agent import interact
 from vxbot.agent.core import run_agent
 from vxbot.agent.runner import TaskRunner
+from vxbot.agent.tools import interact
 from vxbot.bus import TOPIC_IM_MESSAGE, MessageBus
 from vxbot.im.base import InboundMessage, MediaRef, QuestionBoard, format_answer
 from vxbot.im.wecom import outbound as outbound_mod

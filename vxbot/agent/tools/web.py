@@ -96,7 +96,7 @@ def web_search(
     output_limit: int = 8000,
 ) -> str:
     """搜索网页：Bing 主、DDG 备，返回标题/URL/摘要。"""
-    from ..util import truncate
+    from ...util import truncate
 
     if not query.strip():
         return "错误：查询词为空"
@@ -130,7 +130,7 @@ def web_fetch(
     output_limit: int = 8000,
 ) -> str:
     """抓取 URL 并转 Markdown；带 SSRF、下载字节与内容长度上限。"""
-    from ..util import truncate
+    from ...util import truncate
 
     safe, reason = is_safe_url(url, allow_local)
     if not safe:

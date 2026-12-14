@@ -8,7 +8,7 @@ from pydantic_ai.conversation import Conversation
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 
 from vxbot import bot_cli
-from vxbot.agent.session import SQLiteConversationStore
+from vxbot.agent.memory.session import SQLiteConversationStore
 
 
 def _seed(db_path, conversation_id: str, scope: str, texts: list[str]) -> None:

@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import types
 
-from vxbot.agent.plugins import OutboundDispatcher, TaskRunnerPlugin
 from vxbot.bus import EventBus
+from vxbot.plugins import OutboundDispatcher, TaskRunnerPlugin
 
 
 def make_cfg():

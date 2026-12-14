@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..util import redact_secrets
+from ...util import redact_secrets
 
 _SAFE_SCOPE_RE = re.compile(r"[^A-Za-z0-9_:\-]")
 MAX_RECORD_CHARS = 200_000  # 单条记录上限，防止异常输出撑爆磁盘
