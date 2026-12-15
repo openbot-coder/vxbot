@@ -55,12 +55,17 @@ def _is_exchange_block(block: list[ModelMessage]) -> bool:
 
 
 def split_blocks(messages: list[ModelMessage]) -> list[list[ModelMessage]]:
-    """按安全切口分块：未答工具调用与其结果不拆散（配对原子）。"""
+    """按安全切口分块：未答工具调用与其结果不拆散（配对原子）。
+
+    新用户轮次必然是新块的起点：工具调用与其结果不可能跨用户消息成对。
+    这条兜底很关键——工具调用被中断（无 return 的孤儿调用）时 open_ids 永不清空，
+    若只按 open_ids 判切口，其后整段历史会粘成一块，压缩退化为 no-op（issue #13）。
+    """
     blocks: list[list[ModelMessage]] = []
     current: list[ModelMessage] = []
     open_ids: set[str] = set()
     for msg in messages:
-        if current and not open_ids and not _has_tool_returns(msg):
+        if current and not _has_tool_returns(msg) and (not open_ids or _starts_user_turn(msg)):
             blocks.append(current)
             current = []
         current.append(msg)
@@ -107,11 +112,7 @@ def compact_messages(
     overhead = len(SUMMARY_TEMPLATE.format(omitted=0)) + 32
     # 尾部恒保留：最后一块（含正在回答的请求）+ 至多 1 个紧邻纯工具交换块（P1-5 加预算）
     tail_count = 1
-    while (
-        tail_count < len(rest)
-        and tail_count < TAIL_MAX_BLOCKS
-        and _is_exchange_block(rest[-tail_count - 1])
-    ):
+    while tail_count < len(rest) and tail_count < TAIL_MAX_BLOCKS and _is_exchange_block(rest[-tail_count - 1]):
         tail_count += 1
     tail = rest[-tail_count:]
     middle = rest[:-tail_count]
@@ -250,9 +251,13 @@ def clamp_oversized(messages: list[ModelMessage], max_chars: int) -> list[ModelM
                 if isinstance(part, (ToolCallPart, ToolReturnPart)):
                     # 这两类 part 有必填的 tool_name/tool_call_id，不能只传 content 重建
                     if isinstance(part, ToolReturnPart):
-                        parts.append(ToolReturnPart(tool_name=part.tool_name, content=clamped, tool_call_id=part.tool_call_id))
+                        parts.append(
+                            ToolReturnPart(tool_name=part.tool_name, content=clamped, tool_call_id=part.tool_call_id)
+                        )
                     else:
-                        parts.append(ToolCallPart(tool_name=part.tool_name, args=part.args, tool_call_id=part.tool_call_id))
+                        parts.append(
+                            ToolCallPart(tool_name=part.tool_name, args=part.args, tool_call_id=part.tool_call_id)
+                        )
                 else:
                     parts.append(part.__class__(content=clamped))
                 changed = True

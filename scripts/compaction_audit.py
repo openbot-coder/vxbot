@@ -84,9 +84,11 @@ def render(stats: dict) -> list[str]:
         warns.append(f"自检跳过 {counters['selfcheck_skip']} 次且无成功压缩（压缩失效）")
 
     if warns:
-        return [f"压缩自检告警（近 {stats['days']} 天）："] + [f"- {w}" for w in warns] + [
-            f"- counters: {json.dumps(counters, ensure_ascii=False)}"
-        ]
+        return (
+            [f"压缩自检告警（近 {stats['days']} 天）："]
+            + [f"- {w}" for w in warns]
+            + [f"- counters: {json.dumps(counters, ensure_ascii=False)}"]
+        )
     return []
 
 

@@ -120,7 +120,12 @@ def load_config() -> Config:
         raise SystemExit("AGENT_COMPACTION_FRACTION 必须是数字") from exc
     context_window = env_int("AGENT_CONTEXT_WINDOW", 128000)
     compaction_target_fraction = float(os.environ.get("AGENT_COMPACTION_TARGET_FRACTION") or "0.35")
-    compaction_summary = (os.environ.get("AGENT_COMPACTION_SUMMARY") or "").strip().lower() in ("1", "true", "yes", "on")
+    compaction_summary = (os.environ.get("AGENT_COMPACTION_SUMMARY") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     compaction_force_prune_after = env_int("AGENT_COMPACTION_FORCE_PRUNE_AFTER", 3)
     max_import_rounds = env_int("MAX_IMPORT_ROUNDS", 100)
     min_keep_rounds = env_int("MIN_KEEP_ROUNDS", 50)
