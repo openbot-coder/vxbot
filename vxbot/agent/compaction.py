@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import json
+
 import logging
 from typing import Any
 
@@ -182,7 +184,15 @@ def deduplicate_file_reads(messages: list[ModelMessage]) -> list[ModelMessage]:
     for msg in messages:
         for part in getattr(msg, "parts", []):
             if isinstance(part, ToolCallPart) and part.tool_name == "read_file":
-                path = str((part.args or {}).get("path", ""))
+                args = part.args
+                if isinstance(args, str):  # pydantic_ai 的 ToolCallPart.args 可能是原始 JSON 字符串
+                    try:
+                        args = json.loads(args)
+                    except (ValueError, TypeError):
+                        args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                path = str(args.get("path", ""))
                 path_of_call[part.tool_call_id] = path
                 last_call[path] = part.tool_call_id
     out: list[ModelMessage] = []
@@ -237,11 +247,15 @@ def clamp_oversized(messages: list[ModelMessage], max_chars: int) -> list[ModelM
             content = getattr(part, "content", None)
             if isinstance(content, str) and len(content) > max_chars:
                 half = max_chars // 2
-                parts.append(
-                    part.__class__(
-                        content=content[:half] + f"…[钳制 {len(content) - max_chars} 字符]…" + content[-half:]
-                    )
-                )
+                clamped = content[:half] + f"…[钳制 {len(content) - max_chars} 字符]…" + content[-half:]
+                if isinstance(part, (ToolCallPart, ToolReturnPart)):
+                    # 这两类 part 有必填的 tool_name/tool_call_id，不能只传 content 重建
+                    if isinstance(part, ToolReturnPart):
+                        parts.append(ToolReturnPart(tool_name=part.tool_name, content=clamped, tool_call_id=part.tool_call_id))
+                    else:
+                        parts.append(ToolCallPart(tool_name=part.tool_name, args=part.args, tool_call_id=part.tool_call_id))
+                else:
+                    parts.append(part.__class__(content=clamped))
                 changed = True
             else:
                 parts.append(part)
