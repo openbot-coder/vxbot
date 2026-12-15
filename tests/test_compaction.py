@@ -146,7 +146,7 @@ def test_compact_head_boundary_keeps_pairs_legal():
 
 def test_compact_history_hook_keeps_summary(tmp_path):
     """agent.compact_history 走 VxHarness 钩子：裁剪结果带固定栏目摘要，不再注入 memory.md。"""
-    cfg = SimpleNamespace(output_limit=100, agent_shell="bash", max_steps=5, state_dir=tmp_path)
+    cfg = SimpleNamespace(output_limit=100, agent_shell="bash", max_steps=5, state_dir=tmp_path, context_window=2000)
     agent = build_agent(cfg, model=TestModel())
     deps = AgentDeps(cfg=cfg)
     # 真实 run 形态：请求/响应交替（纯相邻请求会被框架合并成单条，无法切块）

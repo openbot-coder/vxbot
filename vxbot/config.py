@@ -42,6 +42,10 @@ class Config(BaseModel):
     compaction_fraction: float = Field(default=0.85, gt=0, le=1)
     # CompactionThreshold 按此窗口估算真实上下文；默认 128000（常见模型窗口）
     context_window: int = Field(default=128000, ge=1)
+    # issue #13 压缩治理：预算目标占窗口比例、摘要开关、连续失败转确定性裁剪阈值
+    compaction_target_fraction: float = Field(default=0.35, gt=0, le=1)
+    compaction_summary: bool = False
+    compaction_force_prune_after: int = Field(default=3, ge=1)
     # 轮次截断：历史超过 max_import_rounds 时截到最近 min_keep_rounds 轮
     max_import_rounds: int = Field(default=100, ge=1)
     min_keep_rounds: int = Field(default=50, ge=1)
@@ -115,6 +119,9 @@ def load_config() -> Config:
     except ValueError as exc:  # pragma: no cover - 非数字阈值，运行期配置错误
         raise SystemExit("AGENT_COMPACTION_FRACTION 必须是数字") from exc
     context_window = env_int("AGENT_CONTEXT_WINDOW", 128000)
+    compaction_target_fraction = float(os.environ.get("AGENT_COMPACTION_TARGET_FRACTION") or "0.35")
+    compaction_summary = (os.environ.get("AGENT_COMPACTION_SUMMARY") or "").strip().lower() in ("1", "true", "yes", "on")
+    compaction_force_prune_after = env_int("AGENT_COMPACTION_FORCE_PRUNE_AFTER", 3)
     max_import_rounds = env_int("MAX_IMPORT_ROUNDS", 100)
     min_keep_rounds = env_int("MIN_KEEP_ROUNDS", 50)
     return Config(
@@ -140,6 +147,9 @@ def load_config() -> Config:
         agent_shell=os.environ.get("AGENT_SHELL") or "auto",
         compaction_fraction=compaction_fraction,
         context_window=context_window,
+        compaction_target_fraction=compaction_target_fraction,
+        compaction_summary=compaction_summary,
+        compaction_force_prune_after=compaction_force_prune_after,
         max_import_rounds=max_import_rounds,
         min_keep_rounds=min_keep_rounds,
         log_level=_log_level({}),
@@ -260,6 +270,14 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         agent_shell=str(agent.get("shell") or os.environ.get("AGENT_SHELL") or "auto"),
         compaction_fraction=compaction_fraction,
         context_window=context_window,
+        compaction_target_fraction=float(
+            str(agent.get("compaction_target_fraction") or os.environ.get("AGENT_COMPACTION_TARGET_FRACTION") or "0.35")
+        ),
+        compaction_summary=agent.get("compaction_summary") is True
+        or str(agent.get("compaction_summary") or "").strip().lower() in ("1", "true", "yes", "on"),
+        compaction_force_prune_after=section_int(
+            agent, "compaction_force_prune_after", "AGENT_COMPACTION_FORCE_PRUNE_AFTER", 3
+        ),
         max_import_rounds=section_int(agent, "max_import_rounds", "MAX_IMPORT_ROUNDS", 100),
         min_keep_rounds=section_int(agent, "min_keep_rounds", "MIN_KEEP_ROUNDS", 50),
         log_level=_log_level(agent),

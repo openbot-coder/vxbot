@@ -37,7 +37,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
 
 from ..config import Config
-from . import compaction
+from . import compaction, compaction_stats
 from .memory import wiki as wiki_mod
 from .memory import worklog
 from .tools import basic as basic_tools
@@ -80,6 +80,7 @@ class AgentDeps(BaseModel):
     cached_tokens: int = 0
     output_tokens: int = 0
     empty_replies: int = 0
+    compaction_failures: int = 0  # 连续压缩自检失败次数（issue #13 P0-3）
     last_tool: dict[str, str] = Field(default_factory=dict)
     last_thinking: str = ""
     model: Any = None  # 子代理复用主代理模型（测试注入 FunctionModel 时尤其重要）
@@ -139,12 +140,19 @@ def truncate_by_rounds(messages: list[ModelMessage], max_rounds: int, min_rounds
     return [*rounds[0], notice, *[m for r in keep for m in r]]
 
 
+CLAMP_MAX_CHARS = 8000  # 单条消息文本钳制上限（确定性预处理，零 LLM）
+
+
 def make_context_processor(bundle: Path | None, max_rounds: int, min_rounds: int):
-    """先按轮次截断（确定性保底），再注入 memory 索引（高频变更沉到末尾）。"""
+    """先按轮次截断（确定性保底），再跑三档确定性预处理（issue #13 P0-1 挂接），最后注入 memory 索引。"""
     injector = make_index_injector(bundle)
 
     def processor(messages: list[ModelMessage]) -> list[ModelMessage]:
-        return injector(truncate_by_rounds(messages, max_rounds, min_rounds))
+        msgs = truncate_by_rounds(messages, max_rounds, min_rounds)
+        msgs = compaction.deduplicate_file_reads(msgs)
+        msgs = compaction.clear_old_tool_results(msgs)
+        msgs = compaction.clamp_oversized(msgs, CLAMP_MAX_CHARS)
+        return injector(msgs)
 
     return processor
 
@@ -268,15 +276,59 @@ class VxHarness(AbstractCapability[Any]):
         return response
 
     async def compact_history(self, ctx: RunContext[AgentDeps], request: CompactionRequest) -> CompactionResult | None:
-        """自写裁剪：保头尾 + 主模型事实摘要（阈值触发，只改视图、不动尾部）。"""
-        limit = max(4000, ctx.deps.cfg.output_limit * 3)
+        """自写裁剪：保头尾 + 可选事实摘要；统一 token 口径 + 自检 + 失败可见（issue #13）。"""
+        cfg = ctx.deps.cfg
+        state_dir = Path(getattr(cfg, "state_dir", "."))
+        window = int(getattr(cfg, "context_window", 0) or 128000)
+        target = float(getattr(cfg, "compaction_target_fraction", 0) or 0.35)
+        # 框架按 token 触发，预算也从窗口按同源 ~4 字符/token 换算（不再用 output_limit×3）
+        limit = max(4000, int(window * target * 4))
         notify_progress(ctx.deps.on_progress, phase="compacting", turn=ctx.deps.step, bypass=True)
-        # 找出将被省略的消息，用主模型抽事实；失败回退固定模板
+
         kept, _ = compaction.compact_messages(request.messages, limit)
         kept_ids = {id(m) for m in kept}
         omitted = [m for m in request.messages if id(m) not in kept_ids]
-        summary = await compaction.summarize_omitted(ctx.agent, omitted)
-        result = compaction.make_compaction_result(request, limit, omitted_text=summary)
+        result = compaction.make_compaction_result(request, limit)
+
+        # P0-3 自检：省略太少或压缩后估算仍超阈值 → 记 warning 并跳过本轮压缩
+        after = compaction.estimate_tokens(kept)
+        threshold = int(window * float(getattr(cfg, "compaction_fraction", 0) or 0.85))
+        if result is None or len(omitted) <= 1 or after >= threshold:
+            ctx.deps.compaction_failures += 1
+            compaction_stats.record_stat(state_dir, "selfcheck_skip")
+            logger.warning(
+                "压缩自检未通过并跳过：omitted=%d after≈%d tokens threshold≈%d（连续 %d 次）",
+                len(omitted),
+                after,
+                threshold,
+                ctx.deps.compaction_failures,
+            )
+            force_after = int(getattr(cfg, "compaction_force_prune_after", 0) or 3)
+            if ctx.deps.compaction_failures >= force_after:
+                # 连续失败 → 确定性裁剪：清旧工具结果 + 钳制超长（不调 LLM）
+                pruned = compaction.clear_old_tool_results(request.messages, keep_pairs=1)
+                pruned = compaction.clamp_oversized(pruned, 8000)
+                forced = compaction.make_compaction_result(pruned, limit)
+                compaction_stats.record_stat(state_dir, "forced_prune")
+                logger.warning("连续压缩失败，已改走确定性裁剪（清旧工具结果 + 钳制超长）")
+                ctx.deps.compaction_failures = 0
+                if forced is not None:
+                    result = forced
+                else:  # 确定性裁剪也无可切：本轮只能跳过，交由轮次截断兜底
+                    result = None
+        else:
+            ctx.deps.compaction_failures = 0
+            # P0-2 摘要默认关闭：显式开启且省略量足够时才调用主模型，失败由 summarize_omitted 记 warning
+            if bool(getattr(cfg, "compaction_summary", False)) and len(omitted) > 2:
+                summary = await compaction.summarize_omitted(ctx.agent, omitted)
+                compaction_stats.record_stat(state_dir, "summary_ok" if summary else "summary_failed")
+                if summary:
+                    result = compaction.make_compaction_result(request, limit, omitted_text=summary)
+            else:
+                compaction_stats.record_stat(state_dir, "template_fallback")
+
+        if result is not None:
+            compaction_stats.record_stat(state_dir, "compacted")
         notify_progress(
             ctx.deps.on_progress,
             phase="compacted",

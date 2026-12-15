@@ -170,3 +170,24 @@ def test_bot_cli_main_dispatch_wiki(tmp_path, capsys):
     except SystemExit as exc:
         assert exc.code == 2
     assert "bot-cli" in capsys.readouterr().out
+
+
+def test_bot_cli_compaction_stats(tmp_path, capsys):
+    from vxbot.agent import compaction_stats
+
+    # 无统计文件
+    try:
+        bot_cli.main(["compaction-stats", "--workspace", str(tmp_path), "--state-dir", str(tmp_path)])
+    except SystemExit as exc:
+        assert exc.code == 0
+    assert "暂无压缩统计" in capsys.readouterr().out
+
+    compaction_stats.record_stat(tmp_path, "compacted")
+    compaction_stats.record_stat(tmp_path, "selfcheck_skip")
+    try:
+        bot_cli.main(["compaction-stats", "--workspace", str(tmp_path), "--state-dir", str(tmp_path)])
+    except SystemExit as exc:
+        assert exc.code == 0
+    out = capsys.readouterr().out
+    assert "compacted: 1" in out
+    assert "selfcheck_skip: 1" in out

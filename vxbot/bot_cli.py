@@ -7,6 +7,7 @@
   wiki-ingest     从文件沉淀一条知识到 wiki
   wiki-lint       体检 wiki（孤儿页/断链/过期）
   wiki-graph      重建 wiki 关系图 graph.json
+  compaction-stats 查看压缩治理统计（自检跳过/强制裁剪/摘要成败计数）
 """
 
 from __future__ import annotations
@@ -36,6 +37,8 @@ USAGE = """bot-cli：vxbot 管理命令行
                                      体检 wiki，输出 ERROR/WARN
   bot-cli wiki-graph [--workspace DIR] [--state-dir DIR]
                                      重建 graph.json 并打印统计
+  bot-cli compaction-stats [--workspace DIR] [--state-dir DIR]
+                                     查看压缩治理统计（issue #13）
   bot-cli --help
 
 默认状态目录：<workspace>/.vxbot；库文件 <state_dir>/sessions.db。
@@ -183,6 +186,18 @@ def cmd_wiki_graph(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_compaction_stats(args: argparse.Namespace) -> int:
+    from .agent import compaction_stats
+
+    stats = compaction_stats.read_stats(_state_dir(args))
+    if not stats:
+        print("暂无压缩统计（state_dir 下无 compaction_stats.json）")
+        return 0
+    for key in sorted(stats):
+        print(f"{key}: {stats[key]}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
     if any(arg in ("-h", "--help") for arg in argv) or not argv:
@@ -225,6 +240,10 @@ def main(argv: list[str] | None = None) -> None:
         args = common.parse_args(rest)
         setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
         raise SystemExit(cmd_wiki_graph(args))
+    if command == "compaction-stats":
+        args = common.parse_args(rest)
+        setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
+        raise SystemExit(cmd_compaction_stats(args))
 
     print(USAGE)
     raise SystemExit(2)

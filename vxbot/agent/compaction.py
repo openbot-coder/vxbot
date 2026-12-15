@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from pydantic_ai.capabilities import CompactionRequest, CompactionResult
@@ -20,6 +21,11 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.usage import RequestUsage
+
+logger = logging.getLogger(__name__)
+
+HEAD_MAX_CHARS = 40_000  # 约 1 万 token：头部块超过则先清旧工具结果
+TAIL_MAX_BLOCKS = 2  # 尾部只留最后一块 + 紧邻 1 个纯工具交换块
 
 SUMMARY_TEMPLATE = (
     "[上下文已裁剪，省略 {omitted} 条历史消息。\n"
@@ -76,6 +82,11 @@ def _size(messages: list[ModelMessage]) -> int:
     )
 
 
+def estimate_tokens(messages: list[ModelMessage]) -> int:
+    """按框架同源的约 4 字符/token 粗估历史 token 数（自检用）。"""
+    return max(1, _size(messages) // 4)
+
+
 def compact_messages(
     messages: list[ModelMessage], limit: int, omitted_text: str | None = None
 ) -> tuple[list[ModelMessage], CompactionPart | None]:
@@ -90,10 +101,16 @@ def compact_messages(
     if len(blocks) <= 2:
         return list(messages), None
     head, rest = blocks[0], blocks[1:]
+    if _size(head) > HEAD_MAX_CHARS:
+        head = clear_old_tool_results(head, keep_pairs=1)
     overhead = len(SUMMARY_TEMPLATE.format(omitted=0)) + 32
-    # 尾部恒保留：最后一块（含正在回答的请求）+ 紧邻其前的纯工具交换块
+    # 尾部恒保留：最后一块（含正在回答的请求）+ 至多 1 个紧邻纯工具交换块（P1-5 加预算）
     tail_count = 1
-    while tail_count < len(rest) and _is_exchange_block(rest[-tail_count - 1]):
+    while (
+        tail_count < len(rest)
+        and tail_count < TAIL_MAX_BLOCKS
+        and _is_exchange_block(rest[-tail_count - 1])
+    ):
         tail_count += 1
     tail = rest[-tail_count:]
     middle = rest[:-tail_count]
@@ -141,7 +158,8 @@ def make_compaction_result(
     omitted_text: str | None = None,
 ) -> CompactionResult | None:
     """把 compact_messages 的产物包装成 CompactionResult。"""
-    messages, part = compact_messages(request.messages, limit, omitted_text=omitted_text)
+    src = request if isinstance(request, list) else request.messages
+    messages, part = compact_messages(src, limit, omitted_text=omitted_text)
     if part is None:
         return None
     summary_index = next(i for i, m in enumerate(messages) if any(p is part for p in m.parts))
@@ -159,27 +177,34 @@ def make_compaction_result(
 
 def deduplicate_file_reads(messages: list[ModelMessage]) -> list[ModelMessage]:
     """同一路径的 read_file 结果只保留最近一次，更早的替换为占位符。"""
-    seen: set[str] = set()
-    out: list[ModelMessage] = []
+    path_of_call: dict[str, str] = {}
+    last_call: dict[str, str] = {}
     for msg in messages:
-        parts = []
         for part in getattr(msg, "parts", []):
             if isinstance(part, ToolCallPart) and part.tool_name == "read_file":
                 path = str((part.args or {}).get("path", ""))
-                if path in seen:
-                    parts.append(ToolCallPart(tool_name=part.tool_name, args=part.args, tool_call_id=part.tool_call_id))
-                    continue
-                seen.add(path)
+                path_of_call[part.tool_call_id] = path
+                last_call[path] = part.tool_call_id
+    out: list[ModelMessage] = []
+    for msg in messages:
+        parts = []
+        changed = False
+        for part in getattr(msg, "parts", []):
             if isinstance(part, ToolReturnPart) and part.tool_name == "read_file":
-                # 结果不重复携带内容：调用侧已知道路径，重复结果多为噪声
-                parts.append(
-                    ToolReturnPart(
-                        tool_name=part.tool_name, content="[已去重，见最近一次读取]", tool_call_id=part.tool_call_id
+                path = path_of_call.get(part.tool_call_id, "")
+                if last_call.get(path) != part.tool_call_id:
+                    # 非最近一次读取：结果不重复携带内容，调用侧已知路径
+                    parts.append(
+                        ToolReturnPart(
+                            tool_name=part.tool_name,
+                            content="[已去重，见最近一次读取]",
+                            tool_call_id=part.tool_call_id,
+                        )
                     )
-                )
-                continue
+                    changed = True
+                    continue
             parts.append(part)
-        out.append(msg.__class__(parts=parts))
+        out.append(msg.__class__(parts=parts) if changed else msg)
     return out
 
 
@@ -203,10 +228,11 @@ def clear_old_tool_results(messages: list[ModelMessage], keep_pairs: int = 3) ->
 
 
 def clamp_oversized(messages: list[ModelMessage], max_chars: int) -> list[ModelMessage]:
-    """钳制超长单条消息的文本内容（保留头尾），工具参数不动。"""
+    """钳制超长单条消息的文本内容（保留头尾），工具参数不动；未改动消息保持原对象。"""
     out: list[ModelMessage] = []
     for msg in messages:
         parts = []
+        changed = False
         for part in getattr(msg, "parts", []):
             content = getattr(part, "content", None)
             if isinstance(content, str) and len(content) > max_chars:
@@ -216,9 +242,10 @@ def clamp_oversized(messages: list[ModelMessage], max_chars: int) -> list[ModelM
                         content=content[:half] + f"…[钳制 {len(content) - max_chars} 字符]…" + content[-half:]
                     )
                 )
+                changed = True
             else:
                 parts.append(part)
-        out.append(msg.__class__(parts=parts))
+        out.append(msg.__class__(parts=parts) if changed else msg)
     return out
 
 
@@ -250,5 +277,6 @@ async def summarize_omitted(agent: Any, omitted: list[ModelMessage]) -> str | No
         result = await agent.run(SUMMARY_INSTRUCTIONS + "\n---\n" + "\n".join(parts)[:20000])
         text = str(result.output).strip()
         return text or None
-    except Exception:  # pragma: no cover - 摘要失败回退模板
+    except Exception as exc:  # 摘要失败必须可见（issue #13 P0-2）
+        logger.warning("事实摘要失败，回退固定模板：%s: %s", type(exc).__name__, exc)
         return None
