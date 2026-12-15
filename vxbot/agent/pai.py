@@ -590,10 +590,17 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
                 verified_by="",  # 不采信模型自报的 human:xxx，人工审核只能由维护者编辑 frontmatter
                 stale_days=stale_days,
             )
-        except OSError as exc:  # 旁路落盘失败不终止 LLM 主调用（issue #9）
+        except OSError as exc:  # 旁路落盘失败不终止 LLM 主调用（issue #9/#10）
             logger.warning(f"memory 写入失败（不影响主流程）：{type(exc).__name__}: {exc}")
             return f"记忆写入失败（{type(exc).__name__}），本次内容未保存，可稍后重试。"
-        graph = await asyncio.to_thread(wiki_mod.build_graph, bundle)
+        try:
+            graph = await asyncio.to_thread(wiki_mod.build_graph, bundle)
+        except OSError as exc:  # 图重建同样落盘，失败不终止主调用（issue #10）
+            logger.warning(f"memory 关系图重建失败（不影响主流程）：{type(exc).__name__}: {exc}")
+            return (
+                f"[{'新建' if created else '已存在（未改动）'}] {path.relative_to(bundle).as_posix()}；"
+                f"关系图重建失败（{type(exc).__name__}），知识已保存，可稍后用 reflex 体检。"
+            )
         s = graph["stats"]
         action = "新建" if created else "已存在（未改动）"
         lines = [

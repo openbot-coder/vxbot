@@ -95,6 +95,21 @@ def _caused_by(exc: BaseException, kind: type[BaseException]) -> bool:
     return False
 
 
+def _is_compaction_assertion(exc: BaseException) -> bool:
+    """是否为 pydantic-ai 压缩结果校验断言（issue #12）：本地算法问题，非模型/网关错误。
+
+    框架 `_check_compaction_result` 抛的 UserError 消息含 CompactionResult/part 特征。
+    """
+    seen = 0
+    while exc is not None and seen < 10:
+        msg = str(exc)
+        if "CompactionResult" in msg or "compacted by" in msg:
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
+
+
 async def _save_captured(store: SQLiteConversationStore, captured, scope: str) -> None:
     """失败路径保底：把已产生的回合 append 落盘，同任务复跑可续。"""
     conv = getattr(captured, "conversation", None)
@@ -140,6 +155,13 @@ async def run_agent(
                 await _save_captured(store, captured, scope)
                 if _caused_by(exc, EmptyReplyExceeded):
                     return f"模型连续 {EMPTY_LIMIT} 轮空回复，任务未完成。"
+                if _is_compaction_assertion(exc):
+                    # issue #12：压缩算法断言失败不是网关/模型问题，文案要区分排障方向
+                    logger.error(f"上下文压缩算法断言失败：{type(exc).__name__}: {exc}")
+                    return (
+                        f"上下文压缩算法错误（本地断言失败，非模型/网关问题）：{type(exc).__name__}: {exc}\n"
+                        "原始历史已保留在会话库，可用 bot-cli session-search 检索；请把本条消息反馈给维护者。"
+                    )
                 logger.error(f"LLM 调用终止：{type(exc).__name__}: {exc}")
                 return f"LLM 调用失败，任务未完成：{type(exc).__name__}: {exc}"
             except BaseException:

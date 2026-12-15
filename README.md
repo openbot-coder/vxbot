@@ -460,10 +460,12 @@ docker run -d --name vxbot --restart unless-stopped \
 6. 不要把宿主机 SSH 私钥、云凭证直接挂进容器，改用短期令牌。
 7. **容器内 `.env`、环境变量和绑定挂载的目录对 Agent 完全可读**：模型可自行 `cat .env`，输出会进入日志、LLM 上下文，并可能经企业微信回复外发。只放可泄露的凭据，并限制出站网络。
 8. 代码内已限制单条命令超时、Agent 最大轮数和输出长度，但这些不是权限边界；危险操作仍需人工确认或审计日志。
-9. 配置文件、会话库、日志与工具输出已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。
+9. 配置文件、会话库、日志、工具输出与 memory 知识库已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。人工编辑 memory/ 需以 qbot/机器人同 uid 操作（或进入容器用 sudo）。
 10. **定时任务脚本以工作目录权限后台无人值守运行**：只创建来源可信的脚本；脚本路径被限制在工作目录内、超时 120s、输出上限并按 `output_limit` 截断。脚本 stdout 在进入 LLM 上下文或发送给用户前会脱敏，但脱敏不是唯一防线——不要在脚本里打印凭据。`mode="prompt"` 会调用模型产生费用。
 
 ## 当前状态
+
+v0.7.3：修复三个审查 issue——#10 `remember` 的 `build_graph` 落盘失败降级（不再中断 LLM 主调用）；#12 补「连续两次压缩」回归测试（框架 `_check_compaction_result` 校验）并区分「本地压缩断言」与「LLM 调用失败」错误文案；#11 决策保持 memory 落盘 0600 权限并在安全须知补充说明。362 测试、100% 覆盖率。
 
 v0.7.2：代码模块重组（纯物理移动，不改行为）——按架构层拆分为 `bus/`（总线核心 + events.db + backends）、`im/`（所有渠道统一：wecom 子包 + telegram/email/webhook）、`plugins/`（task_runner/dispatcher/scheduler）、`agent/`（core/pai/runner/compaction + `tools/` + `memory/`）；旧 `agent/events.py`、`nats_backend.py`、`channels.py`、`plugins.py`、`scheduler.py` 及 tools/memory 模块全部迁入新位置，import 全量修正。355 测试、100% 覆盖率。
 
