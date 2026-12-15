@@ -164,3 +164,38 @@ def test_double_compaction_passes_framework_check():
     parts = [p for m in r2.messages for p in getattr(m, "parts", []) if isinstance(p, CompactionPart)]
     assert parts, "压缩结果应含摘要 part"
     assert parts[-1] is r2.part, "新摘要必须是最后一个 CompactionPart"
+
+
+def test_unclosed_call_old_part_in_tail_passes():
+    """issue #12 真实触发机制回归（生产实测复现）：
+
+    轮次截断丢弃工具 return 而保留 call（steer 把 call/return 分到不同轮）→
+    open_ids 永不闭合 → 旧 part 所在块吞到历史末尾成为「最后块」→
+    tail_count 从 1 起算使最后块无条件进 tail → 旧 part 落在新 part 之后 →
+    框架身份比对失败。修复：新 part 放到 tail 中最后一个旧 part 之后。
+    """
+    old_part_msg = req(CompactionPart(content="[旧摘要]"))
+    given = [
+        req(UserPromptPart(content="original task" + "T" * 300)),  # head
+        req(UserPromptPart(content="middle round" + "M" * 600)),  # middle（触发压缩）
+        resp(TextPart(content="go"), ToolCallPart(tool_name="bash", args={}, tool_call_id="a")),  # call 永不闭合
+        old_part_msg,  # 加入同一块（open 非空）
+        req(UserPromptPart(content="current request")),  # 仍在同一块
+    ]
+
+    r = c.make_compaction_result(_Req(given), 500)
+    assert r is not None, "应触发压缩"
+    _check(r, given)
+
+    # 新 part 必须是最后一个 CompactionPart（旧 part 在其之前）
+    parts = [p for m in r.messages for p in getattr(m, "parts", []) if isinstance(p, CompactionPart)]
+    assert parts[-1] is r.part, "新摘要必须是最后一个 CompactionPart"
+    # 旧 part 保留在新 part 之前（未被丢弃，只是位置调整）
+    old_part_obj = old_part_msg.parts[0]
+    old_idx = next(i for i, m in enumerate(r.messages) if any(p is old_part_obj for p in m.parts))
+    new_idx = next(i for i, m in enumerate(r.messages) if r.part in m.parts)
+    assert old_idx < new_idx, "旧 part 必须在新 part 之前"
+    # 当前请求仍在（尾部保留）
+    assert any(
+        isinstance(p, UserPromptPart) and "current request" in str(p.content) for m in r.messages for p in m.parts
+    ), "当前请求必须保留"

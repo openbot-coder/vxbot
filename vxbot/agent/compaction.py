@@ -113,7 +113,26 @@ def compact_messages(
         return list(messages), None
     body = omitted_text or SUMMARY_TEMPLATE.format(omitted=sum(len(b) for b in omitted))
     part = CompactionPart(content=body)
-    return [*head, *sum(early, []), ModelRequest(parts=[part]), *sum(tail, [])], part
+    tail_flat = sum(tail, [])
+    new_part_msg = ModelRequest(parts=[part])
+    # issue #12：tail 中可能含旧 CompactionPart（轮次截断丢 return 使未闭合 call 的块
+    # 吞到末尾成为最后块，被无条件收进 tail）。此时新 part 必须放在最后一个旧 part
+    # 之后，否则旧 part 成为「最新 CompactionPart」，框架身份比对失败。
+    last_old = _last_part_index(tail_flat)
+    if last_old is None:
+        return [*head, *sum(early, []), new_part_msg, *tail_flat], part
+    return (
+        [*head, *sum(early, []), *tail_flat[: last_old + 1], new_part_msg, *tail_flat[last_old + 1 :]],
+        part,
+    )
+
+
+def _last_part_index(tail: list[ModelMessage]) -> int | None:
+    """tail 中最后一个含 CompactionPart 的消息下标；没有则 None。"""
+    for i in range(len(tail) - 1, -1, -1):
+        if any(isinstance(p, CompactionPart) for p in tail[i].parts):
+            return i
+    return None
 
 
 def make_compaction_result(

@@ -465,6 +465,8 @@ docker run -d --name vxbot --restart unless-stopped \
 
 ## 当前状态
 
+v0.7.4：修复 issue #12 生产实测触发的压缩断言失败——根因为轮次截断跨轮丢弃工具 return 保留 call，导致 `open_ids` 永不闭合、旧 CompactionPart 块吞到历史末尾成为最后块被无条件收进 tail，旧 part 落在新 part 之后触发框架身份比对失败；修复为 tail 含旧 part 时新 part 插到最后一个旧 part 之后（正常路径零改动），并以真实触发机制补回归测试。363 测试、100% 覆盖率。
+
 v0.7.3：修复三个审查 issue——#10 `remember` 的 `build_graph` 落盘失败降级（不再中断 LLM 主调用）；#12 补「连续两次压缩」回归测试（框架 `_check_compaction_result` 校验）并区分「本地压缩断言」与「LLM 调用失败」错误文案；#11 决策保持 memory 落盘 0600 权限并在安全须知补充说明。362 测试、100% 覆盖率。
 
 v0.7.2：代码模块重组（纯物理移动，不改行为）——按架构层拆分为 `bus/`（总线核心 + events.db + backends）、`im/`（所有渠道统一：wecom 子包 + telegram/email/webhook）、`plugins/`（task_runner/dispatcher/scheduler）、`agent/`（core/pai/runner/compaction + `tools/` + `memory/`）；旧 `agent/events.py`、`nats_backend.py`、`channels.py`、`plugins.py`、`scheduler.py` 及 tools/memory 模块全部迁入新位置，import 全量修正。355 测试、100% 覆盖率。
