@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from types import SimpleNamespace
 
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
@@ -24,7 +25,7 @@ def make_cfg(tmp_path):
         output_limit=50,
         workdir=str(tmp_path),
         state_dir=tmp_path,
-        agent_shell="powershell",
+        agent_shell="powershell" if os.name == "nt" else "bash",
         wiki_stale_days=90,
         wiki_min_trust="unverified",
         compaction_fraction=0.85,
@@ -77,7 +78,9 @@ def test_worklog_tools_via_agent(tmp_path):
 
 def test_bash_adds_worklog_handle(tmp_path):
     cfg = make_cfg(tmp_path)
-    texts = run_tool("bash", {"command": "Write-Output ('x' * 200)", "description": "测试"}, cfg, AgentDeps(cfg=cfg))
+    # 输出超过 output_limit（50 字符）才触发 WorkLog；命令需跨平台（POSIX 用 bash，Windows 用 powershell）
+    command = "Write-Output ('x' * 200)" if os.name == "nt" else "printf 'x%.0s' $(seq 1 200)"
+    texts = run_tool("bash", {"command": command, "description": "测试"}, cfg, AgentDeps(cfg=cfg))
     assert "WorkLog" in texts and "read_work_log" in texts
 
 
