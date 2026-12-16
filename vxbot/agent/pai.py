@@ -80,6 +80,8 @@ class AgentDeps(BaseModel):
     cached_tokens: int = 0
     output_tokens: int = 0
     empty_replies: int = 0
+    stream_mode: bool = False  # run_stream 下 ModelRetry 不可用，空回复/截断 nudge 由 core 重跑（issue #16）
+    truncated_last: bool = False  # 最近一条响应 finish_reason=length
     compaction_failures: int = 0  # 连续压缩自检失败次数（issue #13 P0-3）
     last_tool: dict[str, str] = Field(default_factory=dict)
     last_thinking: str = ""
@@ -262,7 +264,9 @@ class VxHarness(AbstractCapability[Any]):
                 output_tokens=deps.output_tokens,
                 description=f"模型空回复 {deps.empty_replies}/{EMPTY_LIMIT}，已提示重试",
             )
-            raise ModelRetry(EMPTY_NUDGE)
+            if not deps.stream_mode:
+                raise ModelRetry(EMPTY_NUDGE)
+            return response
         if not calls and response.finish_reason == "length":
             logger.debug("[harness] 输出被截断（finish_reason=length），提示模型继续")
             notify_progress(
@@ -271,8 +275,12 @@ class VxHarness(AbstractCapability[Any]):
                 turn=deps.step,
                 description="输出被截断，已提示继续",
             )
-            raise ModelRetry(TRUNCATION_NUDGE)
+            deps.truncated_last = True
+            if not deps.stream_mode:
+                raise ModelRetry(TRUNCATION_NUDGE)
+            return response
         deps.empty_replies = 0
+        deps.truncated_last = False
         return response
 
     async def compact_history(self, ctx: RunContext[AgentDeps], request: CompactionRequest) -> CompactionResult | None:

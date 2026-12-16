@@ -7,6 +7,8 @@ steer 队列、附件内容构建、步数/计费页脚。
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import logging
 import sqlite3
 import threading
@@ -17,12 +19,12 @@ from typing import Any
 from pydantic_ai import capture_run_conversation
 from pydantic_ai.conversation_store import ConversationConflict
 from pydantic_ai.exceptions import UsageLimitExceeded
-from pydantic_ai.messages import BinaryContent, UserPromptPart
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
+from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ..config import Config
 from .memory.session import SQLiteConversationStore, load_latest, task_key
-from .pai import EMPTY_LIMIT, AgentDeps, EmptyReplyExceeded, build_agent
+from .pai import EMPTY_LIMIT, EMPTY_NUDGE, TRUNCATION_NUDGE, AgentDeps, EmptyReplyExceeded, build_agent
 
 logger = logging.getLogger(__name__)
 
@@ -134,40 +136,81 @@ async def run_agent(
     # 会话 scope：调用方给定（IM 按 chat 续接，追问带上文）；缺省按任务文本哈希（--once 一次性任务）
     scope = scope or task_key(task)
     deps = AgentDeps(cfg=cfg, on_progress=on_progress, steer=steer, model=model, im=im, scope=scope)
+    deps.stream_mode = True  # core 统一走 run_stream，pai 的 ModelRetry nudge 由 core 重跑替代（issue #16）
     store = SQLiteConversationStore(Path(cfg.state_dir) / "sessions.db")
     deps.store = store
     agent = build_agent(cfg, model=model)
     try:
         conversation = await load_latest(store, scope)
 
-        with capture_run_conversation() as captured:
-            try:
-                result = await agent.run(
-                    build_user_content(task, attachments),
-                    deps=deps,
-                    conversation=conversation,
-                    usage_limits=UsageLimits(request_limit=cfg.max_steps),
-                )
-            except UsageLimitExceeded:
-                await _save_captured(store, captured, scope)  # pragma: no cover - 达到步数上限
-                return f"已达最大步数 {cfg.max_steps}，任务未完成。"
-            except Exception as exc:
-                await _save_captured(store, captured, scope)
-                if _caused_by(exc, EmptyReplyExceeded):
-                    return f"模型连续 {EMPTY_LIMIT} 轮空回复，任务未完成。"
-                if _is_compaction_assertion(exc):
-                    # issue #12：压缩算法断言失败不是网关/模型问题，文案要区分排障方向
-                    logger.error(f"上下文压缩算法断言失败：{type(exc).__name__}: {exc}")
-                    return (
-                        f"上下文压缩算法错误（本地断言失败，非模型/网关问题）：{type(exc).__name__}: {exc}\n"
-                        "原始历史已保留在会话库，可用 bot-cli session-search 检索；请把本条消息反馈给维护者。"
+        # capture_run_conversation 只捕获其内的第一次 run；nudge 重跑在循环内各自捕获，
+        # 保证异常路径落盘的是「当轮」的完整会话（issue #16）。
+        nudges = 0
+        while True:
+            prompt = build_user_content(task, attachments) if nudges == 0 else None
+            with capture_run_conversation() as captured:
+                try:
+                    stream_rc = agent.run_stream(
+                        prompt,
+                        deps=deps,
+                        conversation=conversation,
+                        usage_limits=UsageLimits(request_limit=cfg.max_steps),
                     )
-                logger.error(f"LLM 调用终止：{type(exc).__name__}: {exc}")
-                return f"LLM 调用失败，任务未完成：{type(exc).__name__}: {exc}"
-            except BaseException:
-                # 取消/中断（CancelledError 不是 Exception）：保底落盘后原样抛出
-                await _save_captured(store, captured, scope)
-                raise
+                    if not hasattr(stream_rc, "__aenter__"):
+                        # capture_run_conversation 的包装 agent 下，run_stream 是裸 async generator
+                        @contextlib.asynccontextmanager
+                        async def _cm(gen):
+                            try:
+                                async for _streamed in gen:
+                                    yield _streamed
+                            finally:
+                                await gen.aclose()
+                        stream_rc = _cm(stream_rc)
+                    async with stream_rc as streamed:
+                        # 增量文本经 progress 事件广播（phase=streaming），IM 桥接层负责节流渲染
+                        async for partial in streamed.stream_text(debounce_by=1.0):
+                            if on_progress is not None and partial:
+                                try:
+                                    on_progress({"phase": "streaming", "partial": partial})
+                                except Exception:  # 进度广播失败不影响主流程
+                                    logger.debug("streaming progress 回调失败", exc_info=True)
+                        await streamed.get_output()
+                    # 会话收口发生在 async with 退出时：result 必须在退出后再取，否则缺最后一条消息
+                    result = streamed.result
+                except UsageLimitExceeded:
+                    await _save_captured(store, captured, scope)  # pragma: no cover - 达到步数上限
+                    return f"已达最大步数 {cfg.max_steps}，任务未完成。"
+                except Exception as exc:
+                    await _save_captured(store, captured, scope)
+                    if _caused_by(exc, EmptyReplyExceeded):
+                        return f"模型连续 {EMPTY_LIMIT} 轮空回复，任务未完成。"
+                    if _is_compaction_assertion(exc):
+                        # issue #12：压缩算法断言失败不是网关/模型问题，文案要区分排障方向
+                        logger.error(f"上下文压缩算法断言失败：{type(exc).__name__}: {exc}")
+                        return (
+                            f"上下文压缩算法错误（本地断言失败，非模型/网关问题）：{type(exc).__name__}: {exc}\n"
+                            "原始历史已保留在会话库，可用 bot-cli session-search 检索；请把本条消息反馈给维护者。"
+                        )
+                    logger.error(f"LLM 调用终止：{type(exc).__name__}: {exc}")
+                    return f"LLM 调用失败，任务未完成：{type(exc).__name__}: {exc}"
+                except BaseException:
+                    # 取消/中断（CancelledError 不是 Exception）：保底落盘后原样抛出
+                    await _save_captured(store, captured, scope)
+                    raise
+            # run_stream 下 ModelRetry 不可用：空回复/截断由 core 追加 nudge 消息重跑
+            text_out = str(result.output or "").strip()
+            if (text_out and not deps.truncated_last) or nudges >= EMPTY_LIMIT:
+                break
+            nudges += 1
+            deps.truncated_last = False
+            nudge = EMPTY_NUDGE if not text_out else TRUNCATION_NUDGE
+            # 以本次 run 的结果会话为基底重跑（usage 清零防步数跨任务累计；user_prompt=None 防任务重复入历史）
+            conversation = dataclasses.replace(
+                result.conversation,
+                usage=RunUsage(),
+                messages=list(result.conversation.messages)
+                + [ModelRequest(parts=[UserPromptPart(content=nudge)])],
+            )
 
         try:
             await store.save(result, scope=scope)
