@@ -22,13 +22,10 @@ from pydantic_ai.capabilities import (
     ProcessHistory,
 )
 from pydantic_ai.messages import (
-    ModelMessage,
-    ModelRequest,
     ModelResponse,
     TextPart,
     ThinkingPart,
     ToolCallPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.openai import OpenAIChatModel
@@ -96,12 +93,12 @@ from .context import (  # noqa: E402
     estimate_tokens,
     make_compaction_result,
     make_context_processor,
-    make_index_injector,
+    make_index_injector,  # noqa: F401 再导出：测试与外部从 vxbot.agent.pai 导入
     prepare_for_compact,
     record_stat,
     should_compact,
     summarize_omitted,
-    truncate_by_rounds,
+    truncate_by_rounds,  # noqa: F401 再导出：同上
     visible_messages,
 )
 

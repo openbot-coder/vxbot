@@ -5,12 +5,12 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from pydantic_ai.capabilities import CompactionRequest, CompactionResult
+from pydantic_ai.capabilities import CompactionResult
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest
 from pydantic_ai.usage import RequestUsage
 
-from .budget import estimate_tokens
 from .blocks import TAIL_MAX_BLOCKS, TAIL_MAX_CHARS, is_exchange_block, split_blocks
+from .budget import estimate_tokens
 from .transforms import HEAD_MAX_CHARS, clamp_oversized, clear_old_tool_results, prepare_for_compact
 
 logger = logging.getLogger(__name__)
