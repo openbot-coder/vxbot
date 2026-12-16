@@ -279,7 +279,10 @@ class EventBus:
 
     async def start_plugins(self) -> None:
         for plugin in self._plugins.values():
-            await plugin.start()
+            try:
+                await plugin.start()
+            except Exception as exc:  # noqa: BLE001 - 单插件启动失败不得阻断其它插件
+                logger.error(f"插件启动失败（{plugin.name}）：{type(exc).__name__}: {exc}")
 
     async def stop_plugins(self) -> None:
         for plugin in reversed(list(self._plugins.values())):
