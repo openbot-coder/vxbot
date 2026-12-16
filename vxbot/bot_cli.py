@@ -187,9 +187,9 @@ def cmd_wiki_graph(args: argparse.Namespace) -> int:
 
 
 def cmd_compaction_stats(args: argparse.Namespace) -> int:
-    from .agent import compaction_stats
+    from .agent.context import read_stats
 
-    stats = compaction_stats.read_stats(_state_dir(args))
+    stats = read_stats(_state_dir(args))
     if not stats:
         print("暂无压缩统计（state_dir 下无 compaction_stats.json）")
         return 0

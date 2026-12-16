@@ -173,7 +173,7 @@ def test_bot_cli_main_dispatch_wiki(tmp_path, capsys):
 
 
 def test_bot_cli_compaction_stats(tmp_path, capsys):
-    from vxbot.agent import compaction_stats
+    from vxbot.agent.context import stats as compaction_stats
 
     # 无统计文件
     try:

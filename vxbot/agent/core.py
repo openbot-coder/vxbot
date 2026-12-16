@@ -7,6 +7,7 @@ steer 队列、附件内容构建、步数/计费页脚。
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import sqlite3
 import threading
@@ -15,12 +16,14 @@ from pathlib import Path
 from typing import Any
 
 from pydantic_ai import capture_run_conversation
+from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai.conversation_store import ConversationConflict
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import BinaryContent, UserPromptPart
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ..config import Config
+from .context import visible_messages
 from .memory.session import SQLiteConversationStore, load_latest, task_key
 from .pai import EMPTY_LIMIT, AgentDeps, EmptyReplyExceeded, build_agent
 
@@ -55,18 +58,42 @@ class Steer:
         return pending
 
 
+def downsample_image(data: bytes, max_side: int = 1280, quality: int = 85) -> bytes:
+    """压到最长边 max_side 的 JPEG，避免原图 base64 撑爆上下文（issue #1）。失败原样返回。"""
+    try:
+        from io import BytesIO
+
+        from PIL import Image
+    except ImportError:  # pragma: no cover - 无 Pillow 时放行原图
+        return data
+    try:
+        img = Image.open(BytesIO(data))
+        img.thumbnail((max_side, max_side))
+        if img.mode not in ("RGB", "L", "RGBA"):
+            img = img.convert("RGB")
+        elif img.mode == "RGBA":
+            img = img.convert("RGB")
+        out = BytesIO()
+        img.save(out, format="JPEG", quality=quality)
+        return out.getvalue()
+    except Exception:  # pragma: no cover - 损坏图片
+        return data
+
+
 def build_user_content(task: str, attachments: list | None = None) -> str | list[Any]:
-    """图片附件以 BinaryContent 视觉内容随消息传给模型；文件只在 task 文本里带路径。"""
+    """图片附件降采样后以 BinaryContent 视觉内容进模型；文件只在 task 文本里带路径。"""
     images = [ref for ref in (attachments or []) if getattr(ref, "kind", "") == "image"]
     if not images:
         return task
     parts: list[Any] = [task]
     for ref in images:
         try:
-            data = Path(ref.path).read_bytes()
+            raw = Path(ref.path).read_bytes()
         except OSError:  # pragma: no cover - 落盘文件不可读
             continue
-        parts.append(BinaryContent(data=data, media_type=getattr(ref, "mime", None) or "image/png"))
+        data = downsample_image(raw)
+        media_type = "image/jpeg" if data != raw else (getattr(ref, "mime", None) or "image/png")
+        parts.append(BinaryContent(data=data, media_type=media_type))
     return parts
 
 
@@ -110,11 +137,13 @@ def _is_compaction_assertion(exc: BaseException) -> bool:
     return False
 
 
-async def _save_captured(store: SQLiteConversationStore, captured, scope: str) -> None:
+async def _save_captured(store: SQLiteConversationStore, captured, scope: str, prior_usage: RunUsage | None = None) -> None:
     """失败路径保底：把已产生的回合 append 落盘，同任务复跑可续。"""
     conv = getattr(captured, "conversation", None)
     if conv is None or not conv.messages:  # pragma: no cover - 空会话防御
         return
+    if prior_usage is not None:
+        conv.usage.incr(prior_usage)  # 恢复跨 run 累计统计
     try:
         await store.save(conv, scope=scope)
     except Exception as exc:  # pragma: no cover - 落盘失败不影响诊断返回
@@ -139,20 +168,34 @@ async def run_agent(
     agent = build_agent(cfg, model=model)
     try:
         conversation = await load_latest(store, scope)
+        # conversation.usage 是跨 run 的累计值。直接带入会让 UsageLimits(request_limit=max_steps)
+        # 把历史请求也算成本任务的步数：长会话累计到 1000 后每个新任务都立即"已达最大步数"。
+        # 因此本次 run 用零起点，跑完再把累计值加回记录，统计口径不变。
+        prior_usage = conversation.usage if conversation is not None else None
+        run_conversation = None
+        if conversation is not None:
+            # 会话库 append-only：load 回来的包含最新 CompactionPart 之前已被摘要掉的旧历史。
+            # 那些旧消息不再进模型上下文（模型只该看到压缩窗口），否则会 1.7M token 爆窗或每轮重压。
+            window = visible_messages(conversation.messages)
+            run_conversation = dataclasses.replace(
+                conversation, messages=list(window), usage=RunUsage()
+            )
+            # mark_stored：告知保存逻辑「窗口内这些消息已在库中」，只追加本次新增，不重写旧历史
+            mark_stored(run_conversation, run_conversation.messages)
 
         with capture_run_conversation() as captured:
             try:
                 result = await agent.run(
                     build_user_content(task, attachments),
                     deps=deps,
-                    conversation=conversation,
+                    conversation=run_conversation,
                     usage_limits=UsageLimits(request_limit=cfg.max_steps),
                 )
             except UsageLimitExceeded:
-                await _save_captured(store, captured, scope)  # pragma: no cover - 达到步数上限
+                await _save_captured(store, captured, scope, prior_usage)
                 return f"已达最大步数 {cfg.max_steps}，任务未完成。"
             except Exception as exc:
-                await _save_captured(store, captured, scope)
+                await _save_captured(store, captured, scope, prior_usage)
                 if _caused_by(exc, EmptyReplyExceeded):
                     return f"模型连续 {EMPTY_LIMIT} 轮空回复，任务未完成。"
                 if _is_compaction_assertion(exc):
@@ -166,11 +209,14 @@ async def run_agent(
                 return f"LLM 调用失败，任务未完成：{type(exc).__name__}: {exc}"
             except BaseException:
                 # 取消/中断（CancelledError 不是 Exception）：保底落盘后原样抛出
-                await _save_captured(store, captured, scope)
+                await _save_captured(store, captured, scope, prior_usage)
                 raise
 
         try:
-            await store.save(result, scope=scope)
+            final_conv = result.conversation
+            if prior_usage is not None:
+                final_conv.usage.incr(prior_usage)  # 恢复跨 run 累计统计（result.conversation 每次访问是新对象）
+            await store.save(final_conv, scope=scope)
         except (ConversationConflict, sqlite3.OperationalError) as exc:
             # 同一 scope 并发写入 / 数据库忙：结果仍返回给用户，只是不写入历史，
             # 不能让它冒泡成「任务执行异常」把成功的结果吃掉。

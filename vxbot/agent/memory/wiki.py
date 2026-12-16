@@ -45,6 +45,53 @@ SKILL_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")  # kebab-case skill ID
 SKILL_RESOURCE_DIRS = ("scripts", "references", "assets")
 SKILL_USAGE_LOG = "skills-usage.jsonl"  # 相对 state_dir 的调用日志
 
+# 内置技能：随 init_bundle 自动落盘到 skills/，不占用 system prompt。
+# 模型需要时通过 use_skill("schedule-jobs") 按需加载。
+BUILTIN_SKILLS: dict[str, str] = {
+    "schedule-jobs": """---
+type: skill
+title: 定时任务（schedule_job）用法
+description: 用 schedule_job 创建定时/周期任务，cancel_schedule 取消，list_schedules 查看
+tags: [schedule, cron, timer, 定时任务]
+sources:
+  - resource: "builtin://vxbot/schedule-jobs"
+generated:
+  by: vxbot
+  at: "2026-12-16T00:00:00+00:00"
+status: stable
+---
+
+# 定时任务用法（schedule_job / cancel_schedule / list_schedules）
+
+用户说「X 秒后提醒」「每天某时做某事」时用这三个工具。注意脚本会后台自动运行并可能调用模型产生费用，只创建来源可信的脚本。
+
+- schedule_job(type, name, py_script_path, kwargs, mode="prompt", on_error="silent", remark="", start_time=None, end_time=None, target=None)。
+  id 由系统生成并返回；name 必须唯一；remark 写清「为什么设这个任务」便于以后追查。
+- type + kwargs：once={"at": Unix时间戳}；interval={"seconds": 秒数}；
+  cron={"expr": "秒 分 时 日 月 周"}，6 字段，支持 * / 单值 / 逗号列表 / */N 步长。
+  示例："0 0 9 * * *" = 每天 09:00:00；"*/5 * * * * *" = 每 5 秒。
+- 必须先写脚本：用 write_file 写一个 .py 脚本（保存在工作目录内），脚本的 stdout 就是消息内容或交给模型的提示词；
+  脚本可通过环境变量 VXBOT_JOB_ID / VXBOT_JOB_NAME / VXBOT_JOB_TARGET 知道自己是谁。
+- mode="notify"：脚本 stdout 直接发给用户，不调用模型（零成本、内容不被改写）；
+  mode="prompt"：stdout 作为提示词交给模型，模型结论发给用户。
+- 脚本无输出则不调用模型、不发消息；on_error="notify" 可在脚本失败/超时时收到报警。
+- start_time/end_time 为 Unix 时间戳有效期，留空不限；取消用 cancel_schedule(id 或 name)，查看用 list_schedules。
+"""
+}
+
+
+def _ensure_builtin_skills(bundle: Path) -> bool:
+    """确保内置技能页存在（幂等）；有新增返回 True。不改动已有同名技能。"""
+    skills_dir = Path(bundle) / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    changed = False
+    for sid, text in BUILTIN_SKILLS.items():
+        path = skills_dir / f"{sid}.md"
+        if not path.exists():
+            atomic_write(path, text)
+            changed = True
+    return changed
+
 INDEX_GROUPS = (
     ("fact", "事实"),
     ("decision", "决策"),
@@ -326,14 +373,15 @@ def append_log(bundle: Path, action: str, text: str) -> None:
 
 
 def init_bundle(bundle: Path) -> None:
-    """初始化 memory 目录：六类目录（5 个物理目录）+ SCHEMA.md + 空 index/log。"""
+    """初始化 memory 目录：六类目录（5 个物理目录）+ SCHEMA.md + 空 index/log + 内置技能。"""
     bundle = Path(bundle)
     for t in WIKI_TYPES:
         (bundle / type_dir(t)).mkdir(parents=True, exist_ok=True)
     (bundle / "raw").mkdir(parents=True, exist_ok=True)
     if not (bundle / "SCHEMA.md").exists():
         atomic_write(bundle / "SCHEMA.md", _default_schema())
-    if not (bundle / "index.md").exists():
+    seeded_skill = _ensure_builtin_skills(bundle)
+    if seeded_skill or not (bundle / "index.md").exists():
         rebuild_index(bundle)
     if not (bundle / "log.md").exists():
         atomic_write(bundle / "log.md", "# 操作日志\n")

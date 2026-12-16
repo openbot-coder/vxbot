@@ -15,7 +15,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
-from vxbot.agent import compaction as c
+from vxbot.agent import context as c
 
 
 def req(*parts):

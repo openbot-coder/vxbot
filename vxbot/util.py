@@ -60,10 +60,17 @@ def normalize_log_level(value: str | None, default: str = "INFO") -> str:
     return level
 
 
+class _RedactFormatter(logging.Formatter):
+    """在写入 stderr/文件前统一脱敏（调用方不必逐点 redact）。"""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
+
+
 def setup_logging(level: str = "INFO", log_dir: Path | None = None) -> None:
     """配置 vxbot 根 logger：stderr 镜像 + 可选落盘 `.vxbot/logs/`。
 
-    落盘失败不影响主流程；密钥在消息进 handler 前由调用方 `redact_secrets` 处理。
+    落盘失败不影响主流程；输出统一经 `_RedactFormatter` 脱敏。
     """
     level_name = normalize_log_level(level)
     root = logging.getLogger("vxbot")
@@ -72,7 +79,7 @@ def setup_logging(level: str = "INFO", log_dir: Path | None = None) -> None:
         root.removeHandler(handler)
         handler.close()
 
-    formatter = logging.Formatter(_LOG_FORMAT, datefmt=_DATE_FORMAT)
+    formatter = _RedactFormatter(_LOG_FORMAT, datefmt=_DATE_FORMAT)
     stream = logging.StreamHandler(sys.stderr)
     stream.setFormatter(formatter)
     root.addHandler(stream)

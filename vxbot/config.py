@@ -44,7 +44,7 @@ class Config(BaseModel):
     context_window: int = Field(default=128000, ge=1)
     # issue #13 压缩治理：预算目标占窗口比例、摘要开关、连续失败转确定性裁剪阈值
     compaction_target_fraction: float = Field(default=0.35, gt=0, le=1)
-    compaction_summary: bool = False
+    compaction_summary: bool = True  # 默认开启主模型事实摘要（D 决议）
     compaction_force_prune_after: int = Field(default=3, ge=1)
     # 轮次截断：历史超过 max_import_rounds 时截到最近 min_keep_rounds 轮
     max_import_rounds: int = Field(default=100, ge=1)
@@ -105,6 +105,15 @@ def _log_level(agent: dict) -> str:
     return normalize_log_level(agent.get("log_level") or os.environ.get("AGENT_LOG_LEVEL") or "INFO")
 
 
+def _summary_flag(value: object, default: bool = True) -> bool:
+    """compaction_summary 开关：未设置时默认 True（开启事实摘要）。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
 def load_config() -> Config:
     """环境变量模式：Docker/一次性任务用。"""
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
@@ -120,12 +129,7 @@ def load_config() -> Config:
         raise SystemExit("AGENT_COMPACTION_FRACTION 必须是数字") from exc
     context_window = env_int("AGENT_CONTEXT_WINDOW", 128000)
     compaction_target_fraction = float(os.environ.get("AGENT_COMPACTION_TARGET_FRACTION") or "0.35")
-    compaction_summary = (os.environ.get("AGENT_COMPACTION_SUMMARY") or "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    compaction_summary = _summary_flag(os.environ.get("AGENT_COMPACTION_SUMMARY"), default=True)
     compaction_force_prune_after = env_int("AGENT_COMPACTION_FORCE_PRUNE_AFTER", 3)
     max_import_rounds = env_int("MAX_IMPORT_ROUNDS", 100)
     min_keep_rounds = env_int("MIN_KEEP_ROUNDS", 50)
@@ -278,8 +282,7 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         compaction_target_fraction=float(
             str(agent.get("compaction_target_fraction") or os.environ.get("AGENT_COMPACTION_TARGET_FRACTION") or "0.35")
         ),
-        compaction_summary=agent.get("compaction_summary") is True
-        or str(agent.get("compaction_summary") or "").strip().lower() in ("1", "true", "yes", "on"),
+        compaction_summary=_summary_flag(agent.get("compaction_summary"), default=True),
         compaction_force_prune_after=section_int(
             agent, "compaction_force_prune_after", "AGENT_COMPACTION_FORCE_PRUNE_AFTER", 3
         ),

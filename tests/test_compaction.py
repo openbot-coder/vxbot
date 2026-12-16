@@ -20,7 +20,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.test import TestModel
 
-from vxbot.agent.compaction import compact_messages, make_compaction_result
+from vxbot.agent.context.compact import compact_messages, make_compaction_result
 from vxbot.agent.pai import AgentDeps, build_agent
 
 

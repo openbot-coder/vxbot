@@ -13,7 +13,8 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.test import TestModel
 
-from vxbot.agent import compaction, compaction_stats
+from vxbot.agent.context import compact as compaction
+from vxbot.agent.context import stats as compaction_stats
 from vxbot.agent.pai import AgentDeps, build_agent
 
 
