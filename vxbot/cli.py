@@ -72,11 +72,20 @@ def build_plugins(cfg, bus) -> None:
     workdir = Path(getattr(cfg, "workdir", ".") or ".")
     state_dir = Path(getattr(cfg, "state_dir", ".") or ".")
     event_store = EventStore(state_dir / "events.db")
+    bus.register_store(event_store)  # 让 scheduled_job.executed 等审计事件真正落盘（此前 events.db 一直是空的）
 
     async def _scheduled_prompt(prompt: str, job) -> None:
         result = await run_agent(prompt, cfg, scope=f"scheduler:{job.id}")
+        from .plugins.scheduler import resolve_target
+
         await bus.publish(
-            _Envelope(topic="outbound", payload=result, source="scheduler", target=job.target, scope=job.target)
+            _Envelope(
+                topic="outbound",
+                payload=result,
+                source="scheduler",
+                target=resolve_target(bus, job.target),
+                scope=job.target,
+            )
         )
 
     bus.register(SchedulerPlugin(bus, workdir=workdir, store=event_store, on_prompt=_scheduled_prompt))
