@@ -112,6 +112,7 @@ PROGRESS_PHASES = {
     "steered": "收到补充消息，已并入当前任务",
     "compacting": "正在压缩上下文",
     "compacted": "上下文压缩完成",
+    "streaming": "流式生成回复中",
 }
 
 
@@ -142,6 +143,16 @@ def format_progress(event: dict[str, Any], started: float) -> str:
     thinking = clip(redact_secrets(str(event.get("thinking") or "").replace("\n", " ")), 200)
     output = clip(redact_secrets(str(event.get("output") or "")[-300:]), 300)
     lines = [head, f"- 动作：{phase}"]
+    if phase_key == "streaming":
+        partial = clip(redact_secrets(str(event.get("partial") or "")), 300)
+        if partial:
+            lines.append(f"- 已生成：{partial}")
+        return "\n".join(lines)[:1500]
+    if phase_key == "streaming":
+        partial = clip(redact_secrets(str(event.get("partial") or "")), 300)
+        if partial:
+            lines.append(f"- 已生成：{partial}")
+        return "\n".join(lines)[:1500]
     if phase_key == "waiting_model":
         # 说明刚把什么交给了模型、正在等它基于什么做决定
         if thinking:
