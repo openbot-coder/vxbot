@@ -50,3 +50,28 @@ def test_format_progress_streaming_phase(tmp_path):
     )
     assert "流式生成回复中" in text
     assert "正在计算的中间结果" in text
+
+
+def test_run_agent_zeroes_conversation_usage(tmp_path):
+    """回归：会话累计 usage.requests 直接带入会把历史请求算进 UsageLimits，
+    长会话累计到 max_steps 后每个新任务都立即「已达最大步数」（v0.7.8 重构回归）。"""
+    import json as _json
+    import sqlite3 as _sqlite3
+
+    from test_vxbot import ScriptModel, model_reply
+
+    script = ScriptModel([model_reply("第一轮完成"), model_reply("第二轮完成")])
+    asyncio.run(core.run_agent("任务一", make_cfg(tmp_path), model=script.model))
+
+    db = _sqlite3.connect(tmp_path / "sessions.db")
+    cid, rec = db.execute("SELECT conversation_id, record_json FROM conversations").fetchall()[0]
+    d = _json.loads(rec)
+    d["usage"]["requests"] = 999
+    db.execute(
+        "UPDATE conversations SET record_json=? WHERE conversation_id=?", (_json.dumps(d), cid)
+    )
+    db.commit()
+    db.close()
+
+    out = asyncio.run(core.run_agent("任务二", make_cfg(tmp_path), model=script.model))
+    assert out.startswith("第二轮完成")  # 不再「已达最大步数」

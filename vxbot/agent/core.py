@@ -112,11 +112,13 @@ def _is_compaction_assertion(exc: BaseException) -> bool:
     return False
 
 
-async def _save_captured(store: SQLiteConversationStore, captured, scope: str) -> None:
+async def _save_captured(store: SQLiteConversationStore, captured, scope: str, prior_usage: RunUsage | None = None) -> None:
     """失败路径保底：把已产生的回合 append 落盘，同任务复跑可续。"""
     conv = getattr(captured, "conversation", None)
     if conv is None or not conv.messages:  # pragma: no cover - 空会话防御
         return
+    if prior_usage is not None:
+        conv.usage.incr(prior_usage)  # 恢复跨 run 累计统计
     try:
         await store.save(conv, scope=scope)
     except Exception as exc:  # pragma: no cover - 落盘失败不影响诊断返回
@@ -142,6 +144,12 @@ async def run_agent(
     agent = build_agent(cfg, model=model)
     try:
         conversation = await load_latest(store, scope)
+        # conversation.usage 是跨 run 的累计值。直接带入会让 UsageLimits(request_limit=max_steps)
+        # 把历史请求也算成本任务的步数：长会话累计到 1000 后每个新任务都立即「已达最大步数」（v0.7.8 重构回归）。
+        # 因此本次 run 用零起点，跑完再把累计值加回记录，统计口径不变。
+        prior_usage = conversation.usage if conversation is not None else None
+        if conversation is not None:
+            conversation = dataclasses.replace(conversation, usage=RunUsage())
 
         # capture_run_conversation 只捕获其内的第一次 run；nudge 重跑在循环内各自捕获，
         # 保证异常路径落盘的是「当轮」的完整会话（issue #16）。
@@ -178,10 +186,10 @@ async def run_agent(
                     # 会话收口发生在 async with 退出时：result 必须在退出后再取，否则缺最后一条消息
                     result = streamed.result
                 except UsageLimitExceeded:
-                    await _save_captured(store, captured, scope)  # pragma: no cover - 达到步数上限
+                    await _save_captured(store, captured, scope, prior_usage)  # pragma: no cover - 达到步数上限
                     return f"已达最大步数 {cfg.max_steps}，任务未完成。"
                 except Exception as exc:
-                    await _save_captured(store, captured, scope)
+                    await _save_captured(store, captured, scope, prior_usage)
                     if _caused_by(exc, EmptyReplyExceeded):
                         return f"模型连续 {EMPTY_LIMIT} 轮空回复，任务未完成。"
                     if _is_compaction_assertion(exc):
@@ -195,7 +203,7 @@ async def run_agent(
                     return f"LLM 调用失败，任务未完成：{type(exc).__name__}: {exc}"
                 except BaseException:
                     # 取消/中断（CancelledError 不是 Exception）：保底落盘后原样抛出
-                    await _save_captured(store, captured, scope)
+                    await _save_captured(store, captured, scope, prior_usage)
                     raise
             # run_stream 下 ModelRetry 不可用：空回复/截断由 core 追加 nudge 消息重跑
             text_out = str(result.output or "").strip()
@@ -213,7 +221,10 @@ async def run_agent(
             )
 
         try:
-            await store.save(result, scope=scope)
+            final_conv = result.conversation
+            if prior_usage is not None:
+                final_conv.usage.incr(prior_usage)  # 恢复跨 run 累计统计
+            await store.save(final_conv, scope=scope)
         except (ConversationConflict, sqlite3.OperationalError) as exc:
             # 同一 scope 并发写入 / 数据库忙：结果仍返回给用户，只是不写入历史，
             # 不能让它冒泡成「任务执行异常」把成功的结果吃掉。
