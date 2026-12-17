@@ -201,8 +201,8 @@ def _context_fraction(ctx: RunContext[AgentDeps], deps: AgentDeps) -> float | No
     window = int(getattr(deps.cfg, "context_window", 0) or 0)
     if window <= 0:
         return None
-    chars = sum(len(str(m)) for m in ctx.messages)
-    return round(min(1.0, chars * 4 / window), 4)  # 每字符≈4token 粗估
+    # 框架估算器（与压缩判定同源）；旧的 chars*4 粗估对中文/JSON 高估数倍，中间步骤恒显 100%
+    return round(min(1.0, _estimate_context_tokens(ctx.messages) / window), 4)
 
 
 class VxHarness(AbstractCapability[Any]):
@@ -375,7 +375,15 @@ def build_model(cfg: Config):
 
         return GoogleModel(cfg.model, provider=GoogleProvider(api_key=cfg.api_key, base_url=cfg.base_url))
     provider = OpenAIProvider(base_url=cfg.base_url, api_key=cfg.api_key)
-    return OpenAIChatModel(cfg.model, provider=provider)
+    # profile 注入 context_window：自建网关的模型名（如 "fast"）解析不出窗口，
+    # 框架的 context_window_used 会因窗口未知返回 None，进度条只能走字符粗估（≈8x 高估，
+    # 中间步骤恒显 100%）。给出窗口后框架按真实 usage 计算。
+    window = int(getattr(cfg, "context_window", 0) or 128000)
+    # 与默认解析出的 profile 合并（保留 openai 家族字段），只补 context_window
+    base = OpenAIChatModel(cfg.model, provider=provider)
+    merged = dict(base.profile or {})
+    merged["context_window"] = window
+    return OpenAIChatModel(cfg.model, provider=provider, profile=merged)
 
 
 def load_workspace_instructions(workdir: Path | None) -> str:
