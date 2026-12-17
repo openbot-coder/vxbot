@@ -386,3 +386,41 @@ def test_extract_entry_text_unknown_part_with_str_content():
 
     text = session_mod.extract_entry_text(req(OddPart()))
     assert "未知 part 的文本" in text
+
+
+def test_run_agent_transport_error_retries_from_saved_history(tmp_path, monkeypatch):
+    """传输层中断（ModelAPIError 非 HTTP/拒绝）：以已落盘历史为基底自动重试，任务继续。"""
+    import sqlite3
+
+    from pydantic_ai.exceptions import ModelAPIError
+    from pydantic_ai.models.function import FunctionModel
+    from test_vxbot import make_cfg, model_reply, tool_part
+
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(_):
+        await real_sleep(0)
+
+    monkeypatch.setattr(core.asyncio, "sleep", fast_sleep)
+
+    calls = []
+
+    def flaky(messages, info):
+        calls.append(len(messages))
+        if len(calls) == 1:
+            return model_reply(tool_calls=[tool_part("c1", "echo hi", "hi")])
+        if len(calls) == 2:
+            raise ModelAPIError(
+                "fast",
+                "transport error: error decoding response body: stream error received: "
+                "unexpected internal error encountered",
+            )
+        return model_reply("重试后完成")
+
+    out = asyncio.run(core.run_agent("传输中断任务", make_cfg(tmp_path), model=FunctionModel(function=flaky)))
+    assert out.startswith("重试后完成")
+    assert len(calls) == 3
+
+    db = sqlite3.connect(tmp_path / "sessions.db")
+    texts = " ".join(t for (t,) in db.execute("select entry_text from entries"))
+    assert "传输中断任务" in texts and "重试后完成" in texts

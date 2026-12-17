@@ -7,6 +7,7 @@ steer 队列、附件内容构建、步数/计费页脚。
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import logging
@@ -19,7 +20,12 @@ from typing import Any
 from pydantic_ai import capture_run_conversation
 from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai.conversation_store import ConversationConflict
-from pydantic_ai.exceptions import ModelHTTPError, ModelRequestRejectedError, UsageLimitExceeded
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelHTTPError,
+    ModelRequestRejectedError,
+    UsageLimitExceeded,
+)
 from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart, repair_messages
 from pydantic_ai.usage import RunUsage, UsageLimits
 
@@ -165,6 +171,7 @@ async def run_agent(
         # 保证异常路径落盘的是「当轮」的完整会话（issue #16）。
         nudges = 0
         degrade_stage = 0
+        transport_retries = 0
         saved_len = 0
         saved_revision = None
         while True:
@@ -257,6 +264,26 @@ async def run_agent(
                     return f"已达最大步数 {cfg.max_steps}，任务未完成。"
                 except Exception as exc:
                     await _save_captured(store, captured, scope, prior_usage)
+                    # 传输层中断（连接被掐断/流错误）是瞬时故障：以库内已落盘历史为基底重试
+                    if (
+                        isinstance(exc, ModelAPIError)
+                        and transport_retries < 2
+                        and not isinstance(exc, (ModelHTTPError, ModelRequestRejectedError))
+                    ):
+                        transport_retries += 1
+                        logger.warning(
+                            "LLM 传输中断（第 %d 次），%.0fs 后重试：%s",
+                            transport_retries,
+                            2**transport_retries,
+                            exc,
+                        )
+                        await asyncio.sleep(2**transport_retries)
+                        base_conv = getattr(captured, "conversation", None) or conversation
+                        if base_conv is not None:
+                            conversation = base_conv
+                            if saved_len:
+                                mark_stored(conversation, list(conversation.messages[:saved_len]))
+                        continue
                     if _caused_by(exc, EmptyReplyExceeded):
                         return f"模型连续 {EMPTY_LIMIT} 轮空回复，任务未完成。"
                     if _is_compaction_assertion(exc):
