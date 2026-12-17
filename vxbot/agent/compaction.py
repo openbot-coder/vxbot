@@ -14,6 +14,7 @@ from typing import Any
 
 from pydantic_ai.capabilities import CompactionRequest, CompactionResult
 from pydantic_ai.messages import (
+    BinaryContent,
     CompactionPart,
     ModelMessage,
     ModelRequest,
@@ -107,11 +108,7 @@ def compact_messages(
     overhead = len(SUMMARY_TEMPLATE.format(omitted=0)) + 32
     # 尾部恒保留：最后一块（含正在回答的请求）+ 至多 1 个紧邻纯工具交换块（P1-5 加预算）
     tail_count = 1
-    while (
-        tail_count < len(rest)
-        and tail_count < TAIL_MAX_BLOCKS
-        and _is_exchange_block(rest[-tail_count - 1])
-    ):
+    while tail_count < len(rest) and tail_count < TAIL_MAX_BLOCKS and _is_exchange_block(rest[-tail_count - 1]):
         tail_count += 1
     tail = rest[-tail_count:]
     middle = rest[:-tail_count]
@@ -250,9 +247,13 @@ def clamp_oversized(messages: list[ModelMessage], max_chars: int) -> list[ModelM
                 if isinstance(part, (ToolCallPart, ToolReturnPart)):
                     # 这两类 part 有必填的 tool_name/tool_call_id，不能只传 content 重建
                     if isinstance(part, ToolReturnPart):
-                        parts.append(ToolReturnPart(tool_name=part.tool_name, content=clamped, tool_call_id=part.tool_call_id))
+                        parts.append(
+                            ToolReturnPart(tool_name=part.tool_name, content=clamped, tool_call_id=part.tool_call_id)
+                        )
                     else:
-                        parts.append(ToolCallPart(tool_name=part.tool_name, args=part.args, tool_call_id=part.tool_call_id))
+                        parts.append(
+                            ToolCallPart(tool_name=part.tool_name, args=part.args, tool_call_id=part.tool_call_id)
+                        )
                 else:
                     parts.append(part.__class__(content=clamped))
                 changed = True
@@ -293,3 +294,43 @@ async def summarize_omitted(agent: Any, omitted: list[ModelMessage]) -> str | No
     except Exception as exc:  # 摘要失败必须可见（issue #13 P0-2）
         logger.warning("事实摘要失败，回退固定模板：%s: %s", type(exc).__name__, exc)
         return None
+
+
+# ── mimocode-parity：provider-overflow 被动降级链 ───────────────────────────
+
+
+def strip_media(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """去掉 BinaryContent 等二进制附件（mimocode stripMedia 对位）。"""
+    import dataclasses as _dc
+
+    out: list[ModelMessage] = []
+    for m in messages:
+        parts = getattr(m, "parts", None)
+        if parts is None:
+            out.append(m)
+            continue
+        changed = False
+        new_parts = []
+        for p in parts:
+            c = getattr(p, "content", None)
+            if isinstance(c, list) and c and any(isinstance(i, BinaryContent) for i in c):
+                p = _dc.replace(p, content=[i for i in c if not isinstance(i, BinaryContent)])
+                changed = True
+            new_parts.append(p)
+        out.append(_dc.replace(m, parts=new_parts) if changed else m)
+    return out
+
+
+def degrade_history(messages: list[ModelMessage], stage: int) -> list[ModelMessage]:
+    """provider 400 prompt 超限时的降级重试历史（mimocode overflow 降级链对位）。
+
+    stage 1：strip media + 清旧工具结果 + 钳制单条 4000 字符；
+    stage 2：再保头 4 条 + 尾 40 条 + 钳制 2000 字符。
+    """
+    out = strip_media(list(messages))
+    out = clear_old_tool_results(out, keep_pairs=1)
+    out = clamp_oversized(out, 4000)
+    if stage >= 2 and len(out) > 44:
+        out = out[:4] + out[-40:]
+        out = clamp_oversized(out, 2000)
+    return out

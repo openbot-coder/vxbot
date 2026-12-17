@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, SkipValidation
 from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai._token_estimate import estimate_context_tokens as _estimate_context_tokens
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionRequest,
@@ -298,14 +299,24 @@ class VxHarness(AbstractCapability[Any]):
         omitted = [m for m in request.messages if id(m) not in kept_ids]
         result = compaction.make_compaction_result(request, limit)
 
-        # P0-3 自检：省略太少或压缩后估算仍超阈值 → 记 warning 并跳过本轮压缩
-        after = compaction.estimate_tokens(kept)
+        # mimocode-parity：一个块吃不下预算 → 确定性收缩（清旧工具结果+钳制）后再装袋一次
+        if result is None and compaction.estimate_tokens(request.messages) * 4 > limit:
+            shrunk = compaction.clamp_oversized(
+                compaction.clear_old_tool_results(list(request.messages), keep_pairs=1),
+                max(500, limit // 2),
+            )
+            result = compaction.make_compaction_result(shrunk, limit)
+
+        # mimocode-parity 自检：有进展（omitted>1）即采纳，不再用「估算 after>=threshold」拒绝——
+        # 该口径与真实 usage 失配（~8x），是压缩长期失效的根因（issue #14）。
+        # after 仅记录，用框架 usage 锚定估算（与 CompactionThreshold 触发同源）。
+        after = _estimate_context_tokens(kept)
         threshold = int(window * float(getattr(cfg, "compaction_fraction", 0) or 0.85))
-        if result is None or len(omitted) <= 1 or after >= threshold:
+        if result is None or len(omitted) <= 1:
             ctx.deps.compaction_failures += 1
             compaction_stats.record_stat(state_dir, "selfcheck_skip")
             logger.warning(
-                "压缩自检未通过并跳过：omitted=%d after≈%d tokens threshold≈%d（连续 %d 次）",
+                "压缩自检未通过（无进展）：omitted=%d after≈%d tokens threshold≈%d（连续 %d 次）",
                 len(omitted),
                 after,
                 threshold,

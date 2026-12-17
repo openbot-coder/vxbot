@@ -17,12 +17,14 @@ from pathlib import Path
 from typing import Any
 
 from pydantic_ai import capture_run_conversation
+from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai.conversation_store import ConversationConflict
-from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.exceptions import ModelHTTPError, ModelRequestRejectedError, UsageLimitExceeded
 from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ..config import Config
+from . import compaction
 from .memory.session import SQLiteConversationStore, load_latest, task_key
 from .pai import EMPTY_LIMIT, EMPTY_NUDGE, TRUNCATION_NUDGE, AgentDeps, EmptyReplyExceeded, build_agent
 
@@ -112,7 +114,9 @@ def _is_compaction_assertion(exc: BaseException) -> bool:
     return False
 
 
-async def _save_captured(store: SQLiteConversationStore, captured, scope: str, prior_usage: RunUsage | None = None) -> None:
+async def _save_captured(
+    store: SQLiteConversationStore, captured, scope: str, prior_usage: RunUsage | None = None
+) -> None:
     """失败路径保底：把已产生的回合 append 落盘，同任务复跑可续。"""
     conv = getattr(captured, "conversation", None)
     if conv is None or not conv.messages:  # pragma: no cover - 空会话防御
@@ -154,6 +158,9 @@ async def run_agent(
         # capture_run_conversation 只捕获其内的第一次 run；nudge 重跑在循环内各自捕获，
         # 保证异常路径落盘的是「当轮」的完整会话（issue #16）。
         nudges = 0
+        degrade_stage = 0
+        saved_len = 0
+        saved_revision = None
         while True:
             prompt = build_user_content(task, attachments) if nudges == 0 else None
             with capture_run_conversation() as captured:
@@ -173,6 +180,7 @@ async def run_agent(
                                     yield _streamed
                             finally:
                                 await gen.aclose()
+
                         stream_rc = _cm(stream_rc)
                     async with stream_rc as streamed:
                         # 增量文本经 progress 事件广播（phase=streaming），IM 桥接层负责节流渲染
@@ -185,6 +193,30 @@ async def run_agent(
                         await streamed.get_output()
                     # 会话收口发生在 async with 退出时：result 必须在退出后再取，否则缺最后一条消息
                     result = streamed.result
+                except (ModelHTTPError, ModelRequestRejectedError) as exc:
+                    # mimocode-parity：provider-overflow 被动降级链（strip media→shrink→截断）
+                    body = str(getattr(exc, "body", "") or exc)
+                    if degrade_stage >= 2 or not (
+                        "exceeds max length" in body or "context length" in body or "1261" in body
+                    ):
+                        await _save_captured(store, captured, scope, prior_usage)
+                        logger.error(f"LLM 调用终止：{type(exc).__name__}: {exc}")
+                        return f"LLM 调用失败，任务未完成：{type(exc).__name__}: {exc}"
+                    degrade_stage += 1
+                    logger.warning("prompt 超限，降级重试第 %d 阶段", degrade_stage)
+                    base_conv = conversation if conversation is not None else getattr(captured, "conversation", None)
+                    if base_conv is None:
+                        await _save_captured(store, captured, scope, prior_usage)
+                        return f"LLM 调用失败，任务未完成：{type(exc).__name__}: {exc}"
+                    conversation = dataclasses.replace(
+                        base_conv,
+                        usage=RunUsage(),
+                        revision=saved_revision if saved_revision else base_conv.revision,
+                        messages=compaction.degrade_history(list(base_conv.messages), degrade_stage),
+                    )
+                    if saved_len:
+                        mark_stored(conversation, list(conversation.messages[:saved_len]))
+                    continue
                 except UsageLimitExceeded:
                     await _save_captured(store, captured, scope, prior_usage)  # pragma: no cover - 达到步数上限
                     return f"已达最大步数 {cfg.max_steps}，任务未完成。"
@@ -205,6 +237,23 @@ async def run_agent(
                     # 取消/中断（CancelledError 不是 Exception）：保底落盘后原样抛出
                     await _save_captured(store, captured, scope, prior_usage)
                     raise
+            # mimocode-parity：每轮成功即落盘（kill 不丢当轮）；usage 恢复累计口径
+            try:
+                conv_saved = captured.conversation
+                if conv_saved is not None and conv_saved.messages:
+                    if prior_usage is not None:
+                        conv_saved.usage.incr(prior_usage)
+                    await store.save(conv_saved, scope=scope)
+                    saved_len = len(conv_saved.messages)
+                    saved_revision = conv_saved.revision
+                else:
+                    saved_len = 0
+                    saved_revision = None
+            except (ConversationConflict, sqlite3.OperationalError) as exc:
+                logger.warning(f"逐轮落盘失败：{type(exc).__name__}: {exc}")
+                saved_len = 0
+                saved_revision = None
+
             # run_stream 下 ModelRetry 不可用：空回复/截断由 core 追加 nudge 消息重跑
             text_out = str(result.output or "").strip()
             if (text_out and not deps.truncated_last) or nudges >= EMPTY_LIMIT:
@@ -216,12 +265,17 @@ async def run_agent(
             conversation = dataclasses.replace(
                 result.conversation,
                 usage=RunUsage(),
-                messages=list(result.conversation.messages)
-                + [ModelRequest(parts=[UserPromptPart(content=nudge)])],
+                revision=saved_revision if saved_revision else result.conversation.revision,
+                messages=list(result.conversation.messages) + [ModelRequest(parts=[UserPromptPart(content=nudge)])],
             )
+            if saved_len:
+                mark_stored(conversation, list(conversation.messages[:saved_len]))
 
         try:
             final_conv = result.conversation
+            if saved_len:
+                mark_stored(final_conv, list(final_conv.messages[:saved_len]))
+                final_conv.revision = saved_revision
             if prior_usage is not None:
                 final_conv.usage.incr(prior_usage)  # 恢复跨 run 累计统计
             await store.save(final_conv, scope=scope)
