@@ -386,30 +386,3 @@ def test_extract_entry_text_unknown_part_with_str_content():
 
     text = session_mod.extract_entry_text(req(OddPart()))
     assert "未知 part 的文本" in text
-
-
-import pathlib
-import sys
-import tempfile
-
-sys.path.insert(0, "/home/qbot/vxbot")
-sys.path.insert(0, "/home/qbot/vxbot/tests")
-from test_vxbot import make_cfg, model_reply, tool_part
-
-calls = {"n": 0}
-
-
-def fn(messages, info):
-    calls["n"] += 1
-    print(f"--- 模型请求 {calls['n']}, 历史条数 {len(messages)}")
-    if calls["n"] == 1:
-        # 文本 + 工具调用（同响应）
-        return model_reply("我先跑一下命令：", tool_calls=[tool_part("c1", "echo hello", "测试")])
-    return model_reply("工具结果已拿到，最终答复。")
-
-
-tmp = pathlib.Path(tempfile.mkdtemp())
-cfg = make_cfg(tmp)
-out = asyncio.run(core.run_agent("任务", cfg, model=FunctionModel(function=fn), scope="repro"))
-print("模型请求数:", calls["n"])
-print("OUT:", out.split("\n")[0][:80])
