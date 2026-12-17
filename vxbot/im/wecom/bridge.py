@@ -10,6 +10,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+import aibot.ws as _aibot_ws
 from aibot import WSClient, WSClientOptions, generate_req_id
 
 from ...bus import TOPIC_AGENT_PROGRESS, TOPIC_AGENT_RESULT, TOPIC_IM_MESSAGE, MessageBus
@@ -19,6 +20,42 @@ from ..base import IMAdapter, InboundMessage, MediaRef, QuestionBoard, format_an
 from . import outbound
 from .outbound import WeComChannel
 from .token import WeComTokenManager
+
+
+def _patch_heartbeat_deadlock() -> None:
+    """修 aibot/ws.py 心跳判死分支的自锁：_stop_heartbeat() cancel 的是当前心跳协程
+    自身，随后的 await self._ws.close() 被自己的 CancelledError 打断，接收循环永远挂住、
+    _schedule_reconnect 永不触发——表现为「心跳判死后假活，不再收消息也不重连」。
+    （2026-12-17 16:47 事故：判死日志之后无任何后续，进程 RUNNING 但 WS 已死。）"""
+    import websockets  # noqa: F401
+
+    async def _send_heartbeat(self):  # type: ignore[no-untyped-def]
+        if self._missed_pong_count >= self._max_missed_pong:
+            self._logger.warn(
+                f"No heartbeat ack received for {self._missed_pong_count} consecutive pings, "
+                "connection considered dead"
+            )
+            # 不 cancel 当前任务：置空引用让心跳循环自然退出
+            self._heartbeat_task = None
+            if self._ws:
+                asyncio.ensure_future(self._ws.close())
+            asyncio.ensure_future(self._schedule_reconnect())
+            return
+        self._missed_pong_count += 1
+        try:
+            await self.send(
+                {
+                    "cmd": _aibot_ws.WsCmd.HEARTBEAT,
+                    "headers": {"req_id": _aibot_ws.generate_req_id(_aibot_ws.WsCmd.HEARTBEAT)},
+                }
+            )
+        except Exception as e:
+            self._logger.error(f"Failed to send heartbeat: {e}")
+
+    _aibot_ws.WsConnectionManager._send_heartbeat = _send_heartbeat
+
+
+_patch_heartbeat_deadlock()
 
 logger = logging.getLogger(__name__)
 
