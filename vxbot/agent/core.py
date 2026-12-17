@@ -207,13 +207,25 @@ async def run_agent(
                                 await streamed.drain()
                             # mimocode-parity：每个模型响应收口后即落盘（kill 不丢中间轮）。
                             # prior_usage 只在最终落盘时补累计， interim 不加防重复累计。
+                            # run 进行中 captured.conversation 每次读都是新快照（revision=None），
+                            # 与已存记录冲突时以库内记录为基底 rebase 后重存。
                             try:
                                 conv_saved = captured.conversation
                                 if conv_saved is not None and conv_saved.messages:
-                                    await store.save(conv_saved, scope=scope)
-                                    saved_len = len(conv_saved.messages)
-                                    saved_revision = conv_saved.revision
-                            except (ConversationConflict, sqlite3.OperationalError) as exc:
+                                    try:
+                                        await store.save(conv_saved, scope=scope)
+                                        saved_len = len(conv_saved.messages)
+                                        saved_revision = conv_saved.revision
+                                    except ConversationConflict:
+                                        loaded = await store.load(conv_saved.conversation_id, scope=scope)
+                                        if loaded is not None:
+                                            merged = dataclasses.replace(
+                                                loaded, messages=repair_messages(list(conv_saved.messages))
+                                            )
+                                            await store.save(merged, scope=scope)
+                                            saved_len = len(merged.messages)
+                                            saved_revision = merged.revision
+                            except sqlite3.OperationalError as exc:
                                 logger.warning(f"逐响应落盘失败：{type(exc).__name__}: {exc}")
                     result = run.result
                 except (ModelHTTPError, ModelRequestRejectedError) as exc:
