@@ -119,6 +119,9 @@ class FakeStreamed:
     async def stream_text(self, debounce_by=None):
         yield "降级后完成"
 
+    async def drain(self):
+        return None
+
     async def get_output(self):
         return "降级后完成"
 
@@ -135,8 +138,48 @@ def test_run_agent_fake_bare_generator_degrade_and_save(tmp_path):
             usage=RunUsage(),
         )
 
+    class FakeNode:
+        async def __aenter__(self):
+            return self._streamed
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def stream(self, ctx):
+            self._streamed = FakeStreamed(make_conv())
+            return self
+
+        async def stream_text(self, debounce_by=None):
+            yield "降级后完成"
+
+        async def drain(self):
+            return None
+
+        async def get_output(self):
+            return "降级后完成"
+
+    class FakeRun:
+        ctx = None
+
+        def __init__(self, conv):
+            self._conv = conv
+
+        def __aiter__(self):
+            async def _gen():
+                yield FakeNode()
+
+            return _gen()
+
+        @property
+        def result(self):
+            return SimpleNamespace(output="降级后完成", conversation=self._conv, usage=RunUsage())
+
     class FakeAgent:
-        def run_stream(self, *a, **kw):
+        @staticmethod
+        def is_model_request_node(node):
+            return True
+
+        def iter(self, *a, **kw):
             state["n"] += 1
 
             async def _gen():
@@ -145,10 +188,7 @@ def test_run_agent_fake_bare_generator_degrade_and_save(tmp_path):
                     raise ModelHTTPError(
                         400, "fast", {"message": "Prompt exceeds max length", "type": "upstream_error", "code": "1261"}
                     )
-                conv = make_conv()
-                s = FakeStreamed(conv)
-                s.result = SimpleNamespace(output="降级后完成", conversation=conv, usage=RunUsage())
-                yield s
+                yield FakeRun(make_conv())
 
             return _gen()
 
@@ -214,7 +254,11 @@ def test_run_agent_empty_store_degrade_fail_fast(tmp_path):
     import vxbot.agent.core as core_mod
 
     class FakeAgent:
-        def run_stream(self, *a, **kw):
+        @staticmethod
+        def is_model_request_node(node):
+            return True
+
+        def iter(self, *a, **kw):
             async def _gen():
                 raise ModelHTTPError(
                     400, "fast", {"message": "Prompt exceeds max length", "type": "upstream_error", "code": "1261"}
@@ -229,7 +273,9 @@ def test_run_agent_empty_store_degrade_fail_fast(tmp_path):
         out = asyncio.run(core.run_agent("任务", make_cfg(tmp_path), model=None))
     finally:
         core_mod.build_agent = orig
+    # 空会话库 + FakeAgent（captured.conversation 为空）→ 无历史可降级 → 快速失败
     assert "LLM 调用失败" in out
+    assert "Prompt exceeds max length" in out
 
 
 def _make_after_model_request(tmp_path):
@@ -340,3 +386,30 @@ def test_extract_entry_text_unknown_part_with_str_content():
 
     text = session_mod.extract_entry_text(req(OddPart()))
     assert "未知 part 的文本" in text
+
+
+import pathlib
+import sys
+import tempfile
+
+sys.path.insert(0, "/home/qbot/vxbot")
+sys.path.insert(0, "/home/qbot/vxbot/tests")
+from test_vxbot import make_cfg, model_reply, tool_part
+
+calls = {"n": 0}
+
+
+def fn(messages, info):
+    calls["n"] += 1
+    print(f"--- 模型请求 {calls['n']}, 历史条数 {len(messages)}")
+    if calls["n"] == 1:
+        # 文本 + 工具调用（同响应）
+        return model_reply("我先跑一下命令：", tool_calls=[tool_part("c1", "echo hello", "测试")])
+    return model_reply("工具结果已拿到，最终答复。")
+
+
+tmp = pathlib.Path(tempfile.mkdtemp())
+cfg = make_cfg(tmp)
+out = asyncio.run(core.run_agent("任务", cfg, model=FunctionModel(function=fn), scope="repro"))
+print("模型请求数:", calls["n"])
+print("OUT:", out.split("\n")[0][:80])

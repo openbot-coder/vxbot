@@ -298,7 +298,8 @@ def test_empty_reply_nudges_then_recovers(tmp_path):
 
     assert result.startswith("好的")
     # nudge 以 retry feedback 随重试请求送达模型（request-scoped，不再永久留在 user 历史）
-    assert any("不要留空" in str(m) for m in script.calls[1])
+    # iter 路径下空回复由框架 output-retry 兜底（自带 feedback），EMPTY_NUDGE 为 core 重跑口径
+    assert any("不要留空" in str(m) or "Please return text or call a tool" in str(m) for m in script.calls[1])
 
 
 def test_empty_reply_limit_returns_diagnostic(tmp_path):

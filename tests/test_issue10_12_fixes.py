@@ -68,10 +68,15 @@ def test_run_agent_compaction_assertion_message(tmp_path):
     )
 
     class FakeAgent:
-        def run_stream(self, *a, **kw):
+        @staticmethod
+        def is_model_request_node(node):
+            return True
+
+        def iter(self, *a, **kw):
             async def _gen():
                 raise UserError(COMPACTION_MSG)
                 yield None  # pragma: no cover
+
             return _gen()
 
     import vxbot.agent.core as core_mod
@@ -118,10 +123,15 @@ def test_run_agent_gateway_error_message(tmp_path):
     )
 
     class FakeAgent:
-        def run_stream(self, *a, **kw):
+        @staticmethod
+        def is_model_request_node(node):
+            return True
+
+        def iter(self, *a, **kw):
             async def _gen():
                 raise RuntimeError("connection reset")
                 yield None  # pragma: no cover
+
             return _gen()
 
     import vxbot.agent.core as core_mod

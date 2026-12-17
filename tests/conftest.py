@@ -1,4 +1,3 @@
-
 # FunctionModel(function=...) 自动派生 stream_function：core.run_agent 已切流式（issue #16），
 # 老测试只给 function 也能走 run_stream（整段一次 yield，语义与原非流式一致）。
 import inspect as _inspect
@@ -13,6 +12,7 @@ from pydantic_ai.models.function import FunctionModel as _FM
 
 _orig_fm_init = _FM.__init__
 
+
 def _fm_init(self, function=None, stream_function=None, **kwargs):
     if stream_function is None and function is not None:
         _holder = {}
@@ -22,7 +22,7 @@ def _fm_init(self, function=None, stream_function=None, **kwargs):
             r = function(messages, info)
             if _inspect.isawaitable(r):
                 r = await r
-            _holder['resp'] = r
+            _holder["resp"] = r
             yielded = False
             if isinstance(r, _MR):
                 for _p in r.parts:
@@ -30,18 +30,22 @@ def _fm_init(self, function=None, stream_function=None, **kwargs):
                         yield _p.content
                         yielded = True
                     elif isinstance(_p, _TCP):
-                        yield {0: _DTC(
-                            name=_p.tool_name,
-                            json_args=_json.dumps(_p.args_as_dict()) if _p.args is not None else None,
-                            tool_call_id=_p.tool_call_id,
-                        )}
+                        yield {
+                            0: _DTC(
+                                name=_p.tool_name,
+                                json_args=_json.dumps(_p.args_as_dict()) if _p.args is not None else None,
+                                tool_call_id=_p.tool_call_id,
+                            )
+                        }
                         yielded = True
             if not yielded:
                 # 空回复（无 parts）：至少吐一个空串让流合法，空语义由上层判定
-                yield ''
+                yield ""
             return
+
         stream_function = _sf
     _orig_fm_init(self, function=function, stream_function=stream_function, **kwargs)
+
 
 _FM.__init__ = _fm_init
 

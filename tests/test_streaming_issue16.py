@@ -1,4 +1,5 @@
 """issue #16：run_agent 流式调用（aisix 流式只按 30s 空闲计时）+ streaming 进度事件。"""
+
 import asyncio
 import sys
 from pathlib import Path
@@ -30,9 +31,7 @@ def test_run_agent_streams_progress_and_returns_result(tmp_path):
     def on_progress(event):
         progress.append(event)
 
-    out = asyncio.run(
-        core.run_agent("流式冒烟", make_cfg(tmp_path), on_progress=on_progress, model=model)
-    )
+    out = asyncio.run(core.run_agent("流式冒烟", make_cfg(tmp_path), on_progress=on_progress, model=model))
     assert out.startswith("任务完成")
     phases = [e.get("phase") for e in progress]
     assert "streaming" in phases
@@ -67,9 +66,7 @@ def test_run_agent_zeroes_conversation_usage(tmp_path):
     cid, rec = db.execute("SELECT conversation_id, record_json FROM conversations").fetchall()[0]
     d = _json.loads(rec)
     d["usage"]["requests"] = 999
-    db.execute(
-        "UPDATE conversations SET record_json=? WHERE conversation_id=?", (_json.dumps(d), cid)
-    )
+    db.execute("UPDATE conversations SET record_json=? WHERE conversation_id=?", (_json.dumps(d), cid))
     db.commit()
     db.close()
 

@@ -20,7 +20,7 @@ from pydantic_ai import capture_run_conversation
 from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai.conversation_store import ConversationConflict
 from pydantic_ai.exceptions import ModelHTTPError, ModelRequestRejectedError, UsageLimitExceeded
-from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
+from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart, repair_messages
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ..config import Config
@@ -142,12 +142,18 @@ async def run_agent(
     # 会话 scope：调用方给定（IM 按 chat 续接，追问带上文）；缺省按任务文本哈希（--once 一次性任务）
     scope = scope or task_key(task)
     deps = AgentDeps(cfg=cfg, on_progress=on_progress, steer=steer, model=model, im=im, scope=scope)
-    deps.stream_mode = True  # core 统一走 run_stream，pai 的 ModelRetry nudge 由 core 重跑替代（issue #16）
+    deps.stream_mode = True  # 流式：pai 的 ModelRetry nudge 由 core 重跑替代（issue #16）
     store = SQLiteConversationStore(Path(cfg.state_dir) / "sessions.db")
     deps.store = store
     agent = build_agent(cfg, model=model)
     try:
         conversation = await load_latest(store, scope)
+        if conversation is not None:
+            # 失败保底落盘的历史可能以未闭环的工具调用结尾；带新 prompt 续跑前先修复
+            # （框架会拒绝「history contains unprocessed tool calls」+ 新 user prompt 的组合）
+            idx = conversation.new_message_index
+            conversation = dataclasses.replace(conversation, messages=repair_messages(list(conversation.messages)))
+            mark_stored(conversation, list(conversation.messages[: idx or 0]))
         # conversation.usage 是跨 run 的累计值。直接带入会让 UsageLimits(request_limit=max_steps)
         # 把历史请求也算成本任务的步数：长会话累计到 1000 后每个新任务都立即「已达最大步数」（v0.7.8 重构回归）。
         # 因此本次 run 用零起点，跑完再把累计值加回记录，统计口径不变。
@@ -165,34 +171,51 @@ async def run_agent(
             prompt = build_user_content(task, attachments) if nudges == 0 else None
             with capture_run_conversation() as captured:
                 try:
-                    stream_rc = agent.run_stream(
+                    iter_rc = agent.iter(
                         prompt,
                         deps=deps,
                         conversation=conversation,
                         usage_limits=UsageLimits(request_limit=cfg.max_steps),
                     )
-                    if not hasattr(stream_rc, "__aenter__"):
-                        # capture_run_conversation 的包装 agent 下，run_stream 是裸 async generator
+                    if not hasattr(iter_rc, "__aenter__"):
+                        # capture_run_conversation 的包装 agent 下，iter 是裸 async generator
                         @contextlib.asynccontextmanager
                         async def _cm(gen):
                             try:
-                                async for _streamed in gen:
-                                    yield _streamed
+                                async for _run in gen:
+                                    yield _run
                             finally:
                                 await gen.aclose()
 
-                        stream_rc = _cm(stream_rc)
-                    async with stream_rc as streamed:
-                        # 增量文本经 progress 事件广播（phase=streaming），IM 桥接层负责节流渲染
-                        async for partial in streamed.stream_text(debounce_by=1.0):
-                            if on_progress is not None and partial:
-                                try:
-                                    on_progress({"phase": "streaming", "partial": partial})
-                                except Exception:  # 进度广播失败不影响主流程
-                                    logger.debug("streaming progress 回调失败", exc_info=True)
-                        await streamed.get_output()
-                    # 会话收口发生在 async with 退出时：result 必须在退出后再取，否则缺最后一条消息
-                    result = streamed.result
+                        iter_rc = _cm(iter_rc)
+                    # run_stream 会把「第一个文本输出」当最终结果并停止图执行：模型叙述的同时发起
+                    # 工具调用时（finish_reason=tool_calls + 文本），run 直接以中间叙述收尾
+                    # （2026-12-17 天气任务）。改用 iter 跑完整个图，每个模型响应节点内部做流式广播。
+                    async with iter_rc as run:
+                        async for node in run:
+                            if not agent.is_model_request_node(node):
+                                continue
+                            async with node.stream(run.ctx) as streamed:
+                                async for partial in streamed.stream_text(debounce_by=1.0):
+                                    if on_progress is not None and partial:
+                                        try:
+                                            on_progress({"phase": "streaming", "partial": partial})
+                                        except Exception:  # 进度广播失败不影响主流程
+                                            logger.debug("streaming progress 回调失败", exc_info=True)
+                                # 不能用 get_output()：工具调用响应没有 final_result_event 会抛
+                                # UnexpectedModelBehavior；drain 把本响应事件流收口即可，图继续走
+                                await streamed.drain()
+                            # mimocode-parity：每个模型响应收口后即落盘（kill 不丢中间轮）。
+                            # prior_usage 只在最终落盘时补累计， interim 不加防重复累计。
+                            try:
+                                conv_saved = captured.conversation
+                                if conv_saved is not None and conv_saved.messages:
+                                    await store.save(conv_saved, scope=scope)
+                                    saved_len = len(conv_saved.messages)
+                                    saved_revision = conv_saved.revision
+                            except (ConversationConflict, sqlite3.OperationalError) as exc:
+                                logger.warning(f"逐响应落盘失败：{type(exc).__name__}: {exc}")
+                    result = run.result
                 except (ModelHTTPError, ModelRequestRejectedError) as exc:
                     # mimocode-parity：provider-overflow 被动降级链（strip media→shrink→截断）
                     body = str(getattr(exc, "body", "") or exc)
@@ -237,22 +260,6 @@ async def run_agent(
                     # 取消/中断（CancelledError 不是 Exception）：保底落盘后原样抛出
                     await _save_captured(store, captured, scope, prior_usage)
                     raise
-            # mimocode-parity：每轮成功即落盘（kill 不丢当轮）；usage 恢复累计口径
-            try:
-                conv_saved = captured.conversation
-                if conv_saved is not None and conv_saved.messages:
-                    if prior_usage is not None:
-                        conv_saved.usage.incr(prior_usage)
-                    await store.save(conv_saved, scope=scope)
-                    saved_len = len(conv_saved.messages)
-                    saved_revision = conv_saved.revision
-                else:
-                    saved_len = 0
-                    saved_revision = None
-            except (ConversationConflict, sqlite3.OperationalError) as exc:
-                logger.warning(f"逐轮落盘失败：{type(exc).__name__}: {exc}")
-                saved_len = 0
-                saved_revision = None
 
             # run_stream 下 ModelRetry 不可用：空回复/截断由 core 追加 nudge 消息重跑
             text_out = str(result.output or "").strip()
