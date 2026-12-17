@@ -301,11 +301,7 @@ class VxHarness(AbstractCapability[Any]):
 
         # mimocode-parity：一个块吃不下预算 → 确定性收缩（清旧工具结果+钳制）后再装袋一次
         if result is None and compaction.estimate_tokens(request.messages) * 4 > limit:
-            shrunk = compaction.clamp_oversized(
-                compaction.clear_old_tool_results(list(request.messages), keep_pairs=1),
-                max(500, limit // 2),
-            )
-            result = compaction.make_compaction_result(shrunk, limit)
+            result = compaction.make_compaction_result_shrunk(request, limit)
 
         # mimocode-parity 自检：有进展（omitted>1）即采纳，不再用「估算 after>=threshold」拒绝——
         # 该口径与真实 usage 失配（~8x），是压缩长期失效的根因（issue #14）。
@@ -325,9 +321,7 @@ class VxHarness(AbstractCapability[Any]):
             force_after = int(getattr(cfg, "compaction_force_prune_after", 0) or 3)
             if ctx.deps.compaction_failures >= force_after:
                 # 连续失败 → 确定性裁剪：清旧工具结果 + 钳制超长（不调 LLM）
-                pruned = compaction.clear_old_tool_results(request.messages, keep_pairs=1)
-                pruned = compaction.clamp_oversized(pruned, 8000)
-                forced = compaction.make_compaction_result(pruned, limit)
+                forced = compaction.make_compaction_result_shrunk(request, limit, max_chars=8000)
                 compaction_stats.record_stat(state_dir, "forced_prune")
                 logger.warning("连续压缩失败，已改走确定性裁剪（清旧工具结果 + 钳制超长）")
                 ctx.deps.compaction_failures = 0

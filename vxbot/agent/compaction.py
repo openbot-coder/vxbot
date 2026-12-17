@@ -150,6 +150,38 @@ def _last_part_index(tail: list[ModelMessage]) -> int | None:
     return None
 
 
+def make_compaction_result_shrunk(
+    request: CompactionRequest | list[ModelMessage],
+    limit: int,
+    *,
+    max_chars: int | None = None,
+) -> CompactionResult | None:
+    """确定性收缩路径（清旧工具结果+钳制）的 CompactionResult 组装。
+
+    框架校验要求 kept_from 起的消息与给定历史的末尾逐条一致（同一对象）；
+    clear_old_tool_results/clamp_oversized 会替换消息对象，直接用
+    make_compaction_result 包装收缩产物会触发
+    「the messages from there on must be ... unchanged」UserError（2026-12-17 事故）。
+    因此：前缀按收缩后的消息裁剪，尾部还原为原始消息对象。
+    """
+    src = request.messages if not isinstance(request, list) else request
+    shrunk = clamp_oversized(clear_old_tool_results(list(src), keep_pairs=1), max_chars or max(500, limit // 2))
+    messages, part = compact_messages(shrunk, limit)
+    if part is None:
+        return None
+    summary_index = next(i for i, m in enumerate(messages) if any(p is part for p in m.parts))
+    kept_from = summary_index + 1
+    tail_len = len(messages) - kept_from
+    final = messages if tail_len == 0 else [*messages[:kept_from], *src[-tail_len:]]
+    return CompactionResult(
+        messages=final,
+        part=part,
+        handler="vxbot.compact",
+        usage=RequestUsage(),
+        kept_from=kept_from,
+    )
+
+
 def make_compaction_result(
     request: CompactionRequest,
     limit: int,

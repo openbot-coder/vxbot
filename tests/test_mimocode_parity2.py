@@ -86,29 +86,19 @@ def test_degrade_history_stage2_truncates_long_history():
     assert len(out) == 44
 
 
-def test_compact_history_shrink_retry(tmp_path, monkeypatch):
-    from pydantic_ai.models.test import TestModel
+def test_compact_history_shrink_retry(tmp_path):
 
-    from vxbot.agent.pai import AgentDeps, build_agent
-
-    cfg = SimpleNamespace(output_limit=100, agent_shell="bash", max_steps=5, state_dir=tmp_path, context_window=2000)
-    agent = build_agent(cfg, model=TestModel())
-    deps = AgentDeps(cfg=cfg)
-    # 强制首次 make_compaction_result 返回 None（一个块吃不下预算的等价情形）→ 收缩重试兜底
-    orig = compaction.make_compaction_result
-    calls = {"n": 0}
-
-    def fake_make(src, limit_, **kw):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return None
-        return orig(src, limit_, **kw)
-
-    monkeypatch.setattr(compaction, "make_compaction_result", fake_make)
-    history = [req(UserPromptPart(content="h" * 3000)), resp(TextPart(content="G" * 50_000))]
-    result = asyncio.run(agent.compact_history(history, deps=deps))
+    # 收缩路径走 make_compaction_result_shrunk：框架契约——kept_from 起的消息
+    # 必须与给定历史末尾逐条同一（不得替换尾对象，否则触发 UserError）
+    history = [
+        req(UserPromptPart(content="h" * 3000)),
+        resp(TextPart(content="G" * 50_000)),
+        req(UserPromptPart("继续")),
+    ]
+    result = compaction.make_compaction_result_shrunk(SimpleNamespace(messages=history), 2000)
     assert result is not None
-    assert calls["n"] >= 2  # 收缩重试确实发生
+    kept = result.messages[result.kept_from :]
+    assert kept and all(m is orig_msg for m, orig_msg in zip(kept, history[-len(kept) :]))
 
 
 class FakeStreamed:
@@ -424,3 +414,54 @@ def test_run_agent_transport_error_retries_from_saved_history(tmp_path, monkeypa
     db = sqlite3.connect(tmp_path / "sessions.db")
     texts = " ".join(t for (t,) in db.execute("select entry_text from entries"))
     assert "传输中断任务" in texts and "重试后完成" in texts
+
+
+def test_compact_history_shrink_branch_runs(tmp_path, monkeypatch):
+    """收缩重试分支被执行：首次压缩返回 None 且估算超预算 → make_compaction_result_shrunk。"""
+    import asyncio as _asyncio
+
+    from pydantic_ai.messages import TextPart as _TP
+    from pydantic_ai.messages import UserPromptPart as _UPP
+    from pydantic_ai.models.test import TestModel
+    from test_compaction_5 import req, resp
+
+    from vxbot.agent.pai import AgentDeps, build_agent
+
+    cfg = SimpleNamespace(output_limit=100, agent_shell="bash", max_steps=5, state_dir=tmp_path, context_window=2000)
+    agent = build_agent(cfg, model=TestModel())
+    deps = AgentDeps(cfg=cfg)
+    history = [req(_UPP(content="h" * 3000)), resp(_TP(content="G" * 50_000))]
+
+    orig_cm = compaction.compact_messages
+    seen = []
+
+    def cm(messages, limit_, omitted_text=None):
+        # 首次返回 None，触发收缩重试分支；收缩后走真实压缩
+        seen.append(len(seen))
+        if len(seen) == 1:
+            return list(messages), None
+        return orig_cm(messages, limit_, omitted_text)
+
+    monkeypatch.setattr(compaction, "compact_messages", cm)
+
+    # make_compaction_result 内部会再调一次 compact_messages（裁剪成功），
+    # 需让其首次也返回 None，才能进入收缩重试分支
+    orig_mcr = compaction.make_compaction_result
+    mcr_calls = []
+
+    def mcr(src, limit_, omitted_text=None):
+        mcr_calls.append(1)
+        if len(mcr_calls) == 1:
+            return None
+        return orig_mcr(src, limit_, omitted_text)
+
+    monkeypatch.setattr(compaction, "make_compaction_result", mcr)
+
+    run_result = _asyncio.run(agent.compact_history(history, deps=deps))
+    assert len(seen) >= 2  # 首次 None + 收缩路径内部压缩
+    assert run_result is not None
+
+    # 连续失败 → 确定性裁剪分支（forced prune 同走 make_compaction_result_shrunk）
+    deps.compaction_failures = 2
+    run_result2 = _asyncio.run(agent.compact_history(history, deps=deps))
+    assert run_result2 is not None
