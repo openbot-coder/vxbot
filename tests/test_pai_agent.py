@@ -80,28 +80,37 @@ def test_build_model_dispatches_native_providers(tmp_path):
 
 
 def test_build_agent_compaction_threshold_uses_context_window(tmp_path):
-    """自定义模型名无 profile 时，裁剪阈值必须带 context_window，否则不触发裁剪。"""
-    from pydantic_ai.capabilities import CompactionThreshold
+    """自定义模型名无 profile 时，裁剪阈值必须带 context_window，否则不触发裁剪。
 
-    def find_threshold(agent):
-        root = agent.root_capability
-        if isinstance(root, CompactionThreshold):
-            return root
-        for cap in getattr(root, "capabilities", None) or []:
-            if isinstance(cap, CompactionThreshold):
+    压缩层已迁至官方 harness：FallbackCompaction 承载 context_window/max_fraction。
+    """
+    from pydantic_ai_harness.compaction import FallbackCompaction
+
+    def find_fallback(agent):
+        def walk(cap):
+            if isinstance(cap, FallbackCompaction):
                 return cap
-        raise AssertionError("CompactionThreshold not found")
+            for sub in getattr(cap, "capabilities", None) or []:
+                found = walk(sub)
+                if found is not None:
+                    return found
+            return None
+
+        found = walk(agent.root_capability)
+        if found is None:
+            raise AssertionError("FallbackCompaction not found")
+        return found
 
     cfg = make_cfg(tmp_path, context_window=128_000)
     agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))
-    threshold = find_threshold(agent)
-    assert threshold.context_window == 128_000
-    assert threshold.fraction == 0.85
+    fallback = find_fallback(agent)
+    assert fallback.context_window == 128_000
+    assert fallback.max_fraction == 0.85
 
     cfg_default = make_cfg(tmp_path)
     agent = build_agent(cfg_default, model=FunctionModel(function=lambda m, i: None))
-    threshold = find_threshold(agent)
-    assert threshold.context_window == 128000
+    fallback = find_fallback(agent)
+    assert fallback.context_window == 128000
 
 
 def test_harness_captures_thinking_into_progress(tmp_path):
@@ -153,16 +162,12 @@ def _wiki_cfg(state_dir, **overrides):
 def test_build_instructions_memory_clause(tmp_path):
     from vxbot.agent.pai import build_instructions
 
+    # harness 迁移后：工具 schema 由框架自动注入，instructions 不再逐个列举工具名，
+    # 只保留 memory 索引注入与按需加载技能的说明。
     p = build_instructions("bash")
-    for name in ("web_search", "web_fetch", "subagent", "str_replace", "read_file", "grep"):
-        assert name in p  # 基础/联网/subagent 工具始终可用
-    for name in ("remember", "recall", "reflex"):
-        assert name in p  # memory 工具始终注册
-
-    p = build_instructions("bash")
-    for name in ("remember", "recall", "reflex"):
-        assert name in p
-    assert "index.md" in p and "500" in p and "memory" in p
+    assert "memory" in p and "index.md" in p and "500" in p
+    assert "use_skill" in p and "schedule-jobs" in p
+    assert "remember/recall/reflex" in p
     for old in ("wiki_ingest", "wiki_query", "wiki_lint", "wiki_graph"):
         assert old not in p
 
@@ -301,18 +306,18 @@ def test_index_injector_process_history(tmp_path):
 
     base = [ModelRequest(parts=[UserPromptPart(content="任务")])]
     once = injector(base)
-    assert len(once) == 2 and INDEX_MARKER in str(once[-1])  # 注入在末尾
+    assert len(once) == 2 and INDEX_MARKER in str(once[0])  # 注入在最前
     twice = injector(once)
-    assert twice is once  # 内容未变且仍在末尾，返回原列表
+    assert twice is once  # 内容未变且仍在最前，返回原列表
 
     (root / "index.md").write_text("# Memory 索引\n- [[facts/b]] B", encoding="utf-8")
     changed = injector(twice)
-    assert "[[facts/b]]" in str(changed[-1]) and "[[facts/a]]" not in str(changed[-1])
+    assert "[[facts/b]]" in str(changed[0]) and "[[facts/a]]" not in str(changed[0])
     assert len(changed) == 2  # 不累积
 
 
 def test_index_injector_moves_to_end(tmp_path):
-    """历史中残留的旧注入点每轮被移到末尾，避免高频变更打穿历史 cache。"""
+    """历史中残留的旧注入点每轮被移到最前，避免高频变更打穿历史 cache。"""
     from pydantic_ai.messages import ModelRequest, UserPromptPart
 
     from vxbot.agent.memory import wiki as wiki_mod
@@ -332,8 +337,8 @@ def test_index_injector_moves_to_end(tmp_path):
     out = injector(messages)
 
     assert len(out) == 3  # 旧注入被删除，新注入追加，总数不变
-    assert INDEX_MARKER in str(out[-1]) and "旧内容" not in str(out[-1])
-    assert "任务" in str(out[0]) and "后续消息" in str(out[1])
+    assert INDEX_MARKER in str(out[0]) and "旧内容" not in str(out[0])
+    assert "任务" in str(out[1]) and "后续消息" in str(out[2])
 
 
 def test_remember_warns_near_index_limit(tmp_path, monkeypatch):

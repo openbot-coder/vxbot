@@ -180,7 +180,7 @@ def test_bot_cli_compaction_stats(tmp_path, capsys):
         bot_cli.main(["compaction-stats", "--workspace", str(tmp_path), "--state-dir", str(tmp_path)])
     except SystemExit as exc:
         assert exc.code == 0
-    assert "暂无压缩统计" in capsys.readouterr().out
+    assert "暂无旧版压缩统计" in capsys.readouterr().out
 
     compaction_stats.record_stat(tmp_path, "compacted")
     compaction_stats.record_stat(tmp_path, "selfcheck_skip")

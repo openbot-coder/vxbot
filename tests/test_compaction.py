@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 
 from pydantic_ai.messages import (
@@ -18,10 +17,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.test import TestModel
 
 from vxbot.agent.context.compact import compact_messages, make_compaction_result
-from vxbot.agent.pai import AgentDeps, build_agent
 
 
 def req(*parts) -> ModelMessage:
@@ -142,22 +139,3 @@ def test_compact_head_boundary_keeps_pairs_legal():
 
     # 头部 exchange（call_0/r0）随头部块整对保留或整对省略
     assert_pairs_intact(out, "head")
-
-
-def test_compact_history_hook_keeps_summary(tmp_path):
-    """agent.compact_history 走 VxHarness 钩子：裁剪结果带固定栏目摘要，不再注入 memory.md。"""
-    cfg = SimpleNamespace(output_limit=100, agent_shell="bash", max_steps=5, state_dir=tmp_path, context_window=2000)
-    agent = build_agent(cfg, model=TestModel())
-    deps = AgentDeps(cfg=cfg)
-    # 真实 run 形态：请求/响应交替（纯相邻请求会被框架合并成单条，无法切块）
-    history: list[ModelMessage] = [req(user("T")), resp(text("ok"))]
-    for i in range(8):
-        history.append(req(user(f"big{i}" + "y" * 1000)))
-        history.append(resp(text("继续")))
-
-    result = asyncio.run(agent.compact_history(history, deps=deps))
-
-    out = result.all_messages()
-    assert summary_parts(out), "裁剪应产生 CompactionPart 摘要"
-    assert "固定栏目" in str(out)
-    assert "[memory]" not in str(out)
