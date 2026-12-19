@@ -51,12 +51,13 @@ SHELL_HINTS = {
 
 # 编排语义已从 VxHarness 拆分为 vxbot.capabilities 下的独立 capability（harness 风格）。
 # 下列符号自 capabilities 再导出，保持 core.py / 测试 / 外部调用方的向后兼容。
+# __all__ 显式声明 re-export，防止 ruff F401 把对外符号当成"未使用导入"误删。
 from ..capabilities import (  # noqa: E402
     EMPTY_LIMIT,
-    EMPTY_NUDGE,
-    TRUNCATION_NUDGE,
     EmptyReplyExceeded,
 )
+
+__all__ = ["EMPTY_LIMIT", "EmptyReplyExceeded", "AgentDeps", "build_agent"]
 
 
 class AgentDeps(BaseModel):
@@ -777,7 +778,6 @@ def build_agent(
             GLOBAL_KEY,
             clear_override,
             get_override,
-            list_overrides,
             set_override,
         )
 

@@ -677,7 +677,7 @@ def configure_provider(config: dict, config_path: Path, force: bool = False) -> 
                 "models": [str(old["model"])] if old.get("model") else [],
             }
             if any(s["name"] == _normalize_provider_spec(spec)["name"] for s in specs):
-                CONSOLE.print(f"[yellow]该 provider 已在注册表中，无需迁移[/]")
+                CONSOLE.print("[yellow]该 provider 已在注册表中，无需迁移[/]")
                 continue
             specs.append(spec)
             save(specs, spec["name"], str(old.get("model") or ""))

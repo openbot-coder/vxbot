@@ -153,8 +153,11 @@ def env_int(name: str, default: int) -> int:
         raise SystemExit(f"{name} 必须是整数") from exc
 
 
-def _parse_plugins_env(raw: str) -> list[dict[str, Any]]:
-    """从环境变量解析插件列表（JSON 数组）；空/非法返回空列表。"""
+def _parse_json_list_env(raw: str) -> list[dict[str, Any]]:
+    """从环境变量解析 dict 列表（JSON 数组）；空/非法/非 dict 元素一律过滤掉。
+
+    plugins 与 providers 走同一套解析逻辑（原先两个函数逐字相同），统一收敛到此。
+    """
     if not raw.strip():
         return []
     try:
@@ -164,19 +167,16 @@ def _parse_plugins_env(raw: str) -> list[dict[str, Any]]:
     if not isinstance(data, list):  # pragma: no cover - 配置错误防御
         return []
     return [item for item in data if isinstance(item, dict)]
+
+
+def _parse_plugins_env(raw: str) -> list[dict[str, Any]]:
+    """从环境变量解析插件列表（JSON 数组）；薄包装，兼容既有导入与测试。"""
+    return _parse_json_list_env(raw)
 
 
 def _parse_providers_env(raw: str) -> list[dict[str, Any]]:
-    """从环境变量解析多 provider 列表（JSON 数组）；空/非法返回空列表。"""
-    if not raw.strip():
-        return []
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:  # pragma: no cover - 配置错误防御
-        return []
-    if not isinstance(data, list):  # pragma: no cover - 配置错误防御
-        return []
-    return [item for item in data if isinstance(item, dict)]
+    """从环境变量解析多 provider 列表（JSON 数组）；薄包装。"""
+    return _parse_json_list_env(raw)
 
 
 def _normalize_provider_spec(item: dict[str, Any]) -> dict[str, Any]:
