@@ -1811,6 +1811,20 @@ wheels = [
 ]
 
 [[package]]
+name = "pydantic-ai-harness"
+version = "0.80.0"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+dependencies = [
+    { name = "genai-prices" },
+    { name = "httpx2" },
+    { name = "pydantic-ai-slim" },
+]
+sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/4c/78/5fcca324686d831ab89006ad386da723c5f22bbaca908709ae5437666a2a/pydantic_ai_harness-0.80.0.tar.gz", hash = "sha256:df10a7c724d7a735532d20d162eace94477c5d8509551f5bb5ef351ef5f5e933", size = 2215141, upload-time = "2026-12-09T01:14:42.223Z" }
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/56/90/3ceb54691eb7f845ee42541a431a2dedebd6df92b3919d3e04dc1554c2ed/pydantic_ai_harness-0.80.0-py3-none-any.whl", hash = "sha256:94c2b71b324bfc9d43bd8aaa2abd066810dbb20d47fc2ebd841951713b5d3f64", size = 2657368, upload-time = "2026-12-09T01:14:27.673Z" },
+]
+
+[[package]]
 name = "pydantic-ai-slim"
 version = "2.80.0"
 source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
@@ -2584,6 +2598,7 @@ dependencies = [
     { name = "openai" },
     { name = "primp" },
     { name = "pydantic-ai" },
+    { name = "pydantic-ai-harness" },
     { name = "pyyaml" },
     { name = "qrcode" },
     { name = "questionary" },
@@ -2604,6 +2619,7 @@ requires-dist = [
     { name = "openai", specifier = ">=3.66.0" },
     { name = "primp", specifier = ">=2.0.2" },
     { name = "pydantic-ai", specifier = "==2.80.0" },
+    { name = "pydantic-ai-harness", specifier = "==0.80.0" },
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "qrcode", specifier = ">=7.4" },
     { name = "questionary", specifier = ">=2.1.1" },
