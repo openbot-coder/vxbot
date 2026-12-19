@@ -19,7 +19,15 @@ from pydantic_ai import capture_run_conversation
 from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai.conversation_store import ConversationConflict
 from pydantic_ai.exceptions import UsageLimitExceeded
-from pydantic_ai.messages import BinaryContent, UserPromptPart, post_compaction_window
+from pydantic_ai.messages import (
+    BinaryContent,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+    UserPromptPart,
+    post_compaction_window,
+)
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ..config import Config
@@ -187,6 +195,34 @@ async def run_agent(
             # mark_stored：告知保存逻辑「窗口内这些消息已在库中」，只追加本次新增，不重写旧历史
             mark_stored(run_conversation, run_conversation.messages)
 
+        async def _stream_answer(ctx, events):
+            """从 run() 的事件流里提取最终答案的文本增量，逐块 emit 给 IM 通道。
+
+            用 event_stream_handler 而非 run_stream()：保留 run() 的 retry/capability/
+            usage/会话保存全部语义（run_stream 不支持 ModelRetry，会让 ReplyGuard 的
+            空回复/截断重试失效）。PartDeltaEvent 只出现在最终答案段，工具调用轮次
+            不会混入；TextPartDelta.content_delta 即模型吐出的 token 片段。
+            """
+            def emit(text: str) -> None:
+                if not text or deps.on_progress is None:
+                    return
+                try:
+                    deps.on_progress({"phase": "answer_delta", "delta": text})
+                except Exception as exc:  # pragma: no cover - 进度回调隔离
+                    logger.warning(f"答案流式回调异常：{type(exc).__name__}: {exc}")
+
+            async for event in events:
+                # 部分模型把首段文本放在 PartStartEvent（如 FunctionModel），
+                # 其余放在 PartDeltaEvent（如 OpenAI）；两处都取，且不会重复。
+                if isinstance(event, PartStartEvent):
+                    part = getattr(event, "part", None)
+                    if isinstance(part, TextPart):
+                        emit(part.content)
+                elif isinstance(event, PartDeltaEvent):
+                    delta = getattr(event, "delta", None)
+                    if isinstance(delta, TextPartDelta):
+                        emit(delta.content_delta)
+
         with capture_run_conversation() as captured:
             try:
                 result = await agent.run(
@@ -194,6 +230,7 @@ async def run_agent(
                     deps=deps,
                     conversation=run_conversation,
                     usage_limits=UsageLimits(request_limit=cfg.max_steps),
+                    event_stream_handler=_stream_answer,
                 )
             except UsageLimitExceeded:
                 await _save_captured(store, captured, scope, prior_usage)

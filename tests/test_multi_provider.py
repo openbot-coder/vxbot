@@ -218,6 +218,7 @@ def test_switch_model_end_to_end(tmp_path):
     from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
     from pydantic_ai.models.function import FunctionModel
 
+    from tests._stream_helper import streamable_model
     from vxbot.agent.core import run_agent
 
     cfg = config_from_config_json(_multi_data(), tmp_path)
@@ -238,7 +239,7 @@ def test_switch_model_end_to_end(tmp_path):
             )
         return ModelResponse(parts=[TextPart(content="已切换")])
 
-    result = asyncio.run(run_agent("切换到 deepseek", cfg, model=FunctionModel(function=scripted), scope="chat-1"))
+    result = asyncio.run(run_agent("切换到 deepseek", cfg, model=streamable_model(scripted), scope="chat-1"))
     assert "已切换" in result
     assert get_override(cfg.state_dir, "chat-1") == {"provider": "ds", "model": "deepseek-chat"}
 
@@ -250,6 +251,7 @@ def test_switch_model_invalid_provider(tmp_path):
     from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
     from pydantic_ai.models.function import FunctionModel
 
+    from tests._stream_helper import streamable_model
     from vxbot.agent.core import run_agent
 
     cfg = config_from_config_json(_multi_data(), tmp_path)
@@ -269,7 +271,7 @@ def test_switch_model_invalid_provider(tmp_path):
             )
         return ModelResponse(parts=[TextPart(content="done")])
 
-    asyncio.run(run_agent("切到不存在的", cfg, model=FunctionModel(function=scripted), scope="chat-2"))
+    asyncio.run(run_agent("切到不存在的", cfg, model=streamable_model(scripted), scope="chat-2"))
     assert get_override(cfg.state_dir, "chat-2") is None
 
 

@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
+from tests._stream_helper import streamable_model
+
 from vxbot.agent.pai import AgentDeps, build_agent, build_model
 
 
@@ -281,7 +283,7 @@ def test_run_agent_save_conflict_is_nonfatal(tmp_path, monkeypatch):
     from vxbot.agent.memory.session import SQLiteConversationStore
 
     cfg = make_cfg(tmp_path)
-    model = FunctionModel(function=lambda messages, info: ModelResponse(parts=[TextPart(content="任务完成")]))
+    model = streamable_model(lambda messages, info: ModelResponse(parts=[TextPart(content="任务完成")]))
 
     async def boom_save(self, conversation, *, scope=None):
         raise ConversationConflict("c1")
