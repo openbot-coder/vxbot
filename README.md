@@ -27,11 +27,17 @@ vxbot/
 │   ├── task_runner.py      #   TaskRunnerPlugin（core）：订阅 im.message 驱动 run_agent
 │   ├── dispatcher.py       #   OutboundDispatcher：按 target 路由出站
 │   └── scheduler.py        #   SchedulerPlugin：定时任务（once/interval/cron）
+├── capabilities/           # harness 风格能力（AbstractCapability 子类，挂进 pydantic-ai 钩子）
+│   ├── steer/              #   before_model_request：steer 补充并入
+│   ├── progress/           #   before_model_request：阶段进度上报（含 answer_delta 流式）
+│   ├── reply_guard/        #   after_model_request：空回复/截断 retry
+│   └── usage/              #   after_model_request：token 计费累计
 └── agent/                  # agent 运行时（loop 本体在 pydantic-ai，此处为接线与编排）
-    ├── core.py             #   run_agent 编排：会话恢复/落盘、steer、页脚
-    ├── pai.py              #   pydantic-ai 适配：Agent 构造、VxHarness、工具注册
+    ├── core.py             #   run_agent 编排：会话恢复/落盘、steer、流式答案、页脚
+    ├── pai.py              #   pydantic-ai 适配：Agent 构造、capabilities 挂载、工具注册
     ├── runner.py           #   TaskRunner：同会话 steer 并入、不同会话并行
-    ├── compaction.py       #   上下文裁剪算法
+    ├── model_prefs.py      #   工作模型覆盖：全局/会话 scope 的原子读写
+    ├── context/            #   上下文构造：blocks/budget/compact/pipeline/transforms/triggers
     ├── tools/              #   Agent 能力工具
     │   ├── basic.py        #     ls/read_file/glob/grep/write_file/str_replace
     │   ├── shell.py        #     bash/cmd/powershell
@@ -304,7 +310,7 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 
 **定时任务 kwargs**：`once={"at": Unix时间戳}`；`interval={"seconds": 秒数}`；`cron={"expr": "秒 分 时 日 月 周"}`（6 字段，支持 `*` / 单值 / 逗号列表 / `*/N`，如 `0 0 9 * * *` = 每天 09:00:00，`*/5 * * * * *` = 每 5 秒）。`mode="notify"` 时脚本 stdout 直接发给用户（零 LLM 成本）；`mode="prompt"` 时 stdout 作为提示词交给模型。`on_error="notify"` 可在脚本失败时收到报警。`start_time`/`end_time` 为 Unix 时间戳有效期，留空不限。
 
-文件路径相对工作目录解析（与 `bash` 一致），绝对路径照常可用；所有工具结果均按 `agent.output_limit` 截断，并在 tool result、`outputs` 落盘与企微最终回复三处统一脱敏。联网工具支持代理与超时等配置（见下表）。长任务进度显示 `context: N%` 占用率，压缩开始/完成有可见提示（绕过 5 秒节流）。
+文件路径相对工作目录解析（与 `bash` 一致），绝对路径照常可用；所有工具结果均按 `agent.output_limit` 截断，并在 tool result、`outputs` 落盘与企微最终回复三处统一脱敏。联网工具支持代理与超时等配置（见下表）。长任务进度显示 `context: N%` 占用率，压缩开始/完成有可见提示（绕过 5 秒节流）；模型答案文本走独立的 `answer_delta` 流式通道，按 0.4s 微批刷气泡（见企微长连接接入一节）。
 
 **长回复规则**：500 字以内直接用纯文本回复；超过 500 字时 Agent 会先用 `write_file` 写成 UTF-8 的 `.html` 文件，再用 `send_user_file` 把文件发给用户，最终消息只带一句简短说明——**不会把 HTML 源码贴在聊天里**。无 IM 通道（`--once`）时在回复中给出文件路径。
 
@@ -351,7 +357,9 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 1. 官方 SDK 的 `WSClient` 负责长连接、订阅认证、ping/pong 心跳与断线指数退避重连；`WECOM_HEARTBEAT_INTERVAL` / `WECOM_RECONNECT_DELAY` 以秒配置。
 2. `im/wecom/bridge` 只做消息路由：按 `allow_from` 鉴权、`msgid` 排重，把任务组装后以 `im.message` 发上总线；执行与渲染分离（见架构）。**同一会话**后续消息会被 steer 并入正在执行的任务（不排队，结果随当前回复送达）；**不同 chatid** 并行执行（受 `WECOM_MAX_CONCURRENCY` 上限）。任务收尾 race 窗口里未被消费的补充消息会自动转成新任务继续执行，不会丢失。
-3. 通过 `reply_stream` 推送「已收到任务，正在执行…」，执行期间推送进度：当前轮次、动作（等待模型 / 执行命令 / 命令完成 / 截断续跑）、工具说明、命令摘要（脱敏并截断）、已耗时、tokens（输入 / 缓存 / 输出，万）和最近输出摘要；上一条回执未完成时合并最新文案，回执一到立刻补发。
+3. 通过 `reply_stream` 首条推送「收到消息，思考中…」占位，执行期间推送阶段进度：当前轮次、动作（等待模型 / 执行命令 / 命令完成 / 截断续跑）、工具说明、命令摘要（脱敏并截断）、已耗时、tokens（输入 / 缓存 / 输出，万）和最近输出摘要；上一条回执未完成时合并最新文案，回执一到立刻补发。
+   - **答案流式**：agent 用 `run()` + `event_stream_handler` 抓取模型的文本增量（`TextPartDelta` / `PartStartEvent`），以 `answer_delta` 事件 emit——保留 `run()` 的 retry / capability / usage / 会话保存语义（不用不支持 `ModelRetry` 的 `run_stream()`）。首个答案 chunk 到达时气泡从「思考中」占位切到累积答案，逐块全量替换。
+   - **0.4s 微批防闪屏**：企微 `reply_stream` 每次发的是完整 content（全量替换），逐 token 直发会导致客户端高频重绘闪屏。因此答案 token 只累积进 buffer，按 `ANSWER_FLUSH_INTERVAL`（默认 0.4s）刷一次气泡；finish 前取消定时任务并由完整文本兜底，不丢尾部。中途的阶段进度在答案开始后不再覆盖气泡。
 4. **stream id 到期前自动换新流**：单个 stream 有效期约 10 分钟，到期前用一条 `finish=True` 的短消息收口旧 id，随即生成新 id 继续推送，最终结果落在当时活跃的 id 上，任务时长不再受单个 stream 限制。
 5. 任务超时由 `TaskRunner` 控制（`WECOM_TASK_TIMEOUT=0` 不限时）；发送失败记日志并重试，不会误报为完成。
 6. 收到 `enter_chat` 回欢迎语；收到 `disconnected_event`（被新连接顶替）只记日志并停止重连，避免两个实例互踢。
@@ -364,7 +372,7 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 ## Agent 会话与上下文管理
 
-Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：工具用类型化函数签名定义（签名即 schema），`VxHarness` 能力把 harness 语义挂进框架钩子。
+Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：工具用类型化函数签名定义（签名即 schema），`vxbot.capabilities` 下的四个 harness 风格能力（steer / progress / reply_guard / usage，均为 `AbstractCapability` 子类）把编排语义挂进框架钩子——旧的 `VxHarness` 已拆分废弃。压缩层改用官方 `pydantic-ai-harness`（`TieredCompaction` / `FallbackCompaction` / `SlidingWindowCompaction` 等）。
 
 ### 上下文是怎么构造的
 
@@ -386,7 +394,7 @@ Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：工具用类型
 3. **每轮请求前的三层加工**（capabilities）：
    - `CompactionThreshold`（占上下文窗 85%，窗口默认 128000）触发 `compact_messages`：保头尾、固定栏目摘要（目标/已完成/待办/关键决策/文件路径），切口只落 user turn 边界，绝不拆散工具调用与结果；超窗时框架自动压缩重试
    - `ProcessHistory`（`make_context_processor`）：**先轮次截断**（历史 > `MAX_IMPORT_ROUNDS`=100 轮 → 保留头部原始任务 + 最近 `MIN_KEEP_ROUNDS`=50 轮 + 中间省略提示），**再注入 `memory/index.md` 前 500 行**（追加到末尾，内容未变则不动以护缓存）
-   - `VxHarness.before_model_request`：steer 补充 `enqueue`，上报 waiting_model 进度
+   - `SteerCapability` / `ProgressReporter`：`before_model_request` 里 steer 补充 `enqueue`，上报 waiting_model 进度
 4. **工具结果**：框架生成 `ToolCallPart` / `ToolReturnPart`。
 
 实测两轮顺序：
@@ -484,6 +492,12 @@ docker run -d --name vxbot --restart unless-stopped \
 10. **定时任务脚本以工作目录权限后台无人值守运行**：只创建来源可信的脚本；脚本路径被限制在工作目录内、超时 120s、输出上限并按 `output_limit` 截断。脚本 stdout 在进入 LLM 上下文或发送给用户前会脱敏，但脱敏不是唯一防线——不要在脚本里打印凭据。`mode="prompt"` 会调用模型产生费用。
 
 ## 当前状态
+
+未发布（分支 `refactor/harness-capabilities`，HEAD 领先 v0.7.8）：① 企微答案流式——首条「收到消息，思考中…」占位，agent 用 `run()` + `event_stream_handler` 抓文本增量 emit `answer_delta`，气泡逐块全量替换、按 0.4s 微批防闪屏，finish 前取消定时任务、完整文本兜底不丢尾部（422 测试全绿）；② 修复代码冗余审查报告的 P0——ruff 5 处 lint、config 两个 env 解析函数合并为 `_parse_json_list_env`，并纠正报告「删除 `EmptyReplyExceeded` 无回归风险」的误判（它是 core.py 在用的对外 re-export，已恢复并加 `__all__`）。
+
+v0.7.8：发布前清理——压缩测试限值改 token 口径、恢复 pai 再导出（`truncate_by_rounds` / `make_index_injector`）、ruff import 排序、uv.lock 归位。此前同批：压缩层迁至官方 `pydantic-ai-harness`（`TieredCompaction` / `FallbackCompaction` / `SlidingWindowCompaction`），旧 `VxHarness` 拆成 `vxbot.capabilities` 下四个独立 capability；多 provider / 多 model 与 `switch_model`（全局 + 会话覆盖，不写 config.json）；subagent 支持指定 provider/model 与工具白名单；定时任务静默失效三连修、WeComPlugin.start 不再驱动长连接。注：所有 tag 的 pyproject 版本此前一直是 0.7.7，本次统一为 0.7.8。
+
+v0.7.5 ~ v0.7.7：issue #13 压缩治理——预处理器挂接（去重读文件 / 清旧工具结果 / 钳制超长）、统一 token 预算（context_window×0.35）、压缩自检与连续失败转确定性裁剪、摘要默认关闭可配、head/tail 预算上限、`compaction_stats` 计数落盘；修分块遇新用户轮次强制切块（孤儿工具调用导致压缩 no-op）；测试跨平台修正。
 
 v0.7.4：修复 issue #12 生产实测触发的压缩断言失败——根因为轮次截断跨轮丢弃工具 return 保留 call，导致 `open_ids` 永不闭合、旧 CompactionPart 块吞到历史末尾成为最后块被无条件收进 tail，旧 part 落在新 part 之后触发框架身份比对失败；修复为 tail 含旧 part 时新 part 插到最后一个旧 part 之后（正常路径零改动），并以真实触发机制补回归测试。363 测试、100% 覆盖率。
 
