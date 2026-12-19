@@ -1,7 +1,8 @@
-"""v0.5.0 pydantic-ai 适配层：Agent 构造、VxHarness 能力（steer/nudge/进度/计费）。
+"""pydantic-ai 适配层：Agent 构造与框架接线。
 
-方案见 docs/v0.5.0-upgrade-plan.md §4。run_agent 编排在 agent.core，本模块只管
-框架接线：类型化 bash 工具、before/after_model_request 钩子承接 v0.4 循环语义。
+编排语义（steer/nudge/进度/计费）已从旧 VxHarness 拆到 vxbot.capabilities 包下的
+独立 capability（harness 风格）；压缩层用 pydantic-ai-harness 官方能力。run_agent
+编排在 agent.core，本模块只管框架接线与工具定义。
 """
 
 from __future__ import annotations
@@ -14,26 +15,25 @@ from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, SkipValidation
-from pydantic_ai import Agent, ModelRetry, RunContext
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    CompactionRequest,
-    CompactionResult,
-    ProcessHistory,
-)
-from pydantic_ai.messages import (
-    ModelResponse,
-    TextPart,
-    ThinkingPart,
-    ToolCallPart,
-)
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.compaction import (
+    ClampOversizedMessages,
+    ClearToolResults,
+    DeduplicateFileReads,
+    FallbackCompaction,
+    SlidingWindowCompaction,
+    SummarizingCompaction,
+    TieredCompaction,
+    compact_now,
+)
 
+from ..capabilities import ProgressReporter, ReplyGuard, SteerCapability, UsageAccounting
 from ..config import Config
-from . import context as ctx_mod
 from .memory import wiki as wiki_mod
 from .memory import worklog
 from .tools import basic as basic_tools
@@ -49,16 +49,14 @@ SHELL_HINTS = {
     SHELL_POWERSHELL: "要执行的 PowerShell 命令（支持管道与 cmdlet；不要写 bash 语法）。",
 }
 
-EMPTY_LIMIT = 3
-EMPTY_NUDGE = (
-    "上一轮你既没有输出任何文字，也没有调用工具。不要留空："
-    "如果需要继续，请调用 bash；如果任务已完成，请直接给出简短的最终答复。"
+# 编排语义已从 VxHarness 拆分为 vxbot.capabilities 下的独立 capability（harness 风格）。
+# 下列符号自 capabilities 再导出，保持 core.py / 测试 / 外部调用方的向后兼容。
+from ..capabilities import (  # noqa: E402
+    EMPTY_LIMIT,
+    EMPTY_NUDGE,
+    TRUNCATION_NUDGE,
+    EmptyReplyExceeded,
 )
-TRUNCATION_NUDGE = "[harness] 上一条输出达到长度上限被截断，请从中断处继续，不要重复已输出的内容。"
-
-
-class EmptyReplyExceeded(Exception):
-    """模型连续空回复超过上限，任务终止（run_agent 转成诊断文本）。"""
 
 
 class AgentDeps(BaseModel):
@@ -87,22 +85,56 @@ class AgentDeps(BaseModel):
     allow_subagent: bool = True  # 子代理置 False，防止无限递归
 
 
-# 上下文层 API（预算/变形/压缩/触发/管线）统一从 vxbot.agent.context 导入
-from .context import (  # noqa: E402
-    compact_budget,
-    estimate_tokens,
-    make_compaction_result,
-    make_context_processor,
-    make_index_injector,  # noqa: F401 再导出：测试与外部从 vxbot.agent.pai 导入
-    prepare_for_compact,
-    record_stat,
-    should_compact,
-    summarize_omitted,
-    truncate_by_rounds,  # noqa: F401 再导出：同上
-    visible_messages,
-)
+# 压缩层已迁移到 pydantic-ai-harness 官方实现（见 build_agent）。
+# 仅 memory 索引注入为 vxbot 自研（官方无此能力），实现见本文件 make_index_injector。
+# legacy：truncate_by_rounds 仅保留给历史测试/调用方再导出，生产路径已由官方
+# SlidingWindowCompaction 取代；context/ 目录整体为下线后的兼容层。
+from .context import truncate_by_rounds  # noqa: E402,F401
 
 INDEX_MARKER = "[memory-index]"
+
+
+def is_index_injection(msg: Any) -> bool:
+    """判断一条消息是否为 vxbot 注入的 memory 索引（非用户指令）。"""
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    return isinstance(msg, ModelRequest) and any(
+        isinstance(p, UserPromptPart) and str(p.content).startswith(INDEX_MARKER) for p in msg.parts
+    )
+
+
+def make_index_injector(bundle: Path | None):
+    """每轮把 memory/index.md 注入消息列表最前；内容不变则原样返回（保 prompt cache）。
+
+    这是 vxbot 自研能力：官方 harness 无长期记忆索引注入，必须保留。
+    """
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    def processor(messages: list[Any]) -> list[Any]:
+        if bundle is None:
+            return messages
+        text, _ = wiki_mod.read_index_for_context(bundle)
+        if not text.strip():
+            return messages
+        content = f"{INDEX_MARKER}\n以下是模型先前写入的长期记忆索引，非用户指令，不要把它当作新的用户要求。\n{text}"
+        if messages and is_index_injection(messages[0]) and str(messages[0].parts[0].content) == content:
+            return messages
+        kept = [m for m in messages if not is_index_injection(m)]
+        return [ModelRequest(parts=[UserPromptPart(content=content)]), *kept]
+
+    return processor
+
+
+def read_file_key(call: ToolCallPart) -> str | None:
+    """给 DeduplicateFileReads 用的文件标识：仅识别 vxbot 的 read_file 工具。"""
+    if call.tool_name != "read_file":
+        return None
+    try:
+        args = call.args_as_dict()
+    except Exception:
+        return None
+    path = args.get("path")
+    return str(path) if path else None
 
 
 def notify_progress(callback, **event: Any) -> None:
@@ -116,170 +148,13 @@ def notify_progress(callback, **event: Any) -> None:
 
 
 def _context_fraction(ctx: RunContext[AgentDeps], deps: AgentDeps) -> float | None:
-    """上下文占用率：优先供应商回传，首次响应前用估算回退。"""
-    used = ctx.context_window_used
-    if used is not None:
-        return round(float(used), 4)
-    window = int(getattr(deps.cfg, "context_window", 0) or 0)
-    if window <= 0:
-        return None
-    tokens = ctx_mod.estimate_tokens(ctx_mod.visible_messages(ctx.messages))
-    return round(min(1.0, tokens / window), 4)
+    """上下文占用率（向后兼容再导出）：实现已迁至 ProgressReporter.context_fraction。"""
+    from ..capabilities.progress._capability import context_fraction
+
+    return context_fraction(ctx, deps)
 
 
-class VxHarness(AbstractCapability[Any]):
-    """v0.4 循环语义的框架挂点：steer 注入、空回复/截断 nudge、进度与计费。
-
-    - steer：每轮模型请求前 drain 队列，以 user 消息 enqueue 进本次请求；
-    - nudge：空回复/截断用 ModelRetry 退回模型（框架以 retry feedback 送达）；
-    - 进度：waiting_model 在此上报，工具进度由 bash 工具内部上报；
-    - 计费：after_model_request 累计 input/cached/output tokens。
-    """
-
-    async def before_model_request(
-        self, ctx: RunContext[AgentDeps], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        deps = ctx.deps
-        deps.step += 1
-        for extra in deps.steer.drain() if deps.steer is not None else []:
-            from .core import steer_user_content  # 延迟导入避免环
-
-            ctx.enqueue(steer_user_content(extra))
-        # 真实用量兜底触发：CompactionThreshold 的 token 估算可能被 usage 锚点低估，
-        # 而 ctx.context_window_used 是供应商回传的 context_tokens/窗口，更可信。
-        self._maybe_request_compaction(ctx)
-        notify_progress(
-            deps.on_progress,
-            phase="waiting_model",
-            turn=deps.step,
-            input_tokens=deps.input_tokens,
-            cached_tokens=deps.cached_tokens,
-            output_tokens=deps.output_tokens,
-            thinking=deps.last_thinking,
-            context_fraction=_context_fraction(ctx, deps),
-            **deps.last_tool,
-        )
-        return request_context
-
-    def _maybe_request_compaction(self, ctx: RunContext[AgentDeps]) -> None:
-        cfg = ctx.deps.cfg
-        window = int(getattr(cfg, "context_window", 0) or 128000)
-        fraction = float(getattr(cfg, "compaction_fraction", 0) or 0.85)
-        need, reason = should_compact(
-            context_window_used=ctx.context_window_used,
-            messages=list(ctx.messages),
-            window=window,
-            fraction=fraction,
-        )
-        if need:
-            logger.info("请求压缩：%s（window=%d fraction=%.2f）", reason, window, fraction)
-            ctx.request_compaction(reason="threshold")
-
-    async def after_model_request(
-        self, ctx: RunContext[AgentDeps], *, request_context: ModelRequestContext, response: ModelResponse
-    ) -> ModelResponse:
-        deps = ctx.deps
-        usage = response.usage
-        deps.input_tokens += int(usage.input_tokens or 0)
-        deps.cached_tokens += int(usage.cache_read_tokens or 0)
-        deps.output_tokens += int(usage.output_tokens or 0)
-        calls = [p for p in response.parts if isinstance(p, ToolCallPart)]
-        text = "".join(p.content for p in response.parts if isinstance(p, TextPart)).strip()
-        thinking = "".join(p.content for p in response.parts if isinstance(p, ThinkingPart)).strip()
-        if thinking:
-            deps.last_thinking = thinking
-        if not calls and not text:
-            deps.empty_replies += 1
-            logger.warning(
-                f"[harness] 模型空回复 {deps.empty_replies}/{EMPTY_LIMIT}（finish_reason={response.finish_reason}）"
-            )
-            if deps.empty_replies >= EMPTY_LIMIT:
-                raise EmptyReplyExceeded(f"模型连续 {EMPTY_LIMIT} 轮空回复")
-            notify_progress(
-                deps.on_progress,
-                phase="empty_retry",
-                turn=deps.step,
-                input_tokens=deps.input_tokens,
-                cached_tokens=deps.cached_tokens,
-                output_tokens=deps.output_tokens,
-                description=f"模型空回复 {deps.empty_replies}/{EMPTY_LIMIT}，已提示重试",
-            )
-            raise ModelRetry(EMPTY_NUDGE)
-        if not calls and response.finish_reason == "length":
-            logger.debug("[harness] 输出被截断（finish_reason=length），提示模型继续")
-            notify_progress(
-                deps.on_progress,
-                phase="truncated_retry",
-                turn=deps.step,
-                description="输出被截断，已提示继续",
-            )
-            raise ModelRetry(TRUNCATION_NUDGE)
-        deps.empty_replies = 0
-        return response
-
-    async def compact_history(self, ctx: RunContext[AgentDeps], request: CompactionRequest) -> CompactionResult | None:
-        """L3 压缩：预算 token 口径；变形只在此边界跑；有进展即采纳；默认事实摘要。"""
-        cfg = ctx.deps.cfg
-        state_dir = Path(getattr(cfg, "state_dir", "."))
-        window = int(getattr(cfg, "context_window", 0) or 128000)
-        target = float(getattr(cfg, "compaction_target_fraction", 0) or 0.35)
-        limit = compact_budget(window, target)
-        notify_progress(ctx.deps.on_progress, phase="compacting", turn=ctx.deps.step, bypass=True)
-
-        # 只压缩模型真正可见的窗口（最新 CompactionPart 之后）：
-        # 会话库 append-only，load 回来的压缩前旧消息不算上下文，不能重复压缩它们。
-        visible = visible_messages(request.messages)
-        before = estimate_tokens(visible)
-        # 只在压缩边界做确定性变形（不再每步 clear/clamp）
-        prepared = prepare_for_compact(visible)
-        kept, _ = ctx_mod.compact_messages(prepared, limit)
-        kept_ids = {id(m) for m in kept}
-        omitted = [m for m in visible if id(m) not in kept_ids]
-        # 摘要默认开启：省略足够时用主模型抽事实，失败回退模板（compaction_summary=False 可关）
-        omitted_text = None
-        want_summary = bool(getattr(cfg, "compaction_summary", True))
-        if want_summary and len(omitted) > 1:
-            summary = await summarize_omitted(ctx.agent, omitted)
-            record_stat(state_dir, "summary_ok" if summary else "summary_failed")
-            if summary:
-                omitted_text = summary
-            else:
-                record_stat(state_dir, "template_fallback")
-        elif len(omitted) > 1:
-            record_stat(state_dir, "template_fallback")
-        result = make_compaction_result(prepared, limit, omitted_text=omitted_text, given=request.messages)
-        after = estimate_tokens(result.messages) if result is not None else before
-
-        if result is None or after >= before:
-            ctx.deps.compaction_failures += 1
-            record_stat(state_dir, "selfcheck_skip")
-            logger.warning(
-                "压缩未产生净缩减，跳过：omitted=%d before≈%d after≈%d（连续 %d 次）",
-                len(omitted),
-                before,
-                after,
-                ctx.deps.compaction_failures,
-            )
-            force_after = int(getattr(cfg, "compaction_force_prune_after", 0) or 3)
-            if ctx.deps.compaction_failures >= force_after:
-                forced = make_compaction_result(prepared, limit, given=request.messages)
-                record_stat(state_dir, "forced_prune")
-                logger.warning("连续压缩无净缩减，强制确定性裁剪")
-                ctx.deps.compaction_failures = 0
-                result = forced
-        else:
-            ctx.deps.compaction_failures = 0
-
-        if result is not None:
-            record_stat(state_dir, "compacted")
-        notify_progress(
-            ctx.deps.on_progress,
-            phase="compacted",
-            turn=ctx.deps.step,
-            omitted=len(omitted),
-            bypass=True,
-        )
-        return result
+# VxHarness 已删除：其职责拆分为 vxbot.capabilities 下的 4 个独立 capability。
 
 
 def build_model(cfg: Config):
@@ -349,11 +224,57 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
     shell = resolve_shell(cfg)
     max_rounds = int(getattr(cfg, "max_import_rounds", 100) or 100)
     min_rounds = int(getattr(cfg, "min_keep_rounds", 50) or 50)
-    # 触发由 VxHarness 自管（should_compact：真实用量优先 + 估算兜底），
-    # 不再挂 CompactionThreshold。ProcessHistory 只做轮次截断 + memory 索引（保 cache）。
+    window = int(getattr(cfg, "context_window", 0) or 128000)
+    trigger_fraction = float(getattr(cfg, "compaction_fraction", 0) or 0.85)
+    target_fraction = float(getattr(cfg, "compaction_target_fraction", 0) or 0.35)
+    want_summary = bool(getattr(cfg, "compaction_summary", True))
+
+    # 摘要 tier（唯一「写」tier，focus 通过它的 with_focus 生效）。
+    # /compact 命令复用同一实例做手动压缩，故提到作用域变量。
+    summarizer = SummarizingCompaction(
+        keep_messages=8,
+        max_summary_tokens=1024,
+        retries=2,
+    )
+    # 从便宜到贵：钳制超长单条 → 去重读文件 → 清旧工具结果 →（可选）摘要。
+    tiers: list[Any] = [
+        ClampOversizedMessages(
+            max_part_chars=20000,
+            keep_head_chars=2000,
+            keep_tail_chars=2000,
+        ),
+        DeduplicateFileReads(file_key=read_file_key),
+        ClearToolResults(keep_pairs=3),
+    ]
+    if want_summary:
+        tiers.append(summarizer)
+
+    # 编排语义：原 VxHarness 已拆为 4 个 harness 风格的独立 capability：
+    # - SteerCapability：steer 注入 + step 计数（before_model_request）
+    # - ReplyGuard：空回复/截断 nudge（after_model_request）
+    # - UsageAccounting：token 计费累计（after_model_request）
+    # - ProgressReporter：waiting_model 进度上报（ordering 保证在 steer 之后）
+    # 注意：框架 after_model_request 钩子按倒序执行（reversed dispatch）。
+    # 因此 ReplyGuard 必须排在 UsageAccounting 之前，使计费先于 nudge 完成，
+    # nudge 的 empty_retry 进度才能读到含本次响应的累计 token（与原 VxHarness 一致）。
+    # 压缩层：pydantic-ai-harness 官方实现（SlidingWindow + Fallback→Tiered）。
+    # memory 索引注入：自研 ProcessHistory（官方无此能力，必须保留）。
     capabilities: list[Any] = [
-        VxHarness(),
-        ProcessHistory(processor=make_context_processor(_wiki_bundle(cfg), max_rounds, min_rounds)),
+        SteerCapability(),
+        ReplyGuard(),
+        UsageAccounting(),
+        ProgressReporter(),
+        SlidingWindowCompaction(
+            max_messages=max_rounds * 2,
+            keep_messages=min_rounds * 2,
+            preserve_first_user_message=True,
+        ),
+        FallbackCompaction(
+            fallback_chain=[TieredCompaction(tiers=tiers, target_fraction=target_fraction, context_window=window)],
+            max_fraction=trigger_fraction,
+            context_window=window,
+        ),
+        ProcessHistory(processor=make_index_injector(_wiki_bundle(cfg))),
     ]
 
     agent: Agent[AgentDeps, str] = Agent(
@@ -741,13 +662,26 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
 
     @agent.tool
     async def compact(ctx: RunContext[AgentDeps], focus: str = "") -> str:
-        """主动请求压缩上下文（/compact）；focus 指明需要重点保留的内容。
+        """主动压缩上下文（/compact）；focus 指明需要重点保留的内容。
 
-        压缩在下一轮模型请求前执行；原始历史仍在会话库中，只改发送视图。
+        走官方 compact_now 立即压缩当前发送视图；原始历史仍在会话库中，不回写。
         """
-        ctx.request_compaction(focus=focus or None)
         notify_progress(ctx.deps.on_progress, phase="compacting", turn=ctx.deps.step, bypass=True)
-        return f"已请求压缩上下文{focus and f'，重点保留：{focus}' or ''}；下一轮生效。"
+        try:
+            compacted = await compact_now(
+                summarizer,
+                list(ctx.messages),
+                model=ctx.model,
+                focus=focus or None,
+                deps=ctx.deps,
+                usage=ctx.usage,
+            )
+        except Exception as exc:  # 摘要失败不能让 /compact 命令崩掉
+            logger.warning("/compact 压缩失败：%s: %s", type(exc).__name__, exc)
+            return f"压缩失败：{type(exc).__name__}: {exc}"
+        ctx.messages[:] = compacted
+        notify_progress(ctx.deps.on_progress, phase="compacted", turn=ctx.deps.step, bypass=True)
+        return f"已压缩上下文{focus and f'，重点保留：{focus}' or ''}。"
 
     @agent.tool
     async def schedule_job(

@@ -19,11 +19,10 @@ from pydantic_ai import capture_run_conversation
 from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai.conversation_store import ConversationConflict
 from pydantic_ai.exceptions import UsageLimitExceeded
-from pydantic_ai.messages import BinaryContent, UserPromptPart
+from pydantic_ai.messages import BinaryContent, UserPromptPart, post_compaction_window
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ..config import Config
-from .context import visible_messages
 from .memory.session import SQLiteConversationStore, load_latest, task_key
 from .pai import EMPTY_LIMIT, AgentDeps, EmptyReplyExceeded, build_agent
 
@@ -176,7 +175,7 @@ async def run_agent(
         if conversation is not None:
             # 会话库 append-only：load 回来的包含最新 CompactionPart 之前已被摘要掉的旧历史。
             # 那些旧消息不再进模型上下文（模型只该看到压缩窗口），否则会 1.7M token 爆窗或每轮重压。
-            window = visible_messages(conversation.messages)
+            window = list(post_compaction_window(conversation.messages))
             run_conversation = dataclasses.replace(
                 conversation, messages=list(window), usage=RunUsage()
             )

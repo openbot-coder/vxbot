@@ -187,11 +187,21 @@ def cmd_wiki_graph(args: argparse.Namespace) -> int:
 
 
 def cmd_compaction_stats(args: argparse.Namespace) -> int:
-    from .agent.context import read_stats
+    """读取旧版（自研压缩层）遗留的 compaction_stats.json。
 
-    stats = read_stats(_state_dir(args))
+    压缩层已迁至 pydantic-ai-harness，官方通过 Pydantic Logfire 事件与
+    compact_messages span 上报（compaction.strategy / compaction.reclaim 等）。
+    本命令仅用于兼容读取历史统计文件；新统计请查 Logfire。
+    """
+    import json
+
+    path = _state_dir(args) / "compaction_stats.json"
+    try:
+        stats = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, ValueError):
+        stats = {}
     if not stats:
-        print("暂无压缩统计（state_dir 下无 compaction_stats.json）")
+        print("暂无旧版压缩统计（官方压缩统计请查 Logfire 的 compact_messages span）")
         return 0
     for key in sorted(stats):
         print(f"{key}: {stats[key]}")
