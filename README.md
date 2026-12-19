@@ -136,7 +136,7 @@ uv run vxbot init
 
 | 命令 | 说明 |
 | --- | --- |
-| `vxbot init [--workspace DIR] [--config PATH] [--force]` | 交互式初始化：绑定提供商与模型、**可选**绑定企业微信（扫码+管理员验证）、选择事件后端（inprocess/nats）、添加渠道插件（Telegram/Email/Webhook）、写配置文件；`--force` 重新绑定所有段并覆盖已有配置，`--config` 指定配置文件（默认 `<workspace>/config.json`）。企微可跳过，改由其它渠道驱动服务 |
+| `vxbot init [--workspace DIR] [--config PATH] [--force]` | 交互式初始化：进入**主菜单**分项配置——① Provider（多提供商/多模型：增删 provider、为其登记模型、设置工作 provider 与工作模型、旧单 provider 迁移）② Channel（企业微信扫码+管理员验证 / 渠道插件 Telegram·Email·Webhook / 事件后端 inprocess·nats）③ Workspace（Agent 通用设置：max_steps·context_window·压缩阈值·wiki·web 等）④ 查看当前配置（脱敏）⑤ 完成退出。每项配置后立即写入 config.json，可反复进入调整；`--force` 让子项默认走重新绑定，`--config` 指定配置文件（默认 `<workspace>/config.json`）。企微可跳过，改由其它渠道驱动服务 |
 | `vxbot [--workspace DIR] [--config PATH] [--log-level LEVEL]` | 常驻服务；`config.json` 优先，缺失时回落环境变量；日志级别 `DEBUG`/`INFO`/`WARNING`/`ERROR`（默认 `INFO`） |
 | `vxbot [--workspace DIR] --once "任务"` | 一次性执行任务 |
 | `vxbot serve` | 常驻服务的兼容别名（0.3.0 起可省略，等价于不带子命令的 `vxbot`） |
@@ -161,12 +161,24 @@ uv run vxbot init
 
 ```json
 {
-  "provider": {
-    "provider_name": "openai",
-    "base_url": "https://api.openai.com/v1",
-    "api_key": "sk-...",
-    "model": "gpt-4o-mini"
-  },
+  "providers": [
+    {
+      "name": "main",
+      "provider_name": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "sk-...",
+      "models": ["gpt-4o", "gpt-4o-mini"]
+    },
+    {
+      "name": "deepseek",
+      "provider_name": "deepseek",
+      "base_url": "https://api.deepseek.com",
+      "api_key": "sk-...",
+      "models": ["deepseek-chat", "deepseek-reasoner"]
+    }
+  ],
+  "active_provider": "main",
+  "active_model": "gpt-4o-mini",
   "wecom": {
     "bot_id": "wwxxxxxxxxxxxxxxxx",
     "secret": "xxxxxxxxxxxxxxxx",
@@ -194,9 +206,13 @@ uv run vxbot init
 }
 ```
 
-`provider` 与 `wecom`（`bot_id` / `secret`）为必填，缺失时服务拒绝启动并提示先 `vxbot init`；`agent` 段可选，缺省回落到对应环境变量 / 默认值。`wecom` 段还支持 `ws_url`、`heartbeat`、`reconnect_delay`、`max_concurrency`、`task_timeout`（单任务最长秒数，0 = 不限）。
+**多 provider / 多 model**：`providers` 是提供商注册表，每项含唯一 `name` 别名、`provider_name`（SDK 类型）、`base_url`、`api_key` 与该端点下的 `models` 列表；`active_provider` / `active_model` 指向当前工作模型（填别名与模型名）。旧的单 `provider` 段仍兼容——构造时会自动转成一条 `name=provider_name` 的注册表条目，新格式优先。运行期工作模型切换见下方「工作模型切换」。
 
-`provider.provider_name` 选择模型提供商：`anthropic` / `google`（`gemini`）走对应原生 SDK（`model` 填各自模型名，如 `claude-sonnet-4-5` / `gemini-2.5-pro`）；`openai` 及任何其他名字（`deepseek`、`moonshot`、`vllm`…）按 OpenAI 兼容端点处理（`base_url` 指向兼容接口）。缺省为 `openai`。`agent.compaction_fraction`（或 `AGENT_COMPACTION_FRACTION`）控制上下文裁剪触发阈值（占模型上下文窗比例，缺省 `0.85`）；`agent.context_window`（或 `AGENT_CONTEXT_WINDOW`）是裁剪阈值参照的上下文窗大小（tokens，缺省 `128000`）——自定义模型名（如 `fast`）没有内置 profile 时必靠它，否则不会触发裁剪。
+`providers`（或旧 `provider`）与 `wecom`（`bot_id` / `secret`）为必填，缺失时服务拒绝启动并提示先 `vxbot init`；`agent` 段可选，缺省回落到对应环境变量 / 默认值。`wecom` 段还支持 `ws_url`、`heartbeat`、`reconnect_delay`、`max_concurrency`、`task_timeout`（单任务最长秒数，0 = 不限）。
+
+`provider_name` 选择模型提供商：`anthropic` / `google`（`gemini`）走对应原生 SDK（`models` 填各自模型名，如 `claude-sonnet-4-5` / `gemini-2.5-pro`）；`openai` 及任何其他名字（`deepseek`、`moonshot`、`vllm`…）按 OpenAI 兼容端点处理（`base_url` 指向兼容接口）。缺省为 `openai`。`agent.compaction_fraction`（或 `AGENT_COMPACTION_FRACTION`）控制上下文裁剪触发阈值（占模型上下文窗比例，缺省 `0.85`）；`agent.context_window`（或 `AGENT_CONTEXT_WINDOW`）是裁剪阈值参照的上下文窗大小（tokens，缺省 `128000`）——自定义模型名（如 `fast`）没有内置 profile 时必靠它，否则不会触发裁剪。
+
+**工作模型切换**：Agent 内置 `switch_model` 工具（`action=set/list/current/reset`）。默认按会话 scope 切换（写入 `<state_dir>/model_prefs.json` 的 `scopes`，仅本会话生效），`global_scope=True` 写入 `global` 层对所有会话生效；两者都不改 `config.json`，优先级为 `scopes[scope] > global > config.json active_*`。切换在**下次对话**生效（当前 Agent 模型不变）。`vxbot init` 的 Provider 菜单支持增删 provider / 模型与设置工作 provider、工作模型（配置管理，不改写运行期覆盖）。环境变量模式可用 `AGENT_PROVIDERS`（JSON 数组）+ `AGENT_ACTIVE_PROVIDER` / `AGENT_ACTIVE_MODEL` 达到同样效果。
 
 `allow_from` 控制谁可以命令机器人：留空（缺省）表示**拒绝所有人**，必须显式配置；`*` 表示所有人，其余为逗号分隔的 userid 白名单，白名单外的用户收到「没有使用权限」回复。`admin_userid` 仅记录 init 验证通过的管理员。
 
@@ -211,6 +227,9 @@ uv run vxbot init
 | `OPENAI_MODEL` | 模型名 | `gpt-4o-mini` |
 | `OPENAI_TEMPERATURE` | 采样温度 | `0` |
 | `AGENT_PROVIDER` | 模型提供商：`anthropic` / `google`（原生 SDK），其余按 OpenAI 兼容端点 | `openai` |
+| `AGENT_PROVIDERS` | 多 provider 注册表（JSON 数组，每项 name/provider_name/base_url/api_key/models）；设置后 `OPENAI_API_KEY` 不再强制 | 无 |
+| `AGENT_ACTIVE_PROVIDER` | 活动 provider 别名（指向 `AGENT_PROVIDERS[].name`） | 首个 |
+| `AGENT_ACTIVE_MODEL` | 活动模型名（属于活动 provider 的 `models`） | 首个 |
 | `AGENT_COMPACTION_FRACTION` | 上下文裁剪触发阈值（占上下文窗比例，`config.json` 的 `agent.compaction_fraction` 优先） | `0.85` |
 | `AGENT_CONTEXT_WINDOW` | 裁剪阈值参照的上下文窗 tokens（`config.json` 的 `agent.context_window` 优先） | `128000` |
 | `MAX_IMPORT_ROUNDS` | 历史轮数超过此值时触发轮次截断 | `100` |
@@ -281,6 +300,7 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 | `search_work_log(query, top_k)` / `read_work_log(id, offset, limit)` | 检索/分页回读本会话的完整工具结果（WorkLog，已脱敏），避免重跑昂贵命令；大输出截断时结果会附 WorkLog id |
 | `schedule_job(type, name, py_script_path, kwargs, mode, on_error, remark, start_time, end_time, target)` | 创建定时任务：到点运行 Python 脚本，stdout 按 mode 分派。id 系统生成；name 唯一；type=once/interval/cron，kwargs 见下节。返回 id 供取消 |
 | `cancel_schedule(id, name)` / `list_schedules()` | 取消定时任务（id 或 name 二选一）/ 列出全部定时任务 |
+| `switch_model(provider, model, scope, global_scope, action)` | 切换工作模型（下次对话生效）：`action=set/list/current/reset`。默认按会话 scope 写入 model_prefs.json 的 `scopes`；`global_scope=True` 写 `global` 层对所有会话生效；均不改 config.json |
 
 **定时任务 kwargs**：`once={"at": Unix时间戳}`；`interval={"seconds": 秒数}`；`cron={"expr": "秒 分 时 日 月 周"}`（6 字段，支持 `*` / 单值 / 逗号列表 / `*/N`，如 `0 0 9 * * *` = 每天 09:00:00，`*/5 * * * * *` = 每 5 秒）。`mode="notify"` 时脚本 stdout 直接发给用户（零 LLM 成本）；`mode="prompt"` 时 stdout 作为提示词交给模型。`on_error="notify"` 可在脚本失败时收到报警。`start_time`/`end_time` 为 Unix 时间戳有效期，留空不限。
 

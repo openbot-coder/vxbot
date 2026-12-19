@@ -21,7 +21,13 @@ from openai import OpenAI
 from rich.panel import Panel
 from rich.table import Table
 
-from .config import CONFIG_NAME, read_config_json, write_config_json
+from .config import (
+    CONFIG_NAME,
+    _normalize_provider_spec,
+    read_config_json,
+    resolve_provider_fields,
+    write_config_json,
+)
 from .im.wecom.bridge import wecom_text
 from .util import CONSOLE, as_dict, normalize_log_level, sdk_logger, setup_logging
 
@@ -230,6 +236,7 @@ def select_model_interactive(api_key: str, base_url: str | None) -> tuple[str, s
 
 
 def prompt_provider() -> dict:  # pragma: no cover - TTY 交互
+    """旧单 provider 绑定（保留供测试/兼容）；新配置走 prompt_provider_spec。"""
     provider_name = _ask_text(
         "provider_name（openai / anthropic / google，或任意 OpenAI 兼容端点的标识）：", required=True
     )
@@ -237,6 +244,99 @@ def prompt_provider() -> dict:  # pragma: no cover - TTY 交互
     api_key = _ask_text("api_key（输入不回显）：", secret=True, required=True)
     api_key, model = select_model_interactive(api_key, base_url or None)
     return {"provider_name": provider_name, "base_url": base_url, "api_key": api_key, "model": model}
+
+
+def select_models_interactive(api_key: str, base_url: str | None) -> tuple[str, list[str]]:
+    """拉取可用模型供多选，返回 (api_key, models)；认证失败提示重输。
+
+    复用 list_provider_models / _ask_select 的回落语义；多选通过 questionary.checkbox，
+    不可用时回落为逗号分隔输入。列表为空时直接手动输入。
+    """
+    while True:
+        try:
+            models = list_provider_models(api_key, base_url)
+        except Exception as exc:
+            if _is_auth_error(exc):
+                CONSOLE.print(f"[red]认证失败：[/]{exc}")
+                api_key = _ask_text("api_key 不正确，请重新输入（输入不回显）：", secret=True, required=True)
+                continue
+            logger.warning(f"获取模型列表失败：{type(exc).__name__}: {exc}")
+            raw = _ask_text("无法获取模型列表，请直接输入模型名（多个用逗号分隔）：", required=True)
+            return api_key, [m.strip() for m in raw.split(",") if m.strip()]
+        if not models:
+            raw = _ask_text("接口未返回模型列表，请直接输入模型名（多个用逗号分隔）：", required=True)
+            return api_key, [m.strip() for m in raw.split(",") if m.strip()]
+        selected = _ask_models_multi(models)
+        return api_key, selected
+
+
+def _ask_models_multi(models: list[str]) -> list[str]:
+    """多选模型：questionary.checkbox 优先，回落为逗号分隔/编号输入。"""
+    if sys.stdin.isatty():
+        try:
+            answer = questionary.checkbox("选择模型（空格勾选，回车确认）：", choices=models).ask()
+            if answer is None:
+                raise SystemExit("\n已取消")
+            if answer:
+                return list(answer)
+            # 一个都没勾：允许手动输入
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            pass
+    table = Table(title="可用模型（输入编号或模型名，逗号分隔可多选）")
+    table.add_column("#", justify="right", style="cyan")
+    table.add_column("模型", style="green")
+    for index, name in enumerate(models, 1):
+        table.add_row(str(index), name)
+    CONSOLE.print(table)
+    while True:
+        raw = _ask_text("选择模型（多个用逗号分隔）：", required=True)
+        picked: list[str] = []
+        for token in raw.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            if token.isdigit() and 1 <= int(token) <= len(models):
+                picked.append(models[int(token) - 1])
+            elif token in models:
+                picked.append(token)
+            else:
+                CONSOLE.print(f"[yellow]忽略无效选择：{token}[/]")
+        if picked:
+            return list(dict.fromkeys(picked))
+        CONSOLE.print("[yellow]至少选一个模型[/]")
+
+
+def prompt_provider_spec(existing: dict | None = None) -> dict:  # pragma: no cover - TTY 交互
+    """交互式构造一个 provider 规格（name/provider_name/base_url/api_key/models）。"""
+    existing = existing or {}
+    default_name = str(existing.get("name") or "")
+    name = _ask_text("provider 别名（唯一标识，英文，如 main/deepseek）：", default=default_name, required=True)
+    provider_name = _ask_text(
+        "provider_name（openai / anthropic / google 或 OpenAI 兼容端点标识）：",
+        default=str(existing.get("provider_name") or "openai"),
+        required=True,
+    )
+    base_url = _ask_text(
+        "base_url（OpenAI 兼容接口，可留空用官方）：", default=str(existing.get("base_url") or "")
+    )
+    api_key_default = str(existing.get("api_key") or "")
+    api_key_hint = "（回车保留当前）" if api_key_default else ""
+    api_key = _ask_text(f"api_key（输入不回显{api_key_hint}）：", secret=True)
+    if not api_key:
+        api_key = api_key_default
+    if not api_key:
+        raise SystemExit("api_key 不能为空")
+    existing_models = [str(m) for m in (existing.get("models") or [])]
+    if existing_models:
+        CONSOLE.print(f"当前已登记模型：{', '.join(existing_models)}")
+        keep = _ask_select("是否保留当前模型列表？", ["保留", "重新选择"])
+        if keep == "保留":
+            models = existing_models
+            return {"name": name, "provider_name": provider_name, "base_url": base_url, "api_key": api_key, "models": models}
+    api_key, models = select_models_interactive(api_key, base_url or None)
+    return {"name": name, "provider_name": provider_name, "base_url": base_url, "api_key": api_key, "models": models}
 
 
 async def _wait_admin(events: asyncio.Queue, timeout: float) -> tuple[str, str]:
@@ -403,14 +503,363 @@ def prompt_event_backend() -> tuple[str, str]:  # pragma: no cover - TTY 交互
     return backend, nats_url
 
 
+# ── 菜单式配置：每个模块可独立进入、配置后立即落盘，再返回主菜单 ──────────
+
+MENU_PROVIDER = "① Provider（多提供商 / 多模型 / 工作模型）"
+MENU_CHANNEL = "② Channel（消息渠道：企业微信 / 插件 / 事件后端）"
+MENU_WORKSPACE = "③ Workspace（工作区 / Agent 通用设置）"
+MENU_VIEW = "④ 查看当前配置"
+MENU_DONE = "⑤ 完成并退出"
+MENU_CHOICES = [MENU_PROVIDER, MENU_CHANNEL, MENU_WORKSPACE, MENU_VIEW, MENU_DONE]
+
+# Workspace 段可配置项：(config.json 键, 提示, 默认值, 是否整数)
+WORKSPACE_FIELDS = [
+    ("max_steps", "最大步数", "1000", True),
+    ("bash_timeout", "bash 超时秒数", "60", True),
+    ("output_limit", "输出上限", "8000", True),
+    ("temperature", "温度（0-1）", "0", False),
+    ("shell", "shell（auto/bash/cmd/powershell）", "auto", False),
+    ("state_dir", "状态目录", "", False),
+    ("context_window", "上下文窗口 tokens", "128000", True),
+    ("compaction_fraction", "压缩触发阈值（0-1）", "0.85", False),
+    ("compaction_target_fraction", "压缩目标比例（0-1）", "0.35", False),
+    ("wiki_stale_days", "Wiki 陈旧天数", "90", True),
+    ("web_timeout", "联网超时秒数", "30", True),
+    ("web_search_engine", "搜索引擎（bing/google）", "bing", False),
+    ("subagent_max_steps", "子代理最大步数", "20", True),
+]
+
+
+def _save(config: dict, config_path: Path) -> None:
+    """统一落盘入口：任何子流程修改后都立即写入，避免中途退出丢配置。"""
+    write_config_json(config_path, config)
+
+
+PROVIDER_MENU_ITEMS = [
+    "① 查看 providers",
+    "② 新增 provider",
+    "③ 编辑 provider",
+    "④ 删除 provider",
+    "⑤ 设置工作 provider（active_provider）",
+    "⑥ 设置工作模型（active_model）",
+    "⑦ 从旧单 provider 配置迁移",
+    "返回上级菜单",
+]
+
+
+def _provider_specs(config: dict) -> list[dict]:
+    """返回归一化的 providers 规格列表（读新格式；旧格式经 resolve 也会生成一条）。"""
+    specs, _ = resolve_provider_fields(config)
+    return specs
+
+
+def _print_provider_table(config: dict) -> None:
+    specs, prov = resolve_provider_fields(config)
+    table = Table(title="Providers（★ = 当前工作）")
+    table.add_column("别名", style="cyan")
+    table.add_column("类型", style="green")
+    table.add_column("base_url", style="yellow")
+    table.add_column("api_key", style="magenta")
+    table.add_column("模型", style="white")
+    for spec in specs:
+        active = "★" if spec["name"] == prov["active_provider"] else ""
+        key = spec["api_key"]
+        masked = (key[:4] + "*" * max(0, len(key) - 8) + key[-4:]) if len(key) > 8 else ("****" if key else "（空）")
+        table.add_row(
+            f"{active} {spec['name']}",
+            spec["provider_name"],
+            spec["base_url"] or "（官方）",
+            masked,
+            ", ".join(spec["models"]) or "（手动输入）",
+        )
+    if not specs:
+        table.add_row("（无 provider）", "", "", "", "")
+    CONSOLE.print(table)
+    CONSOLE.print(f"当前工作模型：provider=[bold]{prov['active_provider'] or '-'}[/] / model=[bold]{prov['active_model'] or '-'}[/]")
+
+
+def configure_provider(config: dict, config_path: Path, force: bool = False) -> None:
+    """Provider 子菜单：查看/新增/编辑/删除 provider，设置工作 provider 与工作模型。"""
+
+    def save(specs: list[dict], active_provider: str = "", active_model: str = "") -> None:
+        config["providers"] = [_normalize_provider_spec(s) for s in specs]
+        if active_provider:
+            config["active_provider"] = active_provider
+        if active_model:
+            config["active_model"] = active_model
+        _save(config, config_path)
+
+    while True:
+        CONSOLE.print("")
+        _print_provider_table(config)
+        choice = _ask_select("Provider 管理：", PROVIDER_MENU_ITEMS)
+        if choice.startswith("返回"):
+            return
+        specs = _provider_specs(config)
+        current_provider = str(config.get("active_provider") or "")
+        current_model = str(config.get("active_model") or "")
+
+        if choice.startswith("①"):
+            continue  # 表已在循环顶部打印
+
+        if choice.startswith("②"):  # 新增
+            spec = prompt_provider_spec()
+            normalized = _normalize_provider_spec(spec)
+            if any(s["name"] == normalized["name"] for s in specs):
+                CONSOLE.print(f"[yellow]别名 {spec['name']} 已存在，未添加[/]")
+                continue
+            specs.append(spec)
+            _, cur = resolve_provider_fields({"providers": specs})
+            save(specs, cur["active_provider"], cur["active_model"])
+            CONSOLE.print(f"[green]✓[/] 已新增 provider {spec['name']}（{', '.join(spec['models'])}）")
+            continue
+
+        if choice.startswith("③"):  # 编辑
+            if not specs:
+                CONSOLE.print("[yellow]尚无 provider，请先新增[/]")
+                continue
+            alias = _ask_select("选择要编辑的 provider：", [s["name"] for s in specs])
+            old = next(s for s in specs if s["name"] == alias)
+            new = prompt_provider_spec(old)
+            specs = [new if s["name"] == alias else s for s in specs]
+            save(specs, current_provider, current_model)
+            CONSOLE.print(f"[green]✓[/] 已更新 provider {new['name']}")
+            continue
+
+        if choice.startswith("④"):  # 删除
+            if not specs:
+                CONSOLE.print("[yellow]尚无 provider[/]")
+                continue
+            alias = _ask_select("选择要删除的 provider：", [s["name"] for s in specs])
+            specs = [s for s in specs if s["name"] != alias]
+            next_provider = "" if current_provider == alias else current_provider
+            next_model = "" if current_provider == alias else current_model
+            save(specs, next_provider, next_model)
+            CONSOLE.print(f"[green]✓[/] 已删除 provider {alias}")
+            continue
+
+        if choice.startswith("⑤"):  # 设置工作 provider
+            if not specs:
+                CONSOLE.print("[yellow]尚无 provider[/]")
+                continue
+            alias = _ask_select("选择工作 provider：", [s["name"] for s in specs])
+            target = next(s for s in specs if s["name"] == alias)
+            model = target["models"][0] if target["models"] else (current_model if current_provider == alias else "")
+            save(specs, alias, model)
+            CONSOLE.print(f"[green]✓[/] 工作 provider 已设为 {alias}")
+            continue
+
+        if choice.startswith("⑥"):  # 设置工作模型
+            if not specs:
+                CONSOLE.print("[yellow]尚无 provider[/]")
+                continue
+            active = current_provider or specs[0]["name"]
+            target = next((s for s in specs if s["name"] == active), specs[0])
+            models = target["models"]
+            if models:
+                model = _ask_select(f"选择 {target['name']} 的工作模型：", models)
+            else:
+                model = _ask_text("输入工作模型名：", required=True)
+            save(specs, active, model)
+            CONSOLE.print(f"[green]✓[/] 工作模型已设为 {active} / {model}")
+            continue
+
+        if choice.startswith("⑦"):  # 迁移旧单 provider
+            old = as_dict(config.get("provider"))
+            if not old.get("api_key"):
+                CONSOLE.print("[yellow]未发现旧单 provider 配置（provider.api_key 为空）[/]")
+                continue
+            spec = {
+                "name": str(old.get("provider_name") or "default"),
+                "provider_name": str(old.get("provider_name") or "openai"),
+                "base_url": str(old.get("base_url") or ""),
+                "api_key": str(old.get("api_key") or ""),
+                "models": [str(old["model"])] if old.get("model") else [],
+            }
+            if any(s["name"] == _normalize_provider_spec(spec)["name"] for s in specs):
+                CONSOLE.print(f"[yellow]该 provider 已在注册表中，无需迁移[/]")
+                continue
+            specs.append(spec)
+            save(specs, spec["name"], str(old.get("model") or ""))
+            CONSOLE.print(f"[green]✓[/] 已迁移旧配置为 provider {spec['name']}")
+
+
+def configure_wecom(config: dict, config_path: Path, force: bool = False) -> None:
+    """配置 wecom 段：扫码绑定 + 管理员验证；可选择解绑。"""
+    wecom = as_dict(config.get("wecom"))
+    bound = wecom.get("bot_id") and wecom.get("secret")
+    if bound and not force:
+        CONSOLE.print(f"[green]✓[/] 企业微信已绑定：{wecom.get('bot_id')}")
+        action = _ask_select("企业微信操作：", ["保持不变", "重新绑定", "解绑"])
+        if action == "保持不变":
+            return
+        if action == "解绑":
+            config.pop("wecom", None)
+            _save(config, config_path)
+            CONSOLE.print("[yellow]已解绑企业微信[/]")
+            return
+
+    CONSOLE.print("开始扫码绑定企业微信…")
+    bot_id, secret = wecom_scan_bind()
+    wecom["bot_id"] = bot_id
+    wecom["secret"] = secret
+    config["wecom"] = wecom
+    _save(config, config_path)
+    CONSOLE.print(f"[green]✓[/] 扫码绑定成功：bot_id={bot_id}")
+
+    try:
+        info = asyncio.run(wecom_setup_session(bot_id, secret))
+    except (RuntimeError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
+    wecom.update(info)
+    wecom.pop("admin_chatid", None)  # 旧字段已由 allow_from 取代
+    config["wecom"] = wecom
+    _save(config, config_path)
+    CONSOLE.print("[green]✓[/] 管理员验证通过，企业微信配置完成")
+
+
+def configure_plugins(config: dict, config_path: Path, force: bool = False) -> None:
+    """配置额外渠道插件（Telegram/Email/Webhook）。"""
+    agent = as_dict(config.get("agent"))
+    existing = agent.get("plugins") or []
+    if existing and not force:
+        CONSOLE.print(f"[green]✓[/] 当前已配置 {len(existing)} 个渠道插件")
+        if _ask_select("是否重新配置渠道插件？", ["否", "是"]) != "是":
+            return
+    agent["plugins"] = prompt_plugins()
+    config["agent"] = agent
+    _save(config, config_path)
+    CONSOLE.print(f"[green]✓[/] 渠道插件已保存（{len(agent['plugins'])} 个）")
+
+
+def configure_event_backend(config: dict, config_path: Path, force: bool = False) -> None:
+    """配置消息总线事件后端（inprocess/nats）。"""
+    agent = as_dict(config.get("agent"))
+    current = str(agent.get("event_backend") or "inprocess")
+    if current and not force:
+        CONSOLE.print(f"[green]✓[/] 当前事件后端：{current}")
+        if _ask_select("是否更换事件后端？", ["否", "是"]) != "是":
+            return
+    backend, nats_url = prompt_event_backend()
+    agent["event_backend"] = backend
+    if backend == "nats":
+        agent["nats_url"] = nats_url
+    config["agent"] = agent
+    _save(config, config_path)
+    CONSOLE.print(f"[green]✓[/] 事件后端已保存：{backend}")
+
+
+def configure_channel(config: dict, config_path: Path, force: bool = False) -> None:
+    """Channel 菜单：子菜单选择企微 / 插件 / 事件后端。"""
+    while True:
+        CONSOLE.print("\n[bold]消息渠道配置[/]")
+        sub = _ask_select(
+            "选择要配置的渠道项：",
+            ["企业微信", "渠道插件（Telegram/Email/Webhook）", "事件后端（inprocess/nats）", "返回上级菜单"],
+        )
+        if sub.startswith("企业微信"):
+            configure_wecom(config, config_path, force)
+        elif sub.startswith("渠道插件"):
+            configure_plugins(config, config_path, force)
+        elif sub.startswith("事件后端"):
+            configure_event_backend(config, config_path, force)
+        else:
+            return
+
+
+def configure_workspace(config: dict, config_path: Path, force: bool = False) -> None:
+    """Workspace 菜单：逐项配置 agent 段通用设置，回车保留当前值。"""
+    agent = as_dict(config.get("agent"))
+    CONSOLE.print("\n[bold]工作区 / Agent 通用设置[/]（直接回车保留当前值）")
+    changed = False
+    for key, label, default, is_int in WORKSPACE_FIELDS:
+        current = str(agent.get(key) or default)
+        answer = _ask_text(f"{label}（当前：{current}）：", default=current)
+        if answer == current:
+            continue
+        if is_int:
+            try:
+                int(answer)
+            except ValueError:
+                CONSOLE.print(f"[yellow]{label} 必须是整数，已跳过[/]")
+                continue
+        agent[key] = answer
+        changed = True
+    if changed:
+        config["agent"] = agent
+        _save(config, config_path)
+        CONSOLE.print("[green]✓[/] 工作区设置已保存")
+    else:
+        CONSOLE.print("未做修改")
+
+
+def show_config(config: dict, config_path: Path) -> None:
+    """脱敏展示当前配置（api_key / secret / token 打码）。"""
+    specs, prov = resolve_provider_fields(config)
+    wecom = as_dict(config.get("wecom"))
+    agent = as_dict(config.get("agent"))
+
+    def mask(value: object) -> str:
+        text = str(value or "")
+        if not text:
+            return "（未设置）"
+        return text[:4] + "*" * max(0, len(text) - 8) + text[-4:] if len(text) > 8 else "****"
+
+    table = Table(title=f"当前配置：{config_path}")
+    table.add_column("段", style="cyan")
+    table.add_column("键", style="green")
+    table.add_column("值", style="yellow")
+    rows = [
+        ("provider", "providers 数量", len(specs)),
+        ("provider", "active_provider", prov["active_provider"] or "（未设置）"),
+        ("provider", "active_model", prov["active_model"] or "（未设置）"),
+        ("provider", "api_key（活动）", mask(prov["api_key"])),
+        ("wecom", "bot_id", wecom.get("bot_id") or "（未绑定）"),
+        ("wecom", "secret", mask(wecom.get("secret"))),
+        ("wecom", "allow_from", wecom.get("allow_from") or "（拒绝所有人）"),
+        ("agent", "event_backend", agent.get("event_backend") or "inprocess"),
+        ("agent", "plugins", len(agent.get("plugins") or [])),
+        ("agent", "context_window", agent.get("context_window") or "128000"),
+    ]
+    for section, key, value in rows:
+        table.add_row(section, key, str(value))
+    CONSOLE.print(table)
+    _print_provider_table(config)
+
+
+def _completion_summary(config: dict, config_path: Path) -> str:
+    """生成完成面板文案：显示已绑定项与缺口。"""
+    specs, prov = resolve_provider_fields(config)
+    wecom = as_dict(config.get("wecom"))
+    agent = as_dict(config.get("agent"))
+    ready = bool(prov.get("api_key") and prov.get("model"))
+    missing = []
+    if not ready:
+        missing.append("provider（大模型必填）")
+    if not (wecom.get("bot_id") and wecom.get("secret")) and not (agent.get("plugins") or []):
+        missing.append("channel（企微或渠道插件至少其一，否则服务无消息来源）")
+    active = f"{prov['active_provider']} / {prov['active_model']}" if ready else "✗ 未配置"
+    lines = [
+        f"配置文件：{config_path}",
+        f"providers：{len(specs)} 个，工作模型：{active}",
+        f"企业微信：{'✓ ' + str(wecom.get('bot_id')) if wecom.get('bot_id') else '未绑定'}",
+        f"事件后端：{agent.get('event_backend', 'inprocess')}",
+    ]
+    if missing:
+        lines.append("[yellow]待完成：[/]" + "、".join(missing))
+    else:
+        lines.append("[green]配置完整，可运行 vxbot 启动服务[/]")
+    return "\n".join(lines)
+
+
 def cmd_init(argv: list[str]) -> int:  # pragma: no cover - TTY 交互向导
     parser = argparse.ArgumentParser(
         prog="vxbot init",
-        description="初始化 workspace：绑定大模型、可选绑定企业微信、配置消息总线插件（--force 重新绑定并覆盖已有配置）",
+        description="交互式初始化：菜单化配置 Provider / Channel / Workspace，写入 config.json",
     )
     parser.add_argument("--workspace", default=".", help="workspace 目录（默认当前目录）")
     parser.add_argument("--config", default=None, help="配置文件路径（默认 <workspace>/config.json）")
-    parser.add_argument("--force", action="store_true", help="重新绑定提供商与企业微信，覆盖已有配置（更新模式）")
+    parser.add_argument("--force", action="store_true", help="强制重新绑定（进入子项时默认走重配流程）")
     args = parser.parse_args(argv)
     if not sys.stdin.isatty():
         raise SystemExit("init 需要在交互式终端中运行")
@@ -420,74 +869,25 @@ def cmd_init(argv: list[str]) -> int:  # pragma: no cover - TTY 交互向导
     config = read_config_json(config_path)
     agent_cfg = as_dict(config.get("agent"))
     setup_logging(normalize_log_level(str(agent_cfg.get("log_level") or "INFO")))
+
     CONSOLE.rule("[bold]vxbot init[/]")
     if not config_path.exists():
         CONSOLE.print(f"未找到 {config_path}，将创建新的配置文件。")
+        _save(config, config_path)
     if args.force:
-        CONSOLE.print("[yellow]--force[/]：将重新绑定并覆盖已有配置。")
+        CONSOLE.print("[yellow]--force[/]：进入各子项时默认重新绑定。")
 
-    provider = as_dict(config.get("provider"))
-    # base_url 可为空（官方 OpenAI）；绑定判定只看 provider_name + api_key
-    if provider.get("provider_name") and provider.get("api_key") and not args.force:
-        CONSOLE.print(f"[green]✓[/] 大模型提供商已绑定：{provider.get('provider_name')}")
-        if not provider.get("model"):
-            provider["api_key"], provider["model"] = select_model_interactive(
-                str(provider.get("api_key")), str(provider.get("base_url") or "") or None
-            )
-            config["provider"] = provider
-            write_config_json(config_path, config)
-    else:
-        CONSOLE.print("请输入大模型提供商：" if args.force else "大模型提供商未绑定，请输入：")
-        provider = prompt_provider()
-        config["provider"] = provider
-        write_config_json(config_path, config)
-    CONSOLE.print(f"[green]✓[/] 已绑定提供商 {provider['provider_name']}，模型：[bold]{provider['model']}[/]")
-
-    use_wecom = _ask_select("是否绑定企业微信？", ["是", "否"])
-    wecom = as_dict(config.get("wecom"))
-    if use_wecom == "是":
-        if wecom.get("bot_id") and wecom.get("secret") and not args.force:
-            CONSOLE.print(f"[green]✓[/] 企业微信已绑定：{wecom.get('bot_id')}")
-        else:
-            CONSOLE.print("开始扫码绑定企业微信…" if args.force else "企业微信未绑定，开始扫码绑定…")
-            bot_id, secret = wecom_scan_bind()
-            wecom["bot_id"] = bot_id
-            wecom["secret"] = secret
-            config["wecom"] = wecom
-            write_config_json(config_path, config)
-            CONSOLE.print(f"[green]✓[/] 绑定成功：bot_id={bot_id}")
-
-        try:
-            info = asyncio.run(wecom_setup_session(str(wecom.get("bot_id")), str(wecom.get("secret"))))
-        except (RuntimeError, OSError) as exc:
-            raise SystemExit(str(exc)) from exc
-        wecom.update(info)
-        wecom.pop("admin_chatid", None)  # 旧字段已由 allow_from 取代
-        config["wecom"] = wecom
-        write_config_json(config_path, config)
-    elif args.force:
-        config.pop("wecom", None)  # --force 且跳过企微：移除旧绑定
-        write_config_json(config_path, config)
-
-    # 消息总线：事件后端 + 渠道插件
-    agent = as_dict(config.get("agent"))
-    if args.force or not agent.get("event_backend"):
-        backend, nats_url = prompt_event_backend()
-        agent["event_backend"] = backend
-        if backend == "nats":
-            agent["nats_url"] = nats_url
-    if args.force or not agent.get("plugins"):
-        agent["plugins"] = prompt_plugins()
-    if agent:
-        config["agent"] = agent
-        write_config_json(config_path, config)
-
-    CONSOLE.print(
-        Panel(
-            f"配置完成，已写入 {config_path}\n"
-            f"消息渠道：{'企业微信' if use_wecom == '是' else '（未绑定企微，请手动配置其它渠道）'}"
-            f"\n事件后端：{agent.get('event_backend', 'inprocess')}",
-            border_style="green",
-        )
-    )
-    return 0
+    while True:
+        CONSOLE.print("")
+        choice = _ask_select("vxbot init 主菜单——请选择要配置的部分：", MENU_CHOICES)
+        if choice == MENU_PROVIDER:
+            configure_provider(config, config_path, args.force)
+        elif choice == MENU_CHANNEL:
+            configure_channel(config, config_path, args.force)
+        elif choice == MENU_WORKSPACE:
+            configure_workspace(config, config_path, args.force)
+        elif choice == MENU_VIEW:
+            show_config(config, config_path)
+        else:  # 完成并退出
+            CONSOLE.print(Panel(_completion_summary(config, config_path), title="[bold]init 完成[/]", border_style="green"))
+            return 0

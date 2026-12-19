@@ -157,24 +157,67 @@ def _context_fraction(ctx: RunContext[AgentDeps], deps: AgentDeps) -> float | No
 # VxHarness 已删除：其职责拆分为 vxbot.capabilities 下的 4 个独立 capability。
 
 
-def build_model(cfg: Config):
-    """按 provider_name 分发：anthropic / google 走原生 SDK，其余按 OpenAI 兼容端点。
+def resolve_active(cfg: Config, override: dict | None = None) -> dict:
+    """解析当前生效的模型绑定，返回 {provider, provider_name, api_key, base_url, model}。
 
-    未知名（deepseek、moonshot、vLLM 等）保持 v0.4 行为走 OpenAI 兼容路径。
+    优先级：override（会话/全局切换）> cfg.active_provider/active_model > 扁平字段。
+    override 只含 provider/model 别名时从 providers 注册表补齐密钥与端点；
+    cfg 无 providers（测试替身 SimpleNamespace）时回退扁平字段，保持旧行为。
     """
-    name = str(getattr(cfg, "provider_name", "") or "openai").strip().lower()
+    override = override or {}
+    providers = list(getattr(cfg, "providers", None) or [])
+    active_alias = str(override.get("provider") or getattr(cfg, "active_provider", "") or "").strip().lower()
+    active_model = str(override.get("model") or getattr(cfg, "active_model", "") or "").strip()
+
+    spec = None
+    if providers:
+        spec = next((p for p in providers if p.name == active_alias), None) if active_alias else None
+        if spec is None:
+            spec = next((p for p in providers if p.name == getattr(cfg, "active_provider", "")), None) or providers[0]
+    if spec is not None:
+        provider_name = str(getattr(spec, "provider_name", "") or "openai").strip().lower()
+        api_key = getattr(spec, "api_key", "")
+        base_url = getattr(spec, "base_url", None)
+        if not active_model:
+            models = list(getattr(spec, "models", None) or [])
+            active_model = models[0] if models else str(getattr(cfg, "model", "") or "")
+        return {
+            "provider": getattr(spec, "name", ""),
+            "provider_name": provider_name,
+            "api_key": api_key,
+            "base_url": base_url,
+            "model": active_model,
+        }
+    # 回退：旧扁平字段 / 测试替身
+    return {
+        "provider": str(getattr(cfg, "active_provider", "") or getattr(cfg, "provider_name", "") or "openai"),
+        "provider_name": str(getattr(cfg, "provider_name", "") or "openai").strip().lower(),
+        "api_key": getattr(cfg, "api_key", ""),
+        "base_url": getattr(cfg, "base_url", None),
+        "model": active_model or str(getattr(cfg, "model", "") or ""),
+    }
+
+
+def build_model(cfg: Config, override: dict | None = None):
+    """按 active 绑定分发：anthropic / google 走原生 SDK，其余按 OpenAI 兼容端点。
+
+    override 用于会话/全局切换（provider/model 别名）；未知名（deepseek、moonshot、
+    vLLM 等）保持 v0.4 行为走 OpenAI 兼容路径。
+    """
+    active = resolve_active(cfg, override)
+    name = active["provider_name"]
     if name == "anthropic":
         from pydantic_ai.models.anthropic import AnthropicModel
         from pydantic_ai.providers.anthropic import AnthropicProvider
 
-        return AnthropicModel(cfg.model, provider=AnthropicProvider(api_key=cfg.api_key, base_url=cfg.base_url))
+        return AnthropicModel(active["model"], provider=AnthropicProvider(api_key=active["api_key"], base_url=active["base_url"]))
     if name in ("google", "gemini"):
         from pydantic_ai.models.google import GoogleModel
         from pydantic_ai.providers.google import GoogleProvider
 
-        return GoogleModel(cfg.model, provider=GoogleProvider(api_key=cfg.api_key, base_url=cfg.base_url))
-    provider = OpenAIProvider(base_url=cfg.base_url, api_key=cfg.api_key)
-    return OpenAIChatModel(cfg.model, provider=provider)
+        return GoogleModel(active["model"], provider=GoogleProvider(api_key=active["api_key"], base_url=active["base_url"]))
+    provider = OpenAIProvider(base_url=active["base_url"], api_key=active["api_key"])
+    return OpenAIChatModel(active["model"], provider=provider)
 
 
 def load_workspace_instructions(workdir: Path | None) -> str:
@@ -220,7 +263,13 @@ def _wiki_bundle(cfg: Config) -> Path:
     return root
 
 
-def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) -> Agent[AgentDeps, str]:
+def build_agent(
+    cfg: Config,
+    model: Any = None,
+    *,
+    allow_subagent: bool = True,
+    model_override: dict | None = None,
+) -> Agent[AgentDeps, str]:
     shell = resolve_shell(cfg)
     max_rounds = int(getattr(cfg, "max_import_rounds", 100) or 100)
     min_rounds = int(getattr(cfg, "min_keep_rounds", 50) or 50)
@@ -278,7 +327,7 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
     ]
 
     agent: Agent[AgentDeps, str] = Agent(
-        model or build_model(cfg),
+        model or build_model(cfg, model_override),
         instructions=build_instructions(shell, getattr(cfg, "workdir", None)),
         deps_type=AgentDeps,
         capabilities=capabilities,
@@ -643,6 +692,105 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
         )
         deps.last_tool = {"description": "发送文件给用户", "command": path, "output": result}
         return result
+
+    @agent.tool
+    async def switch_model(
+        ctx: RunContext[AgentDeps],
+        provider: str = "",
+        model: str = "",
+        scope: str = "",
+        global_scope: bool = False,
+        action: str = "set",
+    ) -> str:
+        """切换工作模型（下次对话生效，不重建当前 Agent）。
+
+        provider/model 用 provider 别名 / 模型名；留空时沿用当前活动值。
+        scope 默认当前会话（仅本会话生效），global_scope=True 则对所有会话生效。
+        action: set（切换）/ list（列出可用 provider 与模型）/ current（查看当前）/ reset（清除覆盖，回落全局默认）。
+
+        Args:
+            provider: provider 别名（如 openai-main / deepseek）。
+            model: 该 provider 下的模型名。
+            scope: 会话 scope；默认用当前会话。
+            global_scope: 是否写入全局层（对所有会话生效）。
+            action: set / list / current / reset。
+        """
+        from ..config import ProviderSpec
+        from .model_prefs import (
+            GLOBAL_KEY,
+            clear_override,
+            get_override,
+            list_overrides,
+            set_override,
+        )
+
+        cfg = ctx.deps.cfg
+        providers: list[ProviderSpec] = list(getattr(cfg, "providers", None) or [])
+        deps_scope = str(getattr(ctx.deps, "scope", "") or "")
+
+        def _fmt_active(active: dict) -> str:
+            return f"provider={active.get('provider') or '?'} / model={active.get('model') or '?'}"
+
+        act = (action or "set").strip().lower()
+        if act == "list":
+            if not providers:
+                return "当前为单 provider 配置（无 providers 注册表），仅一个模型可用。"
+            lines = ["可用 provider / model："]
+            for spec in providers:
+                models = ", ".join(spec.models) or "（未登记模型，可手动输入）"
+                lines.append(f"- {spec.name}（{spec.provider_name}）：{models}")
+            lines.append(f"当前生效：{_fmt_active(resolve_active(cfg, get_override(cfg.state_dir, deps_scope)))}")
+            return "\n".join(lines)
+
+        if act == "current":
+            active = resolve_active(cfg, get_override(cfg.state_dir, deps_scope))
+            override = get_override(cfg.state_dir, deps_scope)
+            level = "会话覆盖" if override and not global_scope else ("全局覆盖" if global_scope else "全局默认")
+            return f"当前工作模型（{level}）：{_fmt_active(active)}"
+
+        target_scope = GLOBAL_KEY if global_scope else (scope.strip() or deps_scope)
+
+        if act == "reset":
+            cleared = clear_override(cfg.state_dir, target_scope, global_scope=global_scope)
+            fallback = resolve_active(cfg, get_override(cfg.state_dir, deps_scope))
+            return (
+                f"已清除{'全局' if global_scope else '本会话'}模型覆盖。"
+                if cleared
+                else f"{'全局' if global_scope else '本会话'}无模型覆盖可清除。"
+            ) + f" 当前回落：{_fmt_active(fallback)}"
+
+        if act != "set":
+            return f"未知 action：{action}（可用 set/list/current/reset）"
+        if not global_scope and not target_scope:
+            return "错误：会话级切换需要非空 scope（或设 global_scope=True）"
+
+        # 校验 provider / model：别名必须在注册表，模型名须属于该 provider（未登记模型列表时放行手动输入）
+        alias = str(provider or "").strip().lower()
+        if not alias:
+            alias = str(getattr(cfg, "active_provider", "") or "").strip().lower()
+        if not alias:
+            alias = providers[0].name if providers else ""
+        if providers:
+            spec = next((p for p in providers if p.name == alias), None)
+            if spec is None:
+                names = ", ".join(p.name for p in providers)
+                return f"未知 provider：{alias}（可选：{names}）"
+            chosen_model = str(model or "").strip()
+            if not chosen_model:
+                chosen_model = spec.models[0] if spec.models else str(getattr(cfg, "model", "") or "")
+            if spec.models and chosen_model not in spec.models:
+                return f"模型 {chosen_model} 不属于 provider {alias}（可选：{', '.join(spec.models)}）"
+        else:
+            chosen_model = str(model or "").strip() or str(getattr(cfg, "model", "") or "")
+        if not chosen_model:
+            return "错误：未指定模型，且无可用默认模型"
+
+        set_override(cfg.state_dir, deps_scope, alias, chosen_model, global_scope=global_scope)
+        level = "全局" if global_scope else f"会话 {target_scope}"
+        return (
+            f"已将{level}的工作模型切换为 provider={alias} / model={chosen_model}。"
+            "下次对话起生效（当前 Agent 的模型不变）。"
+        )
 
     @agent.tool
     async def search_work_log(ctx: RunContext[AgentDeps], query: str, top_k: int = 5) -> str:

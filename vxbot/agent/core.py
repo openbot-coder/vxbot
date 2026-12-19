@@ -164,7 +164,12 @@ async def run_agent(
     deps = AgentDeps(cfg=cfg, on_progress=on_progress, steer=steer, model=model, im=im, scope=scope)
     store = SQLiteConversationStore(Path(cfg.state_dir) / "sessions.db")
     deps.store = store
-    agent = build_agent(cfg, model=model)
+    # 会话级工作模型覆盖：model_prefs[scopes[scope]] > global > config.json active_*。
+    # 显式注入 model（测试 / 子代理）时优先用注入值，不读覆盖。
+    from .model_prefs import get_override
+
+    override = None if model is not None else get_override(cfg.state_dir, scope)
+    agent = build_agent(cfg, model=model, model_override=override)
     try:
         conversation = await load_latest(store, scope)
         # conversation.usage 是跨 run 的累计值。直接带入会让 UsageLimits(request_limit=max_steps)

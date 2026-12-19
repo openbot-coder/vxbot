@@ -197,6 +197,7 @@ def test_memory_tool_registration(tmp_path):
         "schedule_job",
         "cancel_schedule",
         "list_schedules",
+        "switch_model",
     }
     cfg = make_cfg(tmp_path)
     agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))

@@ -164,8 +164,10 @@ USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器�
 
 用法：
   vxbot init [--workspace DIR] [--config PATH] [--force]
-                                    交互式初始化：绑定大模型提供商与企业微信，写入配置文件
-                                    （--force 重新绑定并覆盖已有配置；--config 指定配置文件，默认 <workspace>/config.json）
+                                    交互式初始化：进入主菜单，分项配置 Provider（大模型）、
+                                    Channel（企业微信/插件/事件后端）、Workspace（Agent 通用设置），
+                                    可随时查看配置或完成退出；每项配置后立即保存
+                                    （--force 让子项默认重新绑定；--config 指定配置文件，默认 <workspace>/config.json）
   vxbot [--workspace DIR] [--config PATH] [--log-level LEVEL]   常驻服务（config.json 优先，否则环境变量）
   vxbot [--workspace DIR] --once "任务" [--log-level LEVEL]      一次性执行任务
   vxbot serve                           常驻服务的兼容别名（等价于不带子命令的 vxbot）
