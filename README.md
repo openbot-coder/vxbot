@@ -292,7 +292,7 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 | `str_replace(path, old, new, replace_all)` | 精确字符串替换；多处命中须显式 `replace_all=True` |
 | `web_search(query, engine, max_results)` | 联网搜索，基于 primp；默认 `bing`（cn.bing.com），失败回落 DuckDuckGo；`engine="duckduckgo"` 可只用后者 |
 | `web_fetch(url)` | primp 抓 URL 并转 Markdown；SSRF 防护（拒环回/私网/元数据）、下载字节与内容长度上限 |
-| `subagent(prompt, max_steps)` | 派发独立子任务给子代理，返回其最终答复；子代理不再注册 `subagent`，防止递归 |
+| `subagent(prompt, max_steps, provider, model, tools)` | 派发独立子任务给子代理，返回其最终答复。`provider`/`model` 可指定子代理用的模型（别名与模型名须在 `providers` 注册表中，不传则继承主代理当前模型）；`tools` 是工具白名单（如 `["read_file","grep"]`，不传则继承全部工具）。`max_steps` 受 `subagent_max_steps` 封顶；子代理不可再派发 `subagent`，防止递归 |
 | `ask_user_question(question, options, timeout)` | 向用户提问并**阻塞等待回答**：问题作为独立消息发出（可带编号选项），返回用户回复文本；超时返回超时说明（默认 300 秒，钳制 5~3600）。仅企微常驻服务可用，`--once` 返回错误文本 |
 | `send_user_file(path, kind, filename)` | 把工作目录里的文件作为 file/image 消息**主动发给当前用户**（临时素材三步分片上传，上限 20MB）；图片后缀自动按 image，可用 `kind` 强制指定。仅企微常驻服务可用 |
 | `recall(question, top_k, scope, all_sessions)` | 回忆：召回 memory 知识与会话历史（FTS5）。默认只搜当前 scope；`all_sessions=True` 或显式 `scope` 可跨会话，结果标注「本会话/其它会话」 |

@@ -220,6 +220,46 @@ def build_model(cfg: Config, override: dict | None = None):
     return OpenAIChatModel(active["model"], provider=provider)
 
 
+def _resolve_subagent_model(
+    cfg: Config,
+    provider: str | None = None,
+    model: str | None = None,
+    inherited: Any = None,
+) -> tuple[Any, str | None]:
+    """解析子代理模型：指定 provider/model 时校验注册表并构建新模型；都不指定则继承 inherited。
+
+    返回 (model, error)。provider 别名与 model 名都在 providers 注册表内核验，
+    错误信息附可用清单；旧单 provider 配置只允许沿用当前 provider。
+    """
+    if not provider and not model:
+        return inherited, None
+    providers = list(getattr(cfg, "providers", None) or [])
+    override: dict[str, str] = {}
+    if provider:
+        alias = str(provider).strip().lower()
+        if providers:
+            if not any(p.name == alias for p in providers):
+                names = ", ".join(p.name for p in providers)
+                return None, f"错误：provider {provider!r} 不存在，可用：{names}"
+        else:
+            current = str(
+                getattr(cfg, "active_provider", "") or getattr(cfg, "provider_name", "openai")
+            ).strip().lower()
+            if alias != current:
+                return None, f"错误：当前为单 provider 配置（{current!r}），不支持指定其它 provider"
+        override["provider"] = alias
+    if model:
+        name = str(model).strip()
+        target = override.get("provider") or str(getattr(cfg, "active_provider", "") or "").strip().lower()
+        if providers:
+            spec = next((p for p in providers if p.name == target), None) or providers[0]
+            models = list(getattr(spec, "models", None) or [])
+            if models and name not in models:
+                return None, f"错误：模型 {name!r} 不属于 provider {spec.name}，可用：{', '.join(models)}"
+        override["model"] = name
+    return build_model(cfg, override), None
+
+
 def load_workspace_instructions(workdir: Path | None) -> str:
     """读取 workspace 根目录严格大写的 AGENTS.md，整文件注入；不存在/不可读/空则跳过。"""
     if workdir is None:
@@ -269,6 +309,7 @@ def build_agent(
     *,
     allow_subagent: bool = True,
     model_override: dict | None = None,
+    tool_allowlist: set[str] | None = None,
 ) -> Agent[AgentDeps, str]:
     shell = resolve_shell(cfg)
     max_rounds = int(getattr(cfg, "max_import_rounds", 100) or 100)
@@ -451,17 +492,33 @@ def build_agent(
         )
 
     @agent.tool
-    async def subagent(ctx: RunContext[AgentDeps], prompt: str, max_steps: int = 20) -> str:
-        """把独立子任务交给子代理执行，返回其最终答复（子代理无 subagent，防递归）。"""
+    async def subagent(
+        ctx: RunContext[AgentDeps],
+        prompt: str,
+        max_steps: int = 20,
+        provider: str | None = None,
+        model: str | None = None,
+        tools: list[str] | None = None,
+    ) -> str:
+        """把独立子任务交给子代理执行，返回其最终答复（子代理无 subagent，防递归）。
+
+        provider/model 可指定子代理用的模型（别名与模型名须在已配置注册表中；不传则继承主代理）；
+        tools 是工具白名单，限定子代理仅能调用这些工具（不传则继承全部工具）。
+        """
         deps = ctx.deps
         if not deps.allow_subagent:
             return "错误：子代理不可再派发 subagent"
         limit = max(1, min(max_steps, int(getattr(deps.cfg, "subagent_max_steps", 20) or 20)))
+        child_model, error = _resolve_subagent_model(
+            deps.cfg, provider, model, deps.model or ctx.model
+        )
+        if error:
+            return error
+        allowlist = set(tools) if tools else None
         from pydantic_ai.exceptions import UsageLimitExceeded
 
         try:
-            child_model = deps.model or ctx.model
-            child = build_agent(deps.cfg, model=child_model, allow_subagent=False)
+            child = build_agent(deps.cfg, model=child_model, allow_subagent=False, tool_allowlist=allowlist)
             result = await child.run(
                 prompt,
                 deps=AgentDeps(cfg=deps.cfg, model=child_model, allow_subagent=False),
@@ -911,5 +968,12 @@ def build_agent(
                 f"run={job.run_count} | {job.remark or '-'}"
             )
         return "\n".join(lines)
+
+    # 工具白名单：仅保留指定工具（子代理按需收窄权限面）。None 表示不裁剪。
+    if tool_allowlist is not None:
+        keep = set(tool_allowlist)
+        for _name in list(agent._function_toolset.tools):
+            if _name not in keep:
+                agent._function_toolset.tools.pop(_name, None)
 
     return agent
