@@ -12,7 +12,7 @@ from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai_harness import CodeMode
 
-from vxbot.agent.pai import AgentDeps, _sandboxed_in_code_mode, build_agent
+from vxbot.agent.pai import AgentDeps, _sandboxed_in_code_mode, build_agent, build_instructions
 from vxbot.config import Config, config_from_config_json
 
 
@@ -157,3 +157,46 @@ def test_config_tool_mode_field_default(tmp_path):
     """Config 字段默认值：tool_mode=native（安全回滚）。"""
     cfg = Config(api_key="sk", model="fast", workdir="/tmp", state_dir=tmp_path)
     assert cfg.tool_mode == "native"
+
+
+def test_code_instructions_are_orchestration_style(tmp_path):
+    """code 模式 instructions：单一 run_code + Python 编排，含函数目录/坑1/示例；native 保持原样。"""
+    code = build_instructions("bash", tmp_path, tool_mode="code")
+    assert "run_code" in code and "subagent" in code and "compact" in code
+    assert "asyncio.gather" in code and "for" in code  # 并发 + 分页示例
+    assert "表达式" in code and "不要写赋值" in code  # 坑 1：返回值规则
+    assert "不能 import 第三方库" in code  # 硬边界
+    assert "read_file" in code and "web_search" in code and "schedule_job" in code  # 函数目录
+    # 公共尾部仍在：memory / 回复长度 / 工作区指令
+    assert "index.md" in code and "500" in code
+    assert "不要把 HTML 源码贴在消息里" in code
+
+    native = build_instructions("bash", tmp_path, tool_mode="native")
+    assert "你是一个编码 Agent。" in native
+    assert "run_code" not in native  # native 不含编排提示
+    assert build_instructions("bash", tmp_path) == native  # 默认 = native
+
+
+def test_code_mode_tool_allowlist_still_effective(tmp_path):
+    """方案 §4 改造点 5：CodeMode wrapper 包裹同一底层 toolset，tool_allowlist 裁剪仍生效。
+
+    白名单只留 subagent 时，模型可见面 = run_code + subagent，被裁掉的工具不进入沙箱函数目录。
+    """
+    cfg = make_cfg(tmp_path, tool_mode="code")
+
+    def offered(allowlist):
+        seen: dict[str, list[str]] = {}
+
+        def script(messages, info):
+            seen["tools"] = sorted(t.name for t in info.function_tools)
+            return ModelResponse(parts=[TextPart("done")])
+
+        build_agent(cfg, model=FunctionModel(function=script), tool_allowlist=set(allowlist)).run_sync(
+            "x", deps=AgentDeps(cfg=cfg)
+        )
+        return seen["tools"]
+
+    assert offered({"subagent"}) == ["run_code", "subagent"]
+    assert offered({"compact", "subagent"}) == ["compact", "run_code", "subagent"]
+    # 折入工具（bash）在白名单里不会变成独立可见工具，只留在 run_code 沙箱内
+    assert offered({"bash", "subagent"}) == ["run_code", "subagent"]

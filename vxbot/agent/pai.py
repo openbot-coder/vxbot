@@ -296,18 +296,58 @@ def load_workspace_instructions(workdir: Path | None) -> str:
     )
 
 
-def build_instructions(shell: str, workdir: Path | None = None) -> str:
+# code 模式函数目录：21 个折入 run_code 沙箱的工具，按用途分组。
+# 供 build_instructions 生成编排提示；原生面 subagent/compact 不在此列。
+_CODE_MODE_FUNCTION_CATALOG = """\
+- 文件与命令：bash(command, description) / ls(path) / read_file(path, offset, limit) / glob(pattern, path) / grep(pattern, path, ...) / write_file(path, content) / str_replace(path, old, new, replace_all)
+- 网络：web_search(query, engine, max_results) / web_fetch(url)
+- 记忆与技能：remember(...) / recall(...) / reflex() / use_skill(id)
+- 交互与控制：ask_user_question(...) / send_user_file(path) / switch_model(...)
+- 工作日志：search_work_log(query, top_k) / read_work_log(id, offset, limit)
+- 定时任务：schedule_job(...) / cancel_schedule(id, name) / list_schedules()"""
+
+
+def build_instructions(shell: str, workdir: Path | None = None, tool_mode: str = "native") -> str:
     shell_hint = SHELL_HINTS.get(shell, "")
     workspace_clause = load_workspace_instructions(workdir)
+    # 公共尾部（memory 索引 + 回复长度规则 + 工作区指令）：两种模式共用，工作区指令放最后以保 cache 命中。
+    tail = f"""长期记忆库（memory）：index.md 前 500 行每轮自动注入上下文；需要完整步骤或领域指引时用 use_skill(id) 加载技能全文（例如定时任务用法：use_skill("schedule-jobs")）；记住/回忆/反思用 remember/recall/reflex（见工具定义）。不要把密钥或 token 写进 memory。
+任务完成时不要调用工具（这是结束信号）。最终回复客户时遵守回复长度规则：
+- 500 字以内：直接用纯文本回复，说明产出了什么、放在哪里。
+- 超过 500 字：不要把 HTML 源码贴在消息里。先用 write_file 把完整内容写成 UTF-8 的 .html 文件（保存到工作目录，如 report.html），再用 send_user_file(path="report.html") 把文件发给用户；最终文本回复只写一句简短说明（例如「详细报告已生成为 report.html 并发送给您」）。若当前环境无 IM 通道（send_user_file 返回错误），则在回复里给出文件路径让用户自行取用，不要把 HTML 内容贴进消息。{workspace_clause}"""
+    if str(tool_mode or "native").strip().lower() == "code":
+        return f"""你是一个编码 Agent（CodeMode 工具体系）。
+框架自动注入长期记忆索引（memory/index.md）与工作区指令（如存在 AGENTS.md），上下文接近上限时自动裁剪。你负责拆解任务、用 Python 编排工具、判断何时完成。
+
+你只有 3 个可见工具：run_code（主工具）、subagent、compact。
+- run_code：写一段 Python，在沙箱内调用下面的函数完成任务。一次 run_code 内可并发/循环调用多个函数；中间结果不进入对话上下文，只回传 run_code 的返回值。
+- subagent、compact 是原生工具，直接调用，不要写进 run_code 里（subagent 派生子代理，compact 是运行期压缩）。
+
+run_code 内可调用的沙箱函数（21 个，均为异步函数，按名字 await 调用）：
+{_CODE_MODE_FUNCTION_CATALOG}
+
+run_code 编写规则（务必遵守）：
+1. 最后一行写【表达式】返回结果，不要写赋值——写 `result = ...` 会返回空 {{}}；应写 `a + b` 或 `summary` 这类表达式。有 print 时返回 {{'output': ..., 'result': ...}}。
+2. 只回传紧凑结果：原文很长时自行切片或摘要后再返回，不要把整篇文件内容直接作为返回值。
+3. 沙箱只跑 Python 标准库子集，不能 import 第三方库；网络/文件访问必须走上面的函数。
+4. 并发用 `await asyncio.gather(f1(), f2())`；分页用 `for` 循环累积结果。
+5. 参数按函数签名用关键字传，例如 `await web_search(query="主题", max_results=3)`。write_file / send_user_file 也在 run_code 内调用。
+
+示例（并发搜索并汇总）：
+    hits = await asyncio.gather(
+        web_search(query="主题A", max_results=3),
+        web_search(query="主题B", max_results=3),
+    )
+    "\\n".join(str(r) for r in hits)
+
+bash 提示：{shell_hint}
+{tail}"""
     return f"""你是一个编码 Agent。
 框架负责调度模型与工具：执行你调用的工具并把输出作为工具结果回传，自动注入长期记忆索引（memory/index.md）与工作区指令（如存在 AGENTS.md），上下文接近上限时自动裁剪。你负责拆解任务、选择工具、判断何时完成。
 
 工具的参数、用途与限制见各工具定义；命令和输出都要精简（例如用 head、grep、tail 截取）：每条工具结果都会留在上下文中并持续占用空间。收到结果后继续下一步。
 bash 提示：{shell_hint}
-长期记忆库（memory）：index.md 前 500 行每轮自动注入上下文；需要完整步骤或领域指引时用 use_skill(id) 加载技能全文（例如定时任务用法：use_skill("schedule-jobs")）；记住/回忆/反思用 remember/recall/reflex（见工具定义）。不要把密钥或 token 写进 memory。
-任务完成时不要调用工具（这是结束信号）。最终回复客户时遵守回复长度规则：
-- 500 字以内：直接用纯文本回复，说明产出了什么、放在哪里。
-- 超过 500 字：不要把 HTML 源码贴在消息里。先用 write_file 把完整内容写成 UTF-8 的 .html 文件（保存到工作目录，如 report.html），再用 send_user_file(path="report.html") 把文件发给用户；最终文本回复只写一句简短说明（例如「详细报告已生成为 report.html 并发送给您」）。若当前环境无 IM 通道（send_user_file 返回错误），则在回复里给出文件路径让用户自行取用，不要把 HTML 内容贴进消息。{workspace_clause}"""
+{tail}"""
 
 
 def _wiki_bundle(cfg: Config) -> Path:
@@ -333,6 +373,7 @@ def build_agent(
     trigger_fraction = float(getattr(cfg, "compaction_fraction", 0) or 0.85)
     target_fraction = float(getattr(cfg, "compaction_target_fraction", 0) or 0.35)
     want_summary = bool(getattr(cfg, "compaction_summary", True))
+    tool_mode = str(getattr(cfg, "tool_mode", "native") or "native").strip().lower()
 
     # 摘要 tier（唯一「写」tier，focus 通过它的 with_focus 生效）。
     # /compact 命令复用同一实例做手动压缩，故提到作用域变量。
@@ -397,7 +438,6 @@ def build_agent(
 
     # 工具体系模式：code 模式把 21 个工具折入 run_code 沙箱，原生面只留 subagent + compact。
     # 默认 native（安全回滚）；CodeMode 作为 outermost capability，框架 get_ordering() 自动排序。
-    tool_mode = str(getattr(cfg, "tool_mode", "native") or "native").strip().lower()
     if tool_mode == "code":
         capabilities.append(
             CodeMode(
@@ -415,7 +455,7 @@ def build_agent(
 
     agent: Agent[AgentDeps, str] = Agent(
         model or build_model(cfg, model_override),
-        instructions=build_instructions(shell, getattr(cfg, "workdir", None)),
+        instructions=build_instructions(shell, getattr(cfg, "workdir", None), tool_mode),
         deps_type=AgentDeps,
         capabilities=capabilities,
         retries={"output": max(EMPTY_LIMIT, int(cfg.max_steps or 1))},
