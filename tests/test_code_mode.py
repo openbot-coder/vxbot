@@ -167,6 +167,11 @@ def test_code_instructions_are_orchestration_style(tmp_path):
     assert "表达式" in code and "不要写赋值" in code  # 坑 1：返回值规则
     assert "不能 import 第三方库" in code  # 硬边界
     assert "read_file" in code and "web_search" in code and "schedule_job" in code  # 函数目录
+    # 沙箱避坑清单（UAT 轨迹里 5 次 retry 的根因，逐条锁定）
+    assert "import asyncio" in code and "return_exceptions" in code  # asyncio 需 import + gather kwargs 限制
+    assert "time" in code and ("import glob" in code or "不要 `import" in code)  # 计时不可用 + 别 import 模块
+    assert "3 个可见工具" in code and "沙箱函数" in code  # 工具数口径：3 工具 / 21 函数
+    assert "速度关键" in code  # 并发约束：把多轮往返压成一轮
     # 公共尾部仍在：memory / 回复长度 / 工作区指令
     assert "index.md" in code and "500" in code
     assert "不要把 HTML 源码贴在消息里" in code

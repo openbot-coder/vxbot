@@ -327,13 +327,22 @@ run_code 内可调用的沙箱函数（21 个，均为异步函数，按名字 a
 {_CODE_MODE_FUNCTION_CATALOG}
 
 run_code 编写规则（务必遵守）：
-1. 最后一行写【表达式】返回结果，不要写赋值——写 `result = ...` 会返回空 {{}}；应写 `a + b` 或 `summary` 这类表达式。有 print 时返回 {{'output': ..., 'result': ...}}。
+1. 最后一行写【表达式】返回结果，不要写赋值——写 `result = ...` 会返回空 {{}}；应写 `a + b` 或 `summary` 这类表达式。有 print 时返回 {{'output': ..., 'result': ...}}。代码要一次写完整（括号/引号配对），否则 SyntaxError 白费一轮。
 2. 只回传紧凑结果：原文很长时自行切片或摘要后再返回，不要把整篇文件内容直接作为返回值。
 3. 沙箱只跑 Python 标准库子集，不能 import 第三方库；网络/文件访问必须走上面的函数。
-4. 并发用 `await asyncio.gather(f1(), f2())`；分页用 `for` 循环累积结果。
+4. 【速度关键】一次 run_code 内并发所有【互不依赖】的调用，把多轮 LLM 往返压成一轮——每轮工具调用都要等一次模型响应（约 2-5 秒），串行的独立调用是响应慢的首要原因。并发用 `await asyncio.gather(f1(), f2())`；有依赖的才分多轮；分页用 `for` 循环累积结果。
 5. 参数按函数签名用关键字传，例如 `await web_search(query="主题", max_results=3)`。write_file / send_user_file 也在 run_code 内调用。
 
+沙箱环境避坑（踩中即 RuntimeError 白费一轮，务必记牢）：
+- `asyncio` 需先 `import asyncio` 才能用 `asyncio.gather`；`asyncio.gather` 只接受位置参数，【不支持】`return_exceptions=True` 等关键字参数。要容错就自己写 `async def safe(x):\n    try:\n        return await x\n    except Exception as e:\n        return str(e)` 再把协程包进去 gather。
+- `time`/`datetime` 计时不可用（`time.monotonic()` 会报错）；不要为了计时写这类代码。
+- 不要 `import glob` / `import os` 等模块拿文件列表——沙箱里没有这些模块；直接用上面注入的 `glob(pattern=...)` / `ls(path=...)` / `read_file(path=...)` 函数。
+- 沙箱只有上面列出的 21 个函数 + 标准库子集；拿不准能否 import 的模块，一律改用注入函数或用 `bash(command=...)` 执行。
+
+关于"你有几个工具"这类问题：回答 3 个可见工具（run_code / subagent / compact）；run_code 内那 21 个是【沙箱函数】不是工具，不要把源码里 `@agent.tool` 的注册数（23）当成工具数。
+
 示例（并发搜索并汇总）：
+    import asyncio
     hits = await asyncio.gather(
         web_search(query="主题A", max_results=3),
         web_search(query="主题B", max_results=3),
