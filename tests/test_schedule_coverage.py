@@ -251,3 +251,96 @@ def test_cli_scheduled_prompt_callback(tmp_path):
         asyncio.run(scenario())
     finally:
         cli.run_agent = orig
+
+
+def test_steer_mode_injects_target_session(tmp_path):
+    """steer 模式：插件接受该 mode 并走 on_prompt；cli 回调按 job.target 选会话 scope。
+
+    steer = 后台任务把内容注入既有会话（创建任务时的聊天 scope），agent 带上下文
+    处理并回复、历史写回该会话；prompt = 每个任务独立 scheduler:<job.id> 会话。
+    """
+    bus = EventBus()
+    seen = []
+    plugin = SchedulerPlugin(bus, workdir=tmp_path, on_prompt=lambda p, j: seen.append(j.mode))
+    script = tmp_path / "job.py"
+    script.write_text("print('data')", encoding="utf-8")
+    job, err = plugin.create(
+        "once", "st", str(script), {"at": 1}, mode="steer", target="aib4Yx:single:u1"
+    )
+    assert err == "" and job is not None
+    asyncio.run(plugin.execute(job))
+    assert seen == ["steer"]  # steer 与 prompt 一样走 on_prompt（而非直接 outbound）
+
+    # cli 层：steer → scope=job.target；prompt → scope=scheduler:<job.id>
+    from vxbot.cli import build_plugins
+    import vxbot.agent.core as core_mod
+
+    cfg = make_cfg(tmp_path)
+    for k, v in {
+        "wecom_bot_id": "",
+        "wecom_secret": "",
+        "wecom_max_concurrency": 2,
+        "wecom_task_timeout": 0,
+    }.items():
+        if not hasattr(cfg, k):
+            setattr(cfg, k, v)
+    scopes = []
+
+    async def fake_run(prompt, cfg_, **kw):
+        scopes.append(kw.get("scope"))
+        return "ok"
+
+    orig = core_mod.run_agent
+    core_mod.run_agent = fake_run
+    try:
+        b2 = EventBus()
+        build_plugins(cfg, b2)
+        scheduler = b2._plugins["scheduler"]
+        sjob, _ = scheduler.create(
+            "once", "st2", str(script), {"at": 1}, mode="steer", target="aib4Yx:single:u1"
+        )
+        pjob, _ = scheduler.create(
+            "once", "pr", str(script), {"at": 1}, mode="prompt", target="wecom:u"
+        )
+        asyncio.run(scheduler.on_prompt("p1", sjob))
+        asyncio.run(scheduler.on_prompt("p2", pjob))
+    finally:
+        core_mod.run_agent = orig
+    assert scopes == ["aib4Yx:single:u1", f"scheduler:{pjob.id}"]
+
+
+def test_dispatcher_registered_before_wecom_sender(tmp_path):
+    """根因 A：dispatcher 必须先于 WeComPlugin 注册，否则 sender 静默失败、outbound 被丢弃。"""
+    from vxbot.cli import build_plugins
+
+    cfg = make_cfg(tmp_path)
+    cfg.wecom_bot_id = "aib4Yx"
+    cfg.wecom_secret = "secret"
+    cfg.plugins = []
+    for k, v in {
+        "wecom_reconnect_delay": 1,
+        "wecom_heartbeat": 5,
+        "wecom_ws_url": "",
+        "wecom_max_concurrency": 2,
+    }.items():
+        if not hasattr(cfg, k):
+            setattr(cfg, k, v)
+    bus = EventBus()
+    build_plugins(cfg, bus)
+    dispatcher = bus._plugins["outbound_dispatcher"]
+    # dispatcher 已注册 wecom sender（构造顺序修复 + start 兜底双保险）
+    assert "wecom" in dispatcher._channels
+    assert "wecom:chat" in dispatcher._channels
+
+
+def test_outbound_dropped_without_channel_logs_warning(tmp_path, caplog):
+    """outbound 无渠道时不再静默丢弃，而是打 warning 留痕。"""
+    import logging
+    from vxbot.bus import EventEnvelope
+    from vxbot.plugins.dispatcher import OutboundDispatcher
+
+    bus = EventBus()
+    dispatcher = OutboundDispatcher(bus)
+    with caplog.at_level(logging.WARNING, logger="vxbot.plugins.dispatcher"):
+        asyncio.run(dispatcher.handle(EventEnvelope(topic="outbound", payload="hi", target="wecom:u")))
+    assert "outbound 无可用渠道" in caplog.text

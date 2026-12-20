@@ -1,7 +1,9 @@
 """SchedulerPlugin：定时任务（once/interval/cron，cron 精确到秒）→ 运行 Python 脚本 → 按 mode 分派。
 
 - type + kwargs：once={"at":ts}、interval={"seconds":n}、cron={"expr":"秒 分 时 日 月 周"}；
-- mode=prompt：脚本 stdout 作为提示词交给 LLM；mode=notify：stdout 直接发给 target；
+- mode=prompt：脚本 stdout 作为提示词交给 LLM（独立 scheduler:<job.id> 会话）；
+- mode=steer：同 prompt 但把提示词注入 target 指定的既有会话（当前聊天 scope），agent 带上下文处理并回复；
+- mode=notify：stdout 直接发给 target（不经模型）；
 - on_error=silent/notify：脚本失败/超时是否推送错误摘要；
 - start_time/end_time 有效期窗口（None 不限）；id 由系统生成；name 唯一；remark 审计；
 - 任务持久化在 events.db 的 schedules 表（由 EventStore 提供），进程重启恢复；
@@ -11,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import subprocess
 import sys
@@ -23,8 +26,10 @@ from typing import Any
 from ..bus import BusPlugin, EventBus, EventEnvelope
 from ..util import redact_secrets
 
+logger = logging.getLogger(__name__)
+
 JOB_KINDS = ("once", "interval", "cron")
-MODES = ("prompt", "notify")
+MODES = ("prompt", "notify", "steer")
 ERROR_MODES = ("silent", "notify")
 CRON_FIELDS = 6  # 秒 分 时 日 月 周
 
@@ -42,6 +47,31 @@ def new_job_id() -> str:
     import uuid
 
     return uuid.uuid4().hex[:12]
+
+
+def resolve_target(bus: EventBus | None, target: str) -> str:
+    """把任务 target 翻译成出站可路由的渠道 target。
+
+    dispatcher 只认注册的渠道名/渠道前缀；而工具层创建任务时 target 往往是
+    会话 scope（如 "session:chatid" / "session:single:userid"），前缀不在
+    渠道表里会被静默丢弃。这里做归一：
+    - 空 → "wecom"（wecom sender 无地址时兜底发 admin）；
+    - 已是渠道名或「渠道:地址」→ 原样；
+    - 会话 scope → 取末段作为 wecom 地址（群 chatid 或 userid）。
+    """
+    if not target:
+        return "wecom"
+    dispatcher = getattr(bus, "_plugins", {}).get("outbound_dispatcher") if bus is not None else None
+    channels = getattr(dispatcher, "_channels", {}) or {}
+    if target in channels:
+        return target
+    prefix, _, address = target.partition(":")
+    if prefix in channels and address:
+        return target
+    last = target.rsplit(":", 1)[-1]
+    if last and last not in channels and last not in ("single", "chat"):
+        return f"wecom:{last}"
+    return "wecom"
 
 
 def _cron_field_matches(field: str, value: int, maximum: int) -> bool:
@@ -262,7 +292,40 @@ class SchedulerPlugin(BusPlugin):
     # -- 生命周期 --------------------------------------------------------
     async def start(self) -> None:
         if self._task is None:
+            self._restore()
             self._task = asyncio.create_task(self._loop())
+
+    def _restore(self) -> None:
+        """从持久层恢复任务；有效期已过（end_time）的丢弃并删除记录。
+
+        没有这一步，进程重启后 schedules 表里的任务永远不会被调度——
+        2026-12-16 生产事故：提醒任务重启后静默失效即由此导致。
+        """
+        if self.store is None or self.jobs:
+            return
+        now = time.time()
+        restored = dropped = 0
+        try:
+            records = self.store.load_jobs()
+        except Exception as exc:  # pragma: no cover - 恢复失败不影响新任务调度
+            logger.error(f"定时任务恢复失败：{type(exc).__name__}: {exc}")
+            return
+        for rec in records:
+            try:
+                job = ScheduleJob.from_dict(rec)
+            except Exception:  # pragma: no cover - 损坏记录跳过
+                continue
+            if job.end_time is not None and job.end_time <= now:
+                try:
+                    self.store.delete_job(job.id)
+                except Exception:  # pragma: no cover
+                    pass
+                dropped += 1
+                continue
+            self.jobs[job.id] = job
+            restored += 1
+        if restored or dropped:
+            logger.info(f"定时任务恢复：{restored} 条（过期丢弃 {dropped} 条）")
 
     async def stop(self) -> None:
         if self._task is not None:
@@ -280,9 +343,35 @@ class SchedulerPlugin(BusPlugin):
             for job in list(self.jobs.values()):
                 if not job.enabled or not self._due(job, now_ts):
                     continue
-                await self.execute(job)
+                error = ""
+                try:
+                    await self.execute(job)
+                except Exception as exc:  # noqa: BLE001 - 单任务异常绝不能杀死调度循环
+                    error = f"{type(exc).__name__}: {exc}"
+                    logger.error(f"定时任务执行异常（{job.id}/{job.name}）：{error}", exc_info=True)
+                    if job.on_error == "notify":
+                        try:
+                            await self.bus.publish(
+                                EventEnvelope(
+                                    topic="outbound",
+                                    payload=f"[定时任务失败] {job.name}（{job.remark or job.id}）：{error}"[: self.output_limit],
+                                    source="scheduler",
+                                    target=resolve_target(self.bus, job.target),
+                                    correlation_id=job.id,
+                                )
+                            )
+                        except Exception:  # pragma: no cover - 报警失败只能吞掉
+                            pass
                 job.last_run = now_ts
                 job.run_count += 1
+                if self.store is not None:
+                    try:
+                        if job.kind == "once":
+                            self.store.delete_job(job.id)
+                        else:
+                            self.store.save_job(job.to_dict())
+                    except Exception:  # pragma: no cover - 持久化失败不影响调度
+                        pass
                 if job.kind == "once":
                     self.jobs.pop(job.id, None)
 
@@ -326,7 +415,7 @@ class SchedulerPlugin(BusPlugin):
         out = redact_secrets(stdout).strip()
         used_llm = False
         if out:
-            if job.mode == "prompt":
+            if job.mode in ("prompt", "steer"):
                 used_llm = True
                 prompt = (
                     f"[定时任务触发] 任务名：{job.name}\n任务备注：{job.remark or '（无）'}\n"
@@ -353,7 +442,7 @@ class SchedulerPlugin(BusPlugin):
                         topic="outbound",
                         payload=out[: self.output_limit],
                         source="scheduler",
-                        target=job.target,
+                        target=resolve_target(self.bus, job.target),
                         scope=job.target,
                         correlation_id=job.id,
                     )
@@ -367,7 +456,7 @@ class SchedulerPlugin(BusPlugin):
                     topic="outbound",
                     payload=summary,
                     source="scheduler",
-                    target=job.target,
+                    target=resolve_target(self.bus, job.target),
                     scope=job.target,
                     correlation_id=job.id,
                 )

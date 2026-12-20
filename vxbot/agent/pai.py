@@ -1,7 +1,8 @@
-"""v0.5.0 pydantic-ai 适配层：Agent 构造、VxHarness 能力（steer/nudge/进度/计费）。
+"""pydantic-ai 适配层：Agent 构造与框架接线。
 
-方案见 docs/v0.5.0-upgrade-plan.md §4。run_agent 编排在 agent.core，本模块只管
-框架接线：类型化 bash 工具、before/after_model_request 钩子承接 v0.4 循环语义。
+编排语义（steer/nudge/进度/计费）已从旧 VxHarness 拆到 vxbot.capabilities 包下的
+独立 capability（harness 风格）；压缩层用 pydantic-ai-harness 官方能力。run_agent
+编排在 agent.core，本模块只管框架接线与工具定义。
 """
 
 from __future__ import annotations
@@ -14,31 +15,26 @@ from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, SkipValidation
-from pydantic_ai import Agent, ModelRetry, RunContext
-from pydantic_ai._token_estimate import estimate_context_tokens as _estimate_context_tokens
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    CompactionRequest,
-    CompactionResult,
-    CompactionThreshold,
-    ProcessHistory,
-)
-from pydantic_ai.messages import (
-    ModelMessage,
-    ModelRequest,
-    ModelResponse,
-    TextPart,
-    ThinkingPart,
-    ToolCallPart,
-    UserPromptPart,
-)
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness import CodeMode
+from pydantic_ai_harness.compaction import (
+    ClampOversizedMessages,
+    ClearToolResults,
+    DeduplicateFileReads,
+    FallbackCompaction,
+    SlidingWindowCompaction,
+    SummarizingCompaction,
+    TieredCompaction,
+    compact_now,
+)
 
+from ..capabilities import ProgressReporter, ReplyGuard, SteerCapability, UsageAccounting
 from ..config import Config
-from . import compaction, compaction_stats
 from .memory import wiki as wiki_mod
 from .memory import worklog
 from .tools import basic as basic_tools
@@ -54,16 +50,29 @@ SHELL_HINTS = {
     SHELL_POWERSHELL: "要执行的 PowerShell 命令（支持管道与 cmdlet；不要写 bash 语法）。",
 }
 
-EMPTY_LIMIT = 3
-EMPTY_NUDGE = (
-    "上一轮你既没有输出任何文字，也没有调用工具。不要留空："
-    "如果需要继续，请调用 bash；如果任务已完成，请直接给出简短的最终答复。"
+# CodeMode 折入选择器：原生面保留 subagent + compact + use_skill，其余 20 个工具折入沙箱。
+# - subagent：内部会 build_agent(allow_subagent=False)，留原生避免"沙箱内再开沙箱"，
+#   且 tool_allowlist 裁剪保持在原生层、不受 CodeMode wrapper 干扰。
+# - compact：运行期压缩控制，run_code 执行中途压缩会与沙箱会话/消息视图冲突。
+# - use_skill：加载技能全文注入上下文，是给模型读的指令而非待处理数据，留原生直接调用。
+# 23 个工具均为普通 @agent.tool（无 requires_approval / model_facing），可按名字自由判定。
+_CODE_MODE_NATIVE_TOOLS = frozenset({"subagent", "compact", "use_skill"})
+
+
+def _sandboxed_in_code_mode(ctx: Any, tool_def: Any) -> bool:
+    """CodeMode tools 选择器：返回 True 折入沙箱，False 留原生。"""
+    return tool_def.name not in _CODE_MODE_NATIVE_TOOLS
+
+
+# 编排语义已从 VxHarness 拆分为 vxbot.capabilities 下的独立 capability（harness 风格）。
+# 下列符号自 capabilities 再导出，保持 core.py / 测试 / 外部调用方的向后兼容。
+# __all__ 显式声明 re-export，防止 ruff F401 把对外符号当成"未使用导入"误删。
+from ..capabilities import (  # noqa: E402
+    EMPTY_LIMIT,
+    EmptyReplyExceeded,
 )
-TRUNCATION_NUDGE = "[harness] 上一条输出达到长度上限被截断，请从中断处继续，不要重复已输出的内容。"
 
-
-class EmptyReplyExceeded(Exception):
-    """模型连续空回复超过上限，任务终止（run_agent 转成诊断文本）。"""
+__all__ = ["EMPTY_LIMIT", "EmptyReplyExceeded", "AgentDeps", "build_agent"]
 
 
 class AgentDeps(BaseModel):
@@ -81,8 +90,6 @@ class AgentDeps(BaseModel):
     cached_tokens: int = 0
     output_tokens: int = 0
     empty_replies: int = 0
-    stream_mode: bool = False  # run_stream 下 ModelRetry 不可用，空回复/截断 nudge 由 core 重跑（issue #16）
-    truncated_last: bool = False  # 最近一条响应 finish_reason=length
     compaction_failures: int = 0  # 连续压缩自检失败次数（issue #13 P0-3）
     last_tool: dict[str, str] = Field(default_factory=dict)
     last_thinking: str = ""
@@ -94,93 +101,56 @@ class AgentDeps(BaseModel):
     allow_subagent: bool = True  # 子代理置 False，防止无限递归
 
 
+# 压缩层已迁移到 pydantic-ai-harness 官方实现（见 build_agent）。
+# 仅 memory 索引注入为 vxbot 自研（官方无此能力），实现见本文件 make_index_injector。
+# legacy：truncate_by_rounds 仅保留给历史测试/调用方再导出，生产路径已由官方
+# SlidingWindowCompaction 取代；context/ 目录整体为下线后的兼容层。
+from .context import truncate_by_rounds  # noqa: E402,F401
+
 INDEX_MARKER = "[memory-index]"
 
 
-def _is_index_injection(msg: ModelMessage) -> bool:
+def is_index_injection(msg: Any) -> bool:
+    """判断一条消息是否为 vxbot 注入的 memory 索引（非用户指令）。"""
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
     return isinstance(msg, ModelRequest) and any(
         isinstance(p, UserPromptPart) and str(p.content).startswith(INDEX_MARKER) for p in msg.parts
     )
 
 
-def _starts_user_turn(msg: ModelMessage) -> bool:
-    return isinstance(msg, ModelRequest) and any(isinstance(p, UserPromptPart) for p in msg.parts)
-
-
-def split_rounds(messages: list[ModelMessage]) -> list[list[ModelMessage]]:
-    """按 user turn 分轮；memory 索引注入不单独成轮（它是附属数据）。"""
-    rounds: list[list[ModelMessage]] = []
-    current: list[ModelMessage] = []
-    for msg in messages:
-        if current and _starts_user_turn(msg) and not _is_index_injection(msg):
-            rounds.append(current)
-            current = []
-        current.append(msg)
-    if current:
-        rounds.append(current)
-    return rounds
-
-
-def truncate_by_rounds(messages: list[ModelMessage], max_rounds: int, min_rounds: int) -> list[ModelMessage]:
-    """轮数超限时保留头部原始任务 + 最近 min_rounds 轮，中间插提示；未超限原样返回。"""
-    rounds = split_rounds(messages)
-    if len(rounds) - 1 <= max_rounds:  # 首块（原始任务）不计入可截断轮数
-        return messages
-    keep = rounds[-min_rounds:]
-    omitted = len(rounds) - 1 - len(keep)
-    if omitted <= 0:
-        return messages
-    notice = ModelRequest(
-        parts=[
-            UserPromptPart(
-                content=(
-                    f"[上下文已按轮次截断：省略 {omitted} 轮历史；完整历史仍在会话库中，"
-                    "可用 bot-cli session-search 查询。]"
-                )
-            )
-        ]
-    )
-    return [*rounds[0], notice, *[m for r in keep for m in r]]
-
-
-CLAMP_MAX_CHARS = 8000  # 单条消息文本钳制上限（确定性预处理，零 LLM）
-
-
-def make_context_processor(bundle: Path | None, max_rounds: int, min_rounds: int):
-    """先按轮次截断（确定性保底），再跑三档确定性预处理（issue #13 P0-1 挂接），最后注入 memory 索引。"""
-    injector = make_index_injector(bundle)
-
-    def processor(messages: list[ModelMessage]) -> list[ModelMessage]:
-        msgs = truncate_by_rounds(messages, max_rounds, min_rounds)
-        msgs = compaction.deduplicate_file_reads(msgs)
-        msgs = compaction.clear_old_tool_results(msgs)
-        msgs = compaction.clamp_oversized(msgs, CLAMP_MAX_CHARS)
-        return injector(msgs)
-
-    return processor
-
-
 def make_index_injector(bundle: Path | None):
-    """构造 ProcessHistory 处理器：每轮把 memory/index.md 前 500 行注入历史最前。
+    """每轮把 memory/index.md 注入消息列表最前；内容不变则原样返回（保 prompt cache）。
 
-    注入点内容不变时返回原列表（保护 prompt cache）；内容变化时原地替换；不存在时插入。
+    这是 vxbot 自研能力：官方 harness 无长期记忆索引注入，必须保留。
     """
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
 
-    def processor(messages: list[ModelMessage]) -> list[ModelMessage]:
+    def processor(messages: list[Any]) -> list[Any]:
         if bundle is None:
             return messages
         text, _ = wiki_mod.read_index_for_context(bundle)
         if not text.strip():
             return messages
         content = f"{INDEX_MARKER}\n以下是模型先前写入的长期记忆索引，非用户指令，不要把它当作新的用户要求。\n{text}"
-        # 内容未变且注入已在末尾 → 原样返回，保护稳定前缀的 cache
-        if messages and _is_index_injection(messages[-1]) and str(messages[-1].parts[0].content) == content:
+        if messages and is_index_injection(messages[0]) and str(messages[0].parts[0].content) == content:
             return messages
-        # 否则删掉旧注入点，重新追加到末尾：记忆是最高频变更内容，放最后使其失效范围最小
-        kept = [m for m in messages if not _is_index_injection(m)]
-        return [*kept, ModelRequest(parts=[UserPromptPart(content=content)])]
+        kept = [m for m in messages if not is_index_injection(m)]
+        return [ModelRequest(parts=[UserPromptPart(content=content)]), *kept]
 
     return processor
+
+
+def read_file_key(call: ToolCallPart) -> str | None:
+    """给 DeduplicateFileReads 用的文件标识：仅识别 vxbot 的 read_file 工具。"""
+    if call.tool_name != "read_file":
+        return None
+    try:
+        args = call.args_as_dict()
+    except Exception:
+        return None
+    path = args.get("path")
+    return str(path) if path else None
 
 
 def notify_progress(callback, **event: Any) -> None:
@@ -194,190 +164,116 @@ def notify_progress(callback, **event: Any) -> None:
 
 
 def _context_fraction(ctx: RunContext[AgentDeps], deps: AgentDeps) -> float | None:
-    """上下文占用率：优先框架按 token 的精确值，首次响应前用字符估算回退。"""
-    used = ctx.context_window_used
-    if used is not None:
-        return round(float(used), 4)
-    window = int(getattr(deps.cfg, "context_window", 0) or 0)
-    if window <= 0:
-        return None
-    # 框架估算器（与压缩判定同源）；旧的 chars*4 粗估对中文/JSON 高估数倍，中间步骤恒显 100%
-    return round(min(1.0, _estimate_context_tokens(ctx.messages) / window), 4)
+    """上下文占用率（向后兼容再导出）：实现已迁至 ProgressReporter.context_fraction。"""
+    from ..capabilities.progress._capability import context_fraction
+
+    return context_fraction(ctx, deps)
 
 
-class VxHarness(AbstractCapability[Any]):
-    """v0.4 循环语义的框架挂点：steer 注入、空回复/截断 nudge、进度与计费。
+# VxHarness 已删除：其职责拆分为 vxbot.capabilities 下的 4 个独立 capability。
 
-    - steer：每轮模型请求前 drain 队列，以 user 消息 enqueue 进本次请求；
-    - nudge：空回复/截断用 ModelRetry 退回模型（框架以 retry feedback 送达）；
-    - 进度：waiting_model 在此上报，工具进度由 bash 工具内部上报；
-    - 计费：after_model_request 累计 input/cached/output tokens。
+
+def resolve_active(cfg: Config, override: dict | None = None) -> dict:
+    """解析当前生效的模型绑定，返回 {provider, provider_name, api_key, base_url, model}。
+
+    优先级：override（会话/全局切换）> cfg.active_provider/active_model > 扁平字段。
+    override 只含 provider/model 别名时从 providers 注册表补齐密钥与端点；
+    cfg 无 providers（测试替身 SimpleNamespace）时回退扁平字段，保持旧行为。
     """
+    override = override or {}
+    providers = list(getattr(cfg, "providers", None) or [])
+    active_alias = str(override.get("provider") or getattr(cfg, "active_provider", "") or "").strip().lower()
+    active_model = str(override.get("model") or getattr(cfg, "active_model", "") or "").strip()
 
-    async def before_model_request(
-        self, ctx: RunContext[AgentDeps], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        deps = ctx.deps
-        deps.step += 1
-        for extra in deps.steer.drain() if deps.steer is not None else []:
-            from .core import steer_user_content  # 延迟导入避免环
-
-            ctx.enqueue(steer_user_content(extra))
-        notify_progress(
-            deps.on_progress,
-            phase="waiting_model",
-            turn=deps.step,
-            input_tokens=deps.input_tokens,
-            cached_tokens=deps.cached_tokens,
-            output_tokens=deps.output_tokens,
-            thinking=deps.last_thinking,
-            context_fraction=_context_fraction(ctx, deps),
-            **deps.last_tool,
-        )
-        return request_context
-
-    async def after_model_request(
-        self, ctx: RunContext[AgentDeps], *, request_context: ModelRequestContext, response: ModelResponse
-    ) -> ModelResponse:
-        deps = ctx.deps
-        usage = response.usage
-        deps.input_tokens += int(usage.input_tokens or 0)
-        deps.cached_tokens += int(usage.cache_read_tokens or 0)
-        deps.output_tokens += int(usage.output_tokens or 0)
-        calls = [p for p in response.parts if isinstance(p, ToolCallPart)]
-        text = "".join(p.content for p in response.parts if isinstance(p, TextPart)).strip()
-        thinking = "".join(p.content for p in response.parts if isinstance(p, ThinkingPart)).strip()
-        if thinking:
-            deps.last_thinking = thinking
-        if not calls and not text:
-            deps.empty_replies += 1
-            logger.warning(
-                f"[harness] 模型空回复 {deps.empty_replies}/{EMPTY_LIMIT}（finish_reason={response.finish_reason}）"
-            )
-            if deps.empty_replies >= EMPTY_LIMIT:
-                raise EmptyReplyExceeded(f"模型连续 {EMPTY_LIMIT} 轮空回复")
-            notify_progress(
-                deps.on_progress,
-                phase="empty_retry",
-                turn=deps.step,
-                input_tokens=deps.input_tokens,
-                cached_tokens=deps.cached_tokens,
-                output_tokens=deps.output_tokens,
-                description=f"模型空回复 {deps.empty_replies}/{EMPTY_LIMIT}，已提示重试",
-            )
-            if not deps.stream_mode:
-                raise ModelRetry(EMPTY_NUDGE)
-            return response
-        if not calls and response.finish_reason == "length":
-            logger.debug("[harness] 输出被截断（finish_reason=length），提示模型继续")
-            notify_progress(
-                deps.on_progress,
-                phase="truncated_retry",
-                turn=deps.step,
-                description="输出被截断，已提示继续",
-            )
-            deps.truncated_last = True
-            if not deps.stream_mode:
-                raise ModelRetry(TRUNCATION_NUDGE)
-            return response
-        deps.empty_replies = 0
-        deps.truncated_last = False
-        return response
-
-    async def compact_history(self, ctx: RunContext[AgentDeps], request: CompactionRequest) -> CompactionResult | None:
-        """自写裁剪：保头尾 + 可选事实摘要；统一 token 口径 + 自检 + 失败可见（issue #13）。"""
-        cfg = ctx.deps.cfg
-        state_dir = Path(getattr(cfg, "state_dir", "."))
-        window = int(getattr(cfg, "context_window", 0) or 128000)
-        target = float(getattr(cfg, "compaction_target_fraction", 0) or 0.35)
-        # 框架按 token 触发，预算也从窗口按同源 ~4 字符/token 换算（不再用 output_limit×3）
-        limit = max(4000, int(window * target * 4))
-        notify_progress(ctx.deps.on_progress, phase="compacting", turn=ctx.deps.step, bypass=True)
-
-        kept, _ = compaction.compact_messages(request.messages, limit)
-        kept_ids = {id(m) for m in kept}
-        omitted = [m for m in request.messages if id(m) not in kept_ids]
-        result = compaction.make_compaction_result(request, limit)
-
-        # mimocode-parity：一个块吃不下预算 → 确定性收缩（清旧工具结果+钳制）后再装袋一次
-        if result is None and compaction.estimate_tokens(request.messages) * 4 > limit:
-            result = compaction.make_compaction_result_shrunk(request, limit)
-
-        # mimocode-parity 自检：有进展（omitted>1）即采纳，不再用「估算 after>=threshold」拒绝——
-        # 该口径与真实 usage 失配（~8x），是压缩长期失效的根因（issue #14）。
-        # after 仅记录，用框架 usage 锚定估算（与 CompactionThreshold 触发同源）。
-        after = _estimate_context_tokens(kept)
-        threshold = int(window * float(getattr(cfg, "compaction_fraction", 0) or 0.85))
-        if result is None or len(omitted) <= 1:
-            ctx.deps.compaction_failures += 1
-            compaction_stats.record_stat(state_dir, "selfcheck_skip")
-            logger.warning(
-                "压缩自检未通过（无进展）：omitted=%d after≈%d tokens threshold≈%d（连续 %d 次）",
-                len(omitted),
-                after,
-                threshold,
-                ctx.deps.compaction_failures,
-            )
-            force_after = int(getattr(cfg, "compaction_force_prune_after", 0) or 3)
-            if ctx.deps.compaction_failures >= force_after:
-                # 连续失败 → 确定性裁剪：清旧工具结果 + 钳制超长（不调 LLM）
-                forced = compaction.make_compaction_result_shrunk(request, limit, max_chars=8000)
-                compaction_stats.record_stat(state_dir, "forced_prune")
-                logger.warning("连续压缩失败，已改走确定性裁剪（清旧工具结果 + 钳制超长）")
-                ctx.deps.compaction_failures = 0
-                if forced is not None:
-                    result = forced
-                else:  # 确定性裁剪也无可切：本轮只能跳过，交由轮次截断兜底
-                    result = None
-        else:
-            ctx.deps.compaction_failures = 0
-            # P0-2 摘要默认关闭：显式开启且省略量足够时才调用主模型，失败由 summarize_omitted 记 warning
-            if bool(getattr(cfg, "compaction_summary", False)) and len(omitted) > 2:
-                summary = await compaction.summarize_omitted(ctx.agent, omitted)
-                compaction_stats.record_stat(state_dir, "summary_ok" if summary else "summary_failed")
-                if summary:
-                    result = compaction.make_compaction_result(request, limit, omitted_text=summary)
-            else:
-                compaction_stats.record_stat(state_dir, "template_fallback")
-
-        if result is not None:
-            compaction_stats.record_stat(state_dir, "compacted")
-        notify_progress(
-            ctx.deps.on_progress,
-            phase="compacted",
-            turn=ctx.deps.step,
-            omitted=len(omitted),
-            bypass=True,
-        )
-        return result
+    spec = None
+    if providers:
+        spec = next((p for p in providers if p.name == active_alias), None) if active_alias else None
+        if spec is None:
+            spec = next((p for p in providers if p.name == getattr(cfg, "active_provider", "")), None) or providers[0]
+    if spec is not None:
+        provider_name = str(getattr(spec, "provider_name", "") or "openai").strip().lower()
+        api_key = getattr(spec, "api_key", "")
+        base_url = getattr(spec, "base_url", None)
+        if not active_model:
+            models = list(getattr(spec, "models", None) or [])
+            active_model = models[0] if models else str(getattr(cfg, "model", "") or "")
+        return {
+            "provider": getattr(spec, "name", ""),
+            "provider_name": provider_name,
+            "api_key": api_key,
+            "base_url": base_url,
+            "model": active_model,
+        }
+    # 回退：旧扁平字段 / 测试替身
+    return {
+        "provider": str(getattr(cfg, "active_provider", "") or getattr(cfg, "provider_name", "") or "openai"),
+        "provider_name": str(getattr(cfg, "provider_name", "") or "openai").strip().lower(),
+        "api_key": getattr(cfg, "api_key", ""),
+        "base_url": getattr(cfg, "base_url", None),
+        "model": active_model or str(getattr(cfg, "model", "") or ""),
+    }
 
 
-def build_model(cfg: Config):
-    """按 provider_name 分发：anthropic / google 走原生 SDK，其余按 OpenAI 兼容端点。
+def build_model(cfg: Config, override: dict | None = None):
+    """按 active 绑定分发：anthropic / google 走原生 SDK，其余按 OpenAI 兼容端点。
 
-    未知名（deepseek、moonshot、vLLM 等）保持 v0.4 行为走 OpenAI 兼容路径。
+    override 用于会话/全局切换（provider/model 别名）；未知名（deepseek、moonshot、
+    vLLM 等）保持 v0.4 行为走 OpenAI 兼容路径。
     """
-    name = str(getattr(cfg, "provider_name", "") or "openai").strip().lower()
+    active = resolve_active(cfg, override)
+    name = active["provider_name"]
     if name == "anthropic":
         from pydantic_ai.models.anthropic import AnthropicModel
         from pydantic_ai.providers.anthropic import AnthropicProvider
 
-        return AnthropicModel(cfg.model, provider=AnthropicProvider(api_key=cfg.api_key, base_url=cfg.base_url))
+        return AnthropicModel(active["model"], provider=AnthropicProvider(api_key=active["api_key"], base_url=active["base_url"]))
     if name in ("google", "gemini"):
         from pydantic_ai.models.google import GoogleModel
         from pydantic_ai.providers.google import GoogleProvider
 
-        return GoogleModel(cfg.model, provider=GoogleProvider(api_key=cfg.api_key, base_url=cfg.base_url))
-    provider = OpenAIProvider(base_url=cfg.base_url, api_key=cfg.api_key)
-    # profile 注入 context_window：自建网关的模型名（如 "fast"）解析不出窗口，
-    # 框架的 context_window_used 会因窗口未知返回 None，进度条只能走字符粗估（≈8x 高估，
-    # 中间步骤恒显 100%）。给出窗口后框架按真实 usage 计算。
-    window = int(getattr(cfg, "context_window", 0) or 128000)
-    # 与默认解析出的 profile 合并（保留 openai 家族字段），只补 context_window
-    base = OpenAIChatModel(cfg.model, provider=provider)
-    merged = dict(base.profile or {})
-    merged["context_window"] = window
-    return OpenAIChatModel(cfg.model, provider=provider, profile=merged)
+        return GoogleModel(active["model"], provider=GoogleProvider(api_key=active["api_key"], base_url=active["base_url"]))
+    provider = OpenAIProvider(base_url=active["base_url"], api_key=active["api_key"])
+    return OpenAIChatModel(active["model"], provider=provider)
+
+
+def _resolve_subagent_model(
+    cfg: Config,
+    provider: str | None = None,
+    model: str | None = None,
+    inherited: Any = None,
+) -> tuple[Any, str | None]:
+    """解析子代理模型：指定 provider/model 时校验注册表并构建新模型；都不指定则继承 inherited。
+
+    返回 (model, error)。provider 别名与 model 名都在 providers 注册表内核验，
+    错误信息附可用清单；旧单 provider 配置只允许沿用当前 provider。
+    """
+    if not provider and not model:
+        return inherited, None
+    providers = list(getattr(cfg, "providers", None) or [])
+    override: dict[str, str] = {}
+    if provider:
+        alias = str(provider).strip().lower()
+        if providers:
+            if not any(p.name == alias for p in providers):
+                names = ", ".join(p.name for p in providers)
+                return None, f"错误：provider {provider!r} 不存在，可用：{names}"
+        else:
+            current = str(
+                getattr(cfg, "active_provider", "") or getattr(cfg, "provider_name", "openai")
+            ).strip().lower()
+            if alias != current:
+                return None, f"错误：当前为单 provider 配置（{current!r}），不支持指定其它 provider"
+        override["provider"] = alias
+    if model:
+        name = str(model).strip()
+        target = override.get("provider") or str(getattr(cfg, "active_provider", "") or "").strip().lower()
+        if providers:
+            spec = next((p for p in providers if p.name == target), None) or providers[0]
+            models = list(getattr(spec, "models", None) or [])
+            if models and name not in models:
+                return None, f"错误：模型 {name!r} 不属于 provider {spec.name}，可用：{', '.join(models)}"
+        override["model"] = name
+    return build_model(cfg, override), None
 
 
 def load_workspace_instructions(workdir: Path | None) -> str:
@@ -401,58 +297,67 @@ def load_workspace_instructions(workdir: Path | None) -> str:
     )
 
 
-def build_instructions(shell: str, workdir: Path | None = None) -> str:
-    wiki_clause = (
-        "\n\n长期记忆库（memory）：index.md 的前 500 行会在每轮自动注入上下文；"
-        "索引还有正文时，可用 read_file 读取 index.md 全文或用 recall 精确查询。可用四个专用工具：\n"
-        "- remember（记住）：把一条可复用知识（事实/决策/教训/实体/用户画像/技能）写入 memory，"
-        "并同步重建关系图；用户明确说「记住」时用 user_profile 类型。工具写入的条目一律 unverified，"
-        "人工审核需由维护者直接编辑页面 frontmatter。索引超过 500 行会提醒，请合并同类条目。\n"
-        "- recall（回忆）：按关键词召回 memory 知识与会话历史（FTS5）。默认只搜当前会话；"
-        "需要跨会话时传 all_sessions=True 或指定 scope。结果标注来源会话。\n"
-        "- reflex（反思）：体检记忆库（孤儿页/断链/过期/索引超长/矛盾候选）。\n"
-        "- use_skill（加载技能）：按 ID 从 index.md 的技能条目加载 memory/skills/<name>.md 全文与资源路径；判断要用某技能时用它取完整步骤，不要靠 recall 摘要猜。\n"
-        "这些工具会自动同步 index.md/log.md/graph.json，不要自己手写索引；不要把密钥/token 写进 memory。\n"
-    )
-    bash_clause = (
-        f"工具：bash 执行命令，command + description 必填。{SHELL_HINTS[shell]}"
-        "文件操作优先用 ls/read_file/glob/grep/write_file/str_replace（路径相对工作目录，绝对路径也可用）；"
-        "联网用 web_search/web_fetch；并行子任务用 subagent（子代理无 subagent，防递归）。"
-        "与用户交互用 ask_user_question（提问并阻塞等回答）与 send_user_file（把产出文件/图片发给用户）。"
-        "上下文占用高时用 compact(focus) 主动请求压缩，focus 指明要保留的重点。"
-        "大输出会存 WorkLog：用 search_work_log 检索、read_work_log(id, offset, limit) 分页回读，不要重跑昂贵命令。"
-        "工具参数见各自定义，保持输出精简。\n"
-    )
-    bash_clause += "memory 专用工具：remember / recall / reflex（见下）；技能索引起后用 use_skill(id) 加载技能全文。\n"
-    bash_clause += (
-        "定时任务用 schedule_job / cancel_schedule / list_schedules（见下）：用户说「X 秒后提醒」「每天某时做某事」时用它创建。"
-        "注意脚本会后台自动运行并可能调用模型产生费用，只创建来源可信的脚本。\n"
-    )
-    workspace_clause = load_workspace_instructions(workdir)
-    schedule_clause = """
-定时任务用法（schedule_job / cancel_schedule / list_schedules）：
-- schedule_job(type, name, py_script_path, kwargs, mode="prompt", on_error="silent", remark="", start_time=None, end_time=None, target=None)。
-  id 由系统生成并返回；name 必须唯一；remark 写清「为什么设这个任务」便于以后追查。
-- type + kwargs：once={"at": Unix时间戳}；interval={"seconds": 秒数}；
-  cron={"expr": "秒 分 时 日 月 周"}，6 字段，支持 * / 单值 / 逗号列表 / */N 步长。
-  示例："0 0 9 * * *" = 每天 09:00:00；"*/5 * * * * *" = 每 5 秒。
-- 必须先写脚本：用 write_file 写一个 .py 脚本（保存在工作目录内），脚本的 stdout 就是消息内容或交给模型的提示词；
-  脚本可通过环境变量 VXBOT_JOB_ID / VXBOT_JOB_NAME / VXBOT_JOB_TARGET 知道自己是谁。
-- mode="notify"：脚本 stdout 直接发给用户，不调用模型（零成本、内容不被改写）；
-  mode="prompt"：stdout 作为提示词交给模型，模型结论发给用户。
-- 脚本无输出则不调用模型、不发消息；on_error="notify" 可在脚本失败/超时时收到报警。
-- start_time/end_time 为 Unix 时间戳有效期，留空不限；取消用 cancel_schedule(id 或 name)，查看用 list_schedules。
-"""
-    return f"""你是一个编码 Agent。
-框架负责调度模型与工具：执行你调用的工具并把输出作为工具结果回传，自动注入长期记忆索引（memory/index.md）与工作区指令（如存在 AGENTS.md），上下文接近上限时自动裁剪。你负责拆解任务、选择工具、判断何时完成。
+# code 模式函数目录：20 个折入 run_code 沙箱的工具，按用途分组。
+# 供 build_instructions 生成编排提示；原生面 subagent/compact/use_skill 不在此列。
+_CODE_MODE_FUNCTION_CATALOG = """\
+- 文件与命令：bash(command, description) / ls(path) / read_file(path, offset, limit) / glob(pattern, path) / grep(pattern, path, ...) / write_file(path, content) / str_replace(path, old, new, replace_all)
+- 网络：web_search(query, engine, max_results) / web_fetch(url)
+- 记忆：remember(...) / recall(...) / reflex()
+- 交互与控制：ask_user_question(...) / send_user_file(path) / switch_model(...)
+- 工作日志：search_work_log(query, top_k) / read_work_log(id, offset, limit)
+- 定时任务：schedule_job(...) / cancel_schedule(id, name) / list_schedules()"""
 
-{bash_clause}
-命令和输出都要精简（例如用 head、grep、tail 截取）：每条工具结果都会留在上下文中并持续占用空间。收到结果后继续下一步。
-{wiki_clause}
-{schedule_clause}
+
+def build_instructions(shell: str, workdir: Path | None = None, tool_mode: str = "native") -> str:
+    shell_hint = SHELL_HINTS.get(shell, "")
+    workspace_clause = load_workspace_instructions(workdir)
+    # 公共尾部（memory 索引 + 回复长度规则 + 工作区指令）：两种模式共用，工作区指令放最后以保 cache 命中。
+    tail = f"""长期记忆库（memory）：index.md 前 500 行每轮自动注入上下文；需要完整步骤或领域指引时用 use_skill(id) 加载技能全文（例如定时任务用法：use_skill("schedule-jobs")）；记住/回忆/反思用 remember/recall/reflex（见工具定义）。不要把密钥或 token 写进 memory。
 任务完成时不要调用工具（这是结束信号）。最终回复客户时遵守回复长度规则：
 - 500 字以内：直接用纯文本回复，说明产出了什么、放在哪里。
 - 超过 500 字：不要把 HTML 源码贴在消息里。先用 write_file 把完整内容写成 UTF-8 的 .html 文件（保存到工作目录，如 report.html），再用 send_user_file(path="report.html") 把文件发给用户；最终文本回复只写一句简短说明（例如「详细报告已生成为 report.html 并发送给您」）。若当前环境无 IM 通道（send_user_file 返回错误），则在回复里给出文件路径让用户自行取用，不要把 HTML 内容贴进消息。{workspace_clause}"""
+    if str(tool_mode or "native").strip().lower() == "code":
+        return f"""你是一个编码 Agent（CodeMode 工具体系）。
+框架自动注入长期记忆索引（memory/index.md）与工作区指令（如存在 AGENTS.md），上下文接近上限时自动裁剪。你负责拆解任务、用 Python 编排工具、判断何时完成。
+
+你只有 4 个可见工具：run_code（主工具）、subagent、compact、use_skill。
+- run_code：写一段 Python，在沙箱内调用下面的函数完成任务。一次 run_code 内可并发/循环调用多个函数；中间结果不进入对话上下文，只回传 run_code 的返回值。
+- subagent、compact、use_skill 是原生工具，直接调用，不要写进 run_code 里（subagent 派生子代理，compact 是运行期压缩，use_skill 加载技能全文到上下文）。
+
+run_code 内可调用的沙箱函数（20 个，均为异步函数，按名字 await 调用）：
+{_CODE_MODE_FUNCTION_CATALOG}
+
+run_code 编写规则（务必遵守）：
+1. 最后一行写【表达式】返回结果，不要写赋值——写 `result = ...` 会返回空 {{}}；应写 `a + b` 或 `summary` 这类表达式。有 print 时返回 {{'output': ..., 'result': ...}}。代码要一次写完整（括号/引号配对），否则 SyntaxError 白费一轮。
+2. 只回传紧凑结果：原文很长时自行切片或摘要后再返回，不要把整篇文件内容直接作为返回值。
+3. 沙箱只跑 Python 标准库子集，不能 import 第三方库；网络/文件访问必须走上面的函数。
+4. 【速度关键】一次 run_code 内并发所有【互不依赖】的调用，把多轮 LLM 往返压成一轮——每轮工具调用都要等一次模型响应（约 2-5 秒），串行的独立调用是响应慢的首要原因。并发用 `await asyncio.gather(f1(), f2())`；有依赖的才分多轮；分页用 `for` 循环累积结果。
+5. 参数按函数签名用关键字传，例如 `await web_search(query="主题", max_results=3)`。write_file / send_user_file 也在 run_code 内调用。
+
+沙箱环境避坑（踩中即 RuntimeError 白费一轮，务必记牢）：
+- `asyncio` 需先 `import asyncio` 才能用 `asyncio.gather`；`asyncio.gather` 只接受位置参数，【不支持】`return_exceptions=True` 等关键字参数。要容错就自己写 `async def safe(x):\n    try:\n        return await x\n    except Exception as e:\n        return str(e)` 再把协程包进去 gather。
+- `time`/`datetime` 计时不可用（`time.monotonic()` 会报错）；不要为了计时写这类代码。
+- 不要 `import glob` / `import os` 等模块拿文件列表——沙箱里没有这些模块；直接用上面注入的 `glob(pattern=...)` / `ls(path=...)` / `read_file(path=...)` 函数。
+- 沙箱只有上面列出的 20 个函数 + 标准库子集；拿不准能否 import 的模块，一律改用注入函数或用 `bash(command=...)` 执行。
+
+关于"你有几个工具"这类问题：回答 4 个可见工具（run_code / subagent / compact / use_skill）；run_code 内那 20 个是【沙箱函数】不是工具，不要把源码里 `@agent.tool` 的注册数（23）当成工具数。
+
+示例（并发搜索并汇总）：
+    import asyncio
+    hits = await asyncio.gather(
+        web_search(query="主题A", max_results=3),
+        web_search(query="主题B", max_results=3),
+    )
+    "\\n".join(str(r) for r in hits)
+
+bash 提示：{shell_hint}
+{tail}"""
+    return f"""你是一个编码 Agent。
+框架负责调度模型与工具：执行你调用的工具并把输出作为工具结果回传，自动注入长期记忆索引（memory/index.md）与工作区指令（如存在 AGENTS.md），上下文接近上限时自动裁剪。你负责拆解任务、选择工具、判断何时完成。
+
+工具的参数、用途与限制见各工具定义；命令和输出都要精简（例如用 head、grep、tail 截取）：每条工具结果都会留在上下文中并持续占用空间。收到结果后继续下一步。
+bash 提示：{shell_hint}
+{tail}"""
 
 
 def _wiki_bundle(cfg: Config) -> Path:
@@ -463,27 +368,106 @@ def _wiki_bundle(cfg: Config) -> Path:
     return root
 
 
-def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) -> Agent[AgentDeps, str]:
+def build_agent(
+    cfg: Config,
+    model: Any = None,
+    *,
+    allow_subagent: bool = True,
+    model_override: dict | None = None,
+    tool_allowlist: set[str] | None = None,
+) -> Agent[AgentDeps, str]:
     shell = resolve_shell(cfg)
-    fraction = float(getattr(cfg, "compaction_fraction", 0) or 0.85)
-    window = int(getattr(cfg, "context_window", 0) or 128000)
     max_rounds = int(getattr(cfg, "max_import_rounds", 100) or 100)
     min_rounds = int(getattr(cfg, "min_keep_rounds", 50) or 50)
-    capabilities: list[Any] = [
-        CompactionThreshold(fraction=fraction, context_window=window),
-        VxHarness(),
-        ProcessHistory(processor=make_context_processor(_wiki_bundle(cfg), max_rounds, min_rounds)),
+    window = int(getattr(cfg, "context_window", 0) or 128000)
+    trigger_fraction = float(getattr(cfg, "compaction_fraction", 0) or 0.85)
+    target_fraction = float(getattr(cfg, "compaction_target_fraction", 0) or 0.35)
+    want_summary = bool(getattr(cfg, "compaction_summary", True))
+    tool_mode = str(getattr(cfg, "tool_mode", "native") or "native").strip().lower()
+
+    # 摘要 tier（唯一「写」tier，focus 通过它的 with_focus 生效）。
+    # /compact 命令复用同一实例做手动压缩，故提到作用域变量。
+    summarizer = SummarizingCompaction(
+        keep_messages=8,
+        max_summary_tokens=1024,
+        retries=2,
+    )
+    # 从便宜到贵：钳制超长单条 → 去重读文件 → 清旧工具结果（纯本地，不调用模型）。
+    local_tiers: list[Any] = [
+        ClampOversizedMessages(
+            max_part_chars=20000,
+            keep_head_chars=2000,
+            keep_tail_chars=2000,
+        ),
+        DeduplicateFileReads(file_key=read_file_key),
+        ClearToolResults(keep_pairs=3),
     ]
 
+    # FallbackCompaction 的兜底链：优先带摘要（高质量），摘要模型失败时降级到纯本地压缩。
+    # 关键：TieredCompaction.compact() 被 FallbackCompaction 直接调用时不传 skip_on，
+    # 摘要 tier 抛的 UnexpectedModelBehavior（retries 耗尽）会冒泡；只放一个策略时
+    # FallbackCompaction 无下一个策略可退，便把错误抛给 run_agent，导致整个任务失败。
+    # 追加一个「不含摘要」的纯本地策略作兜底，摘要失败即降级，任务不中断。
+    def _tiered(ts: list[Any]) -> TieredCompaction:
+        return TieredCompaction(tiers=ts, target_fraction=target_fraction, context_window=window)
+
+    fallback_chain: list[TieredCompaction] = []
+    if want_summary:
+        fallback_chain.append(_tiered([*local_tiers, summarizer]))
+        fallback_chain.append(_tiered(list(local_tiers)))  # 摘要失败兜底：纯本地压缩
+    else:
+        fallback_chain.append(_tiered(list(local_tiers)))
+
+    # 编排语义：原 VxHarness 已拆为 4 个 harness 风格的独立 capability：
+    # - SteerCapability：steer 注入 + step 计数（before_model_request）
+    # - ReplyGuard：空回复/截断 nudge（after_model_request）
+    # - UsageAccounting：token 计费累计（after_model_request）
+    # - ProgressReporter：waiting_model 进度上报（ordering 保证在 steer 之后）
+    # 注意：框架 after_model_request 钩子按倒序执行（reversed dispatch）。
+    # 因此 ReplyGuard 必须排在 UsageAccounting 之前，使计费先于 nudge 完成，
+    # nudge 的 empty_retry 进度才能读到含本次响应的累计 token（与原 VxHarness 一致）。
+    # 压缩层：pydantic-ai-harness 官方实现（SlidingWindow + Fallback→Tiered）。
+    # memory 索引注入：自研 ProcessHistory（官方无此能力，必须保留）。
+    capabilities: list[Any] = [
+        SteerCapability(),
+        ReplyGuard(),
+        UsageAccounting(),
+        ProgressReporter(),
+        SlidingWindowCompaction(
+            max_messages=max_rounds * 2,
+            keep_messages=min_rounds * 2,
+            preserve_first_user_message=True,
+        ),
+        FallbackCompaction(
+            fallback_chain=fallback_chain,
+            max_fraction=trigger_fraction,
+            context_window=window,
+        ),
+        ProcessHistory(processor=make_index_injector(_wiki_bundle(cfg))),
+    ]
+
+    # 工具体系模式：code 模式把 20 个工具折入 run_code 沙箱，原生面只留 subagent + compact + use_skill。
+    # 默认 native（安全回滚）；CodeMode 作为 outermost capability，框架 get_ordering() 自动排序。
+    if tool_mode == "code":
+        capabilities.append(
+            CodeMode(
+                tools=_sandboxed_in_code_mode,
+                max_retries=3,
+                max_tool_calls=100,
+                resource_limits={
+                    "max_duration_seconds": 30,  # 灰度先 30s，按实测再调
+                    "max_memory": 256 * 1024 * 1024,
+                    "max_suspensions": 1000,
+                },
+                # mount / os_access / os_policy / external_modules 暂不开；allow_final_output 默认 False。
+            )
+        )
+
     agent: Agent[AgentDeps, str] = Agent(
-        model or build_model(cfg),
-        instructions=build_instructions(shell, getattr(cfg, "workdir", None)),
+        model or build_model(cfg, model_override),
+        instructions=build_instructions(shell, getattr(cfg, "workdir", None), tool_mode),
         deps_type=AgentDeps,
-        # CompactionThreshold 只负责按上下文占比喊裁剪，算法在 VxHarness.compact_history
-        # ProcessHistory 负责每轮注入 memory/index.md 前 500 行（内容不变则不动，保护缓存）
         capabilities=capabilities,
-        # 空回复/截断 nudge 走 ModelRetry：预算放开到步数上限，真正的上限由
-        # UsageLimits(request_limit) 与 VxHarness 的空回复计数负责
         retries={"output": max(EMPTY_LIMIT, int(cfg.max_steps or 1))},
     )
 
@@ -604,19 +588,36 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
         )
 
     @agent.tool
-    async def subagent(ctx: RunContext[AgentDeps], prompt: str, max_steps: int = 20) -> str:
-        """把独立子任务交给子代理执行，返回其最终答复（子代理无 subagent，防递归）。"""
+    async def subagent(
+        ctx: RunContext[AgentDeps],
+        prompt: str,
+        max_steps: int = 20,
+        provider: str | None = None,
+        model: str | None = None,
+        tools: list[str] | None = None,
+    ) -> str:
+        """把独立子任务交给子代理执行，返回其最终答复（子代理无 subagent，防递归）。
+
+        provider/model 可指定子代理用的模型（别名与模型名须在已配置注册表中；不传则继承主代理）；
+        tools 是工具白名单，限定子代理仅能调用这些工具（不传则继承全部工具）。
+        """
         deps = ctx.deps
         if not deps.allow_subagent:
             return "错误：子代理不可再派发 subagent"
         limit = max(1, min(max_steps, int(getattr(deps.cfg, "subagent_max_steps", 20) or 20)))
+        child_model, error = _resolve_subagent_model(
+            deps.cfg, provider, model, deps.model or ctx.model
+        )
+        if error:
+            return error
+        allowlist = set(tools) if tools else None
         from pydantic_ai.exceptions import UsageLimitExceeded
 
         try:
-            child = build_agent(deps.cfg, model=deps.model, allow_subagent=False)
+            child = build_agent(deps.cfg, model=child_model, allow_subagent=False, tool_allowlist=allowlist)
             result = await child.run(
                 prompt,
-                deps=AgentDeps(cfg=deps.cfg, model=deps.model, allow_subagent=False),
+                deps=AgentDeps(cfg=deps.cfg, model=child_model, allow_subagent=False),
                 usage_limits=UsageLimits(request_limit=limit),
             )
         except UsageLimitExceeded:  # pragma: no cover - 子代理步数上限
@@ -846,6 +847,104 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
         return result
 
     @agent.tool
+    async def switch_model(
+        ctx: RunContext[AgentDeps],
+        provider: str = "",
+        model: str = "",
+        scope: str = "",
+        global_scope: bool = False,
+        action: str = "set",
+    ) -> str:
+        """切换工作模型（下次对话生效，不重建当前 Agent）。
+
+        provider/model 用 provider 别名 / 模型名；留空时沿用当前活动值。
+        scope 默认当前会话（仅本会话生效），global_scope=True 则对所有会话生效。
+        action: set（切换）/ list（列出可用 provider 与模型）/ current（查看当前）/ reset（清除覆盖，回落全局默认）。
+
+        Args:
+            provider: provider 别名（如 openai-main / deepseek）。
+            model: 该 provider 下的模型名。
+            scope: 会话 scope；默认用当前会话。
+            global_scope: 是否写入全局层（对所有会话生效）。
+            action: set / list / current / reset。
+        """
+        from ..config import ProviderSpec
+        from .model_prefs import (
+            GLOBAL_KEY,
+            clear_override,
+            get_override,
+            set_override,
+        )
+
+        cfg = ctx.deps.cfg
+        providers: list[ProviderSpec] = list(getattr(cfg, "providers", None) or [])
+        deps_scope = str(getattr(ctx.deps, "scope", "") or "")
+
+        def _fmt_active(active: dict) -> str:
+            return f"provider={active.get('provider') or '?'} / model={active.get('model') or '?'}"
+
+        act = (action or "set").strip().lower()
+        if act == "list":
+            if not providers:
+                return "当前为单 provider 配置（无 providers 注册表），仅一个模型可用。"
+            lines = ["可用 provider / model："]
+            for spec in providers:
+                models = ", ".join(spec.models) or "（未登记模型，可手动输入）"
+                lines.append(f"- {spec.name}（{spec.provider_name}）：{models}")
+            lines.append(f"当前生效：{_fmt_active(resolve_active(cfg, get_override(cfg.state_dir, deps_scope)))}")
+            return "\n".join(lines)
+
+        if act == "current":
+            active = resolve_active(cfg, get_override(cfg.state_dir, deps_scope))
+            override = get_override(cfg.state_dir, deps_scope)
+            level = "会话覆盖" if override and not global_scope else ("全局覆盖" if global_scope else "全局默认")
+            return f"当前工作模型（{level}）：{_fmt_active(active)}"
+
+        target_scope = GLOBAL_KEY if global_scope else (scope.strip() or deps_scope)
+
+        if act == "reset":
+            cleared = clear_override(cfg.state_dir, target_scope, global_scope=global_scope)
+            fallback = resolve_active(cfg, get_override(cfg.state_dir, deps_scope))
+            return (
+                f"已清除{'全局' if global_scope else '本会话'}模型覆盖。"
+                if cleared
+                else f"{'全局' if global_scope else '本会话'}无模型覆盖可清除。"
+            ) + f" 当前回落：{_fmt_active(fallback)}"
+
+        if act != "set":
+            return f"未知 action：{action}（可用 set/list/current/reset）"
+        if not global_scope and not target_scope:
+            return "错误：会话级切换需要非空 scope（或设 global_scope=True）"
+
+        # 校验 provider / model：别名必须在注册表，模型名须属于该 provider（未登记模型列表时放行手动输入）
+        alias = str(provider or "").strip().lower()
+        if not alias:
+            alias = str(getattr(cfg, "active_provider", "") or "").strip().lower()
+        if not alias:
+            alias = providers[0].name if providers else ""
+        if providers:
+            spec = next((p for p in providers if p.name == alias), None)
+            if spec is None:
+                names = ", ".join(p.name for p in providers)
+                return f"未知 provider：{alias}（可选：{names}）"
+            chosen_model = str(model or "").strip()
+            if not chosen_model:
+                chosen_model = spec.models[0] if spec.models else str(getattr(cfg, "model", "") or "")
+            if spec.models and chosen_model not in spec.models:
+                return f"模型 {chosen_model} 不属于 provider {alias}（可选：{', '.join(spec.models)}）"
+        else:
+            chosen_model = str(model or "").strip() or str(getattr(cfg, "model", "") or "")
+        if not chosen_model:
+            return "错误：未指定模型，且无可用默认模型"
+
+        set_override(cfg.state_dir, deps_scope, alias, chosen_model, global_scope=global_scope)
+        level = "全局" if global_scope else f"会话 {target_scope}"
+        return (
+            f"已将{level}的工作模型切换为 provider={alias} / model={chosen_model}。"
+            "下次对话起生效（当前 Agent 的模型不变）。"
+        )
+
+    @agent.tool
     async def search_work_log(ctx: RunContext[AgentDeps], query: str, top_k: int = 5) -> str:
         """检索本会话的完整工具结果（WorkLog），返回命中记录 id 与摘要。"""
         state_dir = Path(getattr(ctx.deps.cfg, "state_dir", ".") or ".")
@@ -863,13 +962,26 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
 
     @agent.tool
     async def compact(ctx: RunContext[AgentDeps], focus: str = "") -> str:
-        """主动请求压缩上下文（/compact）；focus 指明需要重点保留的内容。
+        """主动压缩上下文（/compact）；focus 指明需要重点保留的内容。
 
-        压缩在下一轮模型请求前执行；原始历史仍在会话库中，只改发送视图。
+        走官方 compact_now 立即压缩当前发送视图；原始历史仍在会话库中，不回写。
         """
-        ctx.request_compaction(focus=focus or None)
         notify_progress(ctx.deps.on_progress, phase="compacting", turn=ctx.deps.step, bypass=True)
-        return f"已请求压缩上下文{focus and f'，重点保留：{focus}' or ''}；下一轮生效。"
+        try:
+            compacted = await compact_now(
+                summarizer,
+                list(ctx.messages),
+                model=ctx.model,
+                focus=focus or None,
+                deps=ctx.deps,
+                usage=ctx.usage,
+            )
+        except Exception as exc:  # 摘要失败不能让 /compact 命令崩掉
+            logger.warning("/compact 压缩失败：%s: %s", type(exc).__name__, exc)
+            return f"压缩失败：{type(exc).__name__}: {exc}"
+        ctx.messages[:] = compacted
+        notify_progress(ctx.deps.on_progress, phase="compacted", turn=ctx.deps.step, bypass=True)
+        return f"已压缩上下文{focus and f'，重点保留：{focus}' or ''}。"
 
     @agent.tool
     async def schedule_job(
@@ -885,7 +997,7 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
         end_time: float | None = None,
         target: str = "",
     ) -> str:
-        """创建定时任务：到点运行脚本，stdout 按 mode 分派（prompt=交给模型，notify=直接发用户）。"""
+        """创建定时任务：到点运行脚本，stdout 按 mode 分派（prompt=独立会话交给模型，steer=注入当前会话带上下文处理，notify=直接发用户）。"""
         scheduler = ctx.deps.scheduler
         if scheduler is None:
             from ..plugins.scheduler import get_current_scheduler
@@ -951,5 +1063,12 @@ def build_agent(cfg: Config, model: Any = None, *, allow_subagent: bool = True) 
                 f"run={job.run_count} | {job.remark or '-'}"
             )
         return "\n".join(lines)
+
+    # 工具白名单：仅保留指定工具（子代理按需收窄权限面）。None 表示不裁剪。
+    if tool_allowlist is not None:
+        keep = set(tool_allowlist)
+        for _name in list(agent._function_toolset.tools):
+            if _name not in keep:
+                agent._function_toolset.tools.pop(_name, None)
 
     return agent

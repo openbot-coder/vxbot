@@ -27,11 +27,17 @@ vxbot/
 │   ├── task_runner.py      #   TaskRunnerPlugin（core）：订阅 im.message 驱动 run_agent
 │   ├── dispatcher.py       #   OutboundDispatcher：按 target 路由出站
 │   └── scheduler.py        #   SchedulerPlugin：定时任务（once/interval/cron）
+├── capabilities/           # harness 风格能力（AbstractCapability 子类，挂进 pydantic-ai 钩子）
+│   ├── steer/              #   before_model_request：steer 补充并入
+│   ├── progress/           #   before_model_request：阶段进度上报（含 answer_delta 流式）
+│   ├── reply_guard/        #   after_model_request：空回复/截断 retry
+│   └── usage/              #   after_model_request：token 计费累计
 └── agent/                  # agent 运行时（loop 本体在 pydantic-ai，此处为接线与编排）
-    ├── core.py             #   run_agent 编排：会话恢复/落盘、steer、页脚
-    ├── pai.py              #   pydantic-ai 适配：Agent 构造、VxHarness、工具注册
+    ├── core.py             #   run_agent 编排：会话恢复/落盘、steer、流式答案、页脚
+    ├── pai.py              #   pydantic-ai 适配：Agent 构造、capabilities 挂载、工具注册
     ├── runner.py           #   TaskRunner：同会话 steer 并入、不同会话并行
-    ├── compaction.py       #   上下文裁剪算法
+    ├── model_prefs.py      #   工作模型覆盖：全局/会话 scope 的原子读写
+    ├── context/            #   上下文构造：blocks/budget/compact/pipeline/transforms/triggers
     ├── tools/              #   Agent 能力工具
     │   ├── basic.py        #     ls/read_file/glob/grep/write_file/str_replace
     │   ├── shell.py        #     bash/cmd/powershell
@@ -136,7 +142,7 @@ uv run vxbot init
 
 | 命令 | 说明 |
 | --- | --- |
-| `vxbot init [--workspace DIR] [--config PATH] [--force]` | 交互式初始化：绑定提供商与模型、**可选**绑定企业微信（扫码+管理员验证）、选择事件后端（inprocess/nats）、添加渠道插件（Telegram/Email/Webhook）、写配置文件；`--force` 重新绑定所有段并覆盖已有配置，`--config` 指定配置文件（默认 `<workspace>/config.json`）。企微可跳过，改由其它渠道驱动服务 |
+| `vxbot init [--workspace DIR] [--config PATH] [--force]` | 交互式初始化：进入**主菜单**分项配置——① Provider（多提供商/多模型：增删 provider、为其登记模型、设置工作 provider 与工作模型、旧单 provider 迁移）② Channel（企业微信扫码+管理员验证 / 渠道插件 Telegram·Email·Webhook / 事件后端 inprocess·nats）③ Workspace（Agent 通用设置：max_steps·context_window·压缩阈值·wiki·web 等）④ 查看当前配置（脱敏）⑤ 完成退出。每项配置后立即写入 config.json，可反复进入调整；`--force` 让子项默认走重新绑定，`--config` 指定配置文件（默认 `<workspace>/config.json`）。企微可跳过，改由其它渠道驱动服务 |
 | `vxbot [--workspace DIR] [--config PATH] [--log-level LEVEL]` | 常驻服务；`config.json` 优先，缺失时回落环境变量；日志级别 `DEBUG`/`INFO`/`WARNING`/`ERROR`（默认 `INFO`） |
 | `vxbot [--workspace DIR] --once "任务"` | 一次性执行任务 |
 | `vxbot serve` | 常驻服务的兼容别名（0.3.0 起可省略，等价于不带子命令的 `vxbot`） |
@@ -161,12 +167,24 @@ uv run vxbot init
 
 ```json
 {
-  "provider": {
-    "provider_name": "openai",
-    "base_url": "https://api.openai.com/v1",
-    "api_key": "sk-...",
-    "model": "gpt-4o-mini"
-  },
+  "providers": [
+    {
+      "name": "main",
+      "provider_name": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "sk-...",
+      "models": ["gpt-4o", "gpt-4o-mini"]
+    },
+    {
+      "name": "deepseek",
+      "provider_name": "deepseek",
+      "base_url": "https://api.deepseek.com",
+      "api_key": "sk-...",
+      "models": ["deepseek-chat", "deepseek-reasoner"]
+    }
+  ],
+  "active_provider": "main",
+  "active_model": "gpt-4o-mini",
   "wecom": {
     "bot_id": "wwxxxxxxxxxxxxxxxx",
     "secret": "xxxxxxxxxxxxxxxx",
@@ -180,6 +198,7 @@ uv run vxbot init
     "output_limit": 8000,
     "temperature": 0,
     "shell": "auto",
+    "tool_mode": "native",
     "state_dir": "/app/.vxbot",
     "wiki_stale_days": 90,
     "wiki_min_trust": "unverified",
@@ -194,9 +213,15 @@ uv run vxbot init
 }
 ```
 
-`provider` 与 `wecom`（`bot_id` / `secret`）为必填，缺失时服务拒绝启动并提示先 `vxbot init`；`agent` 段可选，缺省回落到对应环境变量 / 默认值。`wecom` 段还支持 `ws_url`、`heartbeat`、`reconnect_delay`、`max_concurrency`、`task_timeout`（单任务最长秒数，0 = 不限）。
+**多 provider / 多 model**：`providers` 是提供商注册表，每项含唯一 `name` 别名、`provider_name`（SDK 类型）、`base_url`、`api_key` 与该端点下的 `models` 列表；`active_provider` / `active_model` 指向当前工作模型（填别名与模型名）。旧的单 `provider` 段仍兼容——构造时会自动转成一条 `name=provider_name` 的注册表条目，新格式优先。运行期工作模型切换见下方「工作模型切换」。
 
-`provider.provider_name` 选择模型提供商：`anthropic` / `google`（`gemini`）走对应原生 SDK（`model` 填各自模型名，如 `claude-sonnet-4-5` / `gemini-2.5-pro`）；`openai` 及任何其他名字（`deepseek`、`moonshot`、`vllm`…）按 OpenAI 兼容端点处理（`base_url` 指向兼容接口）。缺省为 `openai`。`agent.compaction_fraction`（或 `AGENT_COMPACTION_FRACTION`）控制上下文裁剪触发阈值（占模型上下文窗比例，缺省 `0.85`）；`agent.context_window`（或 `AGENT_CONTEXT_WINDOW`）是裁剪阈值参照的上下文窗大小（tokens，缺省 `128000`）——自定义模型名（如 `fast`）没有内置 profile 时必靠它，否则不会触发裁剪。
+`providers`（或旧 `provider`）与 `wecom`（`bot_id` / `secret`）为必填，缺失时服务拒绝启动并提示先 `vxbot init`；`agent` 段可选，缺省回落到对应环境变量 / 默认值。`wecom` 段还支持 `ws_url`、`heartbeat`、`reconnect_delay`、`max_concurrency`、`task_timeout`（单任务最长秒数，0 = 不限）。
+
+`provider_name` 选择模型提供商：`anthropic` / `google`（`gemini`）走对应原生 SDK（`models` 填各自模型名，如 `claude-sonnet-4-5` / `gemini-2.5-pro`）；`openai` 及任何其他名字（`deepseek`、`moonshot`、`vllm`…）按 OpenAI 兼容端点处理（`base_url` 指向兼容接口）。缺省为 `openai`。`agent.compaction_fraction`（或 `AGENT_COMPACTION_FRACTION`）控制上下文裁剪触发阈值（占模型上下文窗比例，缺省 `0.85`）；`agent.context_window`（或 `AGENT_CONTEXT_WINDOW`）是裁剪阈值参照的上下文窗大小（tokens，缺省 `128000`）——自定义模型名（如 `fast`）没有内置 profile 时必靠它，否则不会触发裁剪。
+
+**工具体系模式（`agent.tool_mode` / `AGENT_TOOL_MODE`）**：`native`（默认）把全部 23 个工具直接暴露给模型；`code` 收敛为 `run_code` + `subagent` + `compact` + `use_skill` 四个可见工具——其余 20 个工具由模型在 `run_code` 里写 Python 编排调用（基于 `pydantic-ai-harness` 的 `CodeMode` + Monty 沙箱，一次往返可并发/循环调用多个工具、中间结果不进上下文）。`subagent` / `compact` / `use_skill` 保持原生（避免沙箱内再开沙箱、压缩与沙箱会话冲突；`use_skill` 加载技能全文是给模型读的指令，直接调用而非在沙箱内处理）。默认 `native` 是安全回滚档；切 `code` 前须确保依赖含 `[codemode]` extra（否则 `import CodeMode` 直接失败）。`code` 模式具体编排规则见「内置工具集」一节。
+
+**工作模型切换**：Agent 内置 `switch_model` 工具（`action=set/list/current/reset`）。默认按会话 scope 切换（写入 `<state_dir>/model_prefs.json` 的 `scopes`，仅本会话生效），`global_scope=True` 写入 `global` 层对所有会话生效；两者都不改 `config.json`，优先级为 `scopes[scope] > global > config.json active_*`。切换在**下次对话**生效（当前 Agent 模型不变）。`vxbot init` 的 Provider 菜单支持增删 provider / 模型与设置工作 provider、工作模型（配置管理，不改写运行期覆盖）。环境变量模式可用 `AGENT_PROVIDERS`（JSON 数组）+ `AGENT_ACTIVE_PROVIDER` / `AGENT_ACTIVE_MODEL` 达到同样效果。
 
 `allow_from` 控制谁可以命令机器人：留空（缺省）表示**拒绝所有人**，必须显式配置；`*` 表示所有人，其余为逗号分隔的 userid 白名单，白名单外的用户收到「没有使用权限」回复。`admin_userid` 仅记录 init 验证通过的管理员。
 
@@ -211,6 +236,9 @@ uv run vxbot init
 | `OPENAI_MODEL` | 模型名 | `gpt-4o-mini` |
 | `OPENAI_TEMPERATURE` | 采样温度 | `0` |
 | `AGENT_PROVIDER` | 模型提供商：`anthropic` / `google`（原生 SDK），其余按 OpenAI 兼容端点 | `openai` |
+| `AGENT_PROVIDERS` | 多 provider 注册表（JSON 数组，每项 name/provider_name/base_url/api_key/models）；设置后 `OPENAI_API_KEY` 不再强制 | 无 |
+| `AGENT_ACTIVE_PROVIDER` | 活动 provider 别名（指向 `AGENT_PROVIDERS[].name`） | 首个 |
+| `AGENT_ACTIVE_MODEL` | 活动模型名（属于活动 provider 的 `models`） | 首个 |
 | `AGENT_COMPACTION_FRACTION` | 上下文裁剪触发阈值（占上下文窗比例，`config.json` 的 `agent.compaction_fraction` 优先） | `0.85` |
 | `AGENT_CONTEXT_WINDOW` | 裁剪阈值参照的上下文窗 tokens（`config.json` 的 `agent.context_window` 优先） | `128000` |
 | `MAX_IMPORT_ROUNDS` | 历史轮数超过此值时触发轮次截断 | `100` |
@@ -218,6 +246,7 @@ uv run vxbot init
 | `AGENT_LOG_LEVEL` | 日志级别 `DEBUG`/`INFO`/`WARNING`/`ERROR`（`config.json` 的 `agent.log_level` / `--log-level` 优先） | `INFO` |
 | `AGENT_MAX_STEPS` | Agent 最大轮数（每轮可含多个工具调用） | `1000` |
 | `AGENT_SHELL` | 命令执行 shell：`bash` / `cmd` / `powershell` / `auto` | `auto` |
+| `AGENT_TOOL_MODE` | 工具体系：`native`（全部工具原生暴露）/ `code`（收敛为 run_code+subagent+compact+use_skill，其余折入沙箱）；`config.json` 的 `agent.tool_mode` 优先 | `native` |
 | `BASH_TIMEOUT` | 单条命令超时（秒） | `60` |
 | `AGENT_OUTPUT_LIMIT` | 单次工具结果截断字符数 | `8000` |
 | `BASH_WORKDIR` | 命令执行工作目录 | 进程当前目录 |
@@ -273,7 +302,7 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 | `str_replace(path, old, new, replace_all)` | 精确字符串替换；多处命中须显式 `replace_all=True` |
 | `web_search(query, engine, max_results)` | 联网搜索，基于 primp；默认 `bing`（cn.bing.com），失败回落 DuckDuckGo；`engine="duckduckgo"` 可只用后者 |
 | `web_fetch(url)` | primp 抓 URL 并转 Markdown；SSRF 防护（拒环回/私网/元数据）、下载字节与内容长度上限 |
-| `subagent(prompt, max_steps)` | 派发独立子任务给子代理，返回其最终答复；子代理不再注册 `subagent`，防止递归 |
+| `subagent(prompt, max_steps, provider, model, tools)` | 派发独立子任务给子代理，返回其最终答复。`provider`/`model` 可指定子代理用的模型（别名与模型名须在 `providers` 注册表中，不传则继承主代理当前模型）；`tools` 是工具白名单（如 `["read_file","grep"]`，不传则继承全部工具）。`max_steps` 受 `subagent_max_steps` 封顶；子代理不可再派发 `subagent`，防止递归 |
 | `ask_user_question(question, options, timeout)` | 向用户提问并**阻塞等待回答**：问题作为独立消息发出（可带编号选项），返回用户回复文本；超时返回超时说明（默认 300 秒，钳制 5~3600）。仅企微常驻服务可用，`--once` 返回错误文本 |
 | `send_user_file(path, kind, filename)` | 把工作目录里的文件作为 file/image 消息**主动发给当前用户**（临时素材三步分片上传，上限 20MB）；图片后缀自动按 image，可用 `kind` 强制指定。仅企微常驻服务可用 |
 | `recall(question, top_k, scope, all_sessions)` | 回忆：召回 memory 知识与会话历史（FTS5）。默认只搜当前 scope；`all_sessions=True` 或显式 `scope` 可跨会话，结果标注「本会话/其它会话」 |
@@ -281,10 +310,18 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 | `search_work_log(query, top_k)` / `read_work_log(id, offset, limit)` | 检索/分页回读本会话的完整工具结果（WorkLog，已脱敏），避免重跑昂贵命令；大输出截断时结果会附 WorkLog id |
 | `schedule_job(type, name, py_script_path, kwargs, mode, on_error, remark, start_time, end_time, target)` | 创建定时任务：到点运行 Python 脚本，stdout 按 mode 分派。id 系统生成；name 唯一；type=once/interval/cron，kwargs 见下节。返回 id 供取消 |
 | `cancel_schedule(id, name)` / `list_schedules()` | 取消定时任务（id 或 name 二选一）/ 列出全部定时任务 |
+| `switch_model(provider, model, scope, global_scope, action)` | 切换工作模型（下次对话生效）：`action=set/list/current/reset`。默认按会话 scope 写入 model_prefs.json 的 `scopes`；`global_scope=True` 写 `global` 层对所有会话生效；均不改 config.json |
 
-**定时任务 kwargs**：`once={"at": Unix时间戳}`；`interval={"seconds": 秒数}`；`cron={"expr": "秒 分 时 日 月 周"}`（6 字段，支持 `*` / 单值 / 逗号列表 / `*/N`，如 `0 0 9 * * *` = 每天 09:00:00，`*/5 * * * * *` = 每 5 秒）。`mode="notify"` 时脚本 stdout 直接发给用户（零 LLM 成本）；`mode="prompt"` 时 stdout 作为提示词交给模型。`on_error="notify"` 可在脚本失败时收到报警。`start_time`/`end_time` 为 Unix 时间戳有效期，留空不限。
+**CodeMode 工具体系（`agent.tool_mode="code"`）**：默认 `native` 模式下上表工具全部直接暴露给模型。`code` 模式改用 `pydantic-ai-harness` 的 `CodeMode`（Monty 沙箱），模型可见工具收敛为四个：
 
-文件路径相对工作目录解析（与 `bash` 一致），绝对路径照常可用；所有工具结果均按 `agent.output_limit` 截断，并在 tool result、`outputs` 落盘与企微最终回复三处统一脱敏。联网工具支持代理与超时等配置（见下表）。长任务进度显示 `context: N%` 占用率，压缩开始/完成有可见提示（绕过 5 秒节流）。
+- `run_code(code)`：主工具，模型写一段 Python 在沙箱内编排调用下列 20 个工具函数，一次往返可 `asyncio.gather` 并发 / `for` 循环分页，中间结果不进上下文，只回传 `run_code` 返回值。`bash / ls / read_file / glob / grep / write_file / str_replace / web_search / web_fetch / remember / recall / reflex / ask_user_question / send_user_file / switch_model / search_work_log / read_work_log / schedule_job / cancel_schedule / list_schedules` 均折入沙箱（函数本体零改动，进度/WorkLog/计费钩子照常触发）。
+- `subagent`、`compact`、`use_skill`：保持原生——前两者避免"沙箱内再开沙箱"与运行期压缩冲突；`use_skill` 加载技能全文注入上下文，是给模型读的指令，直接调用而非在沙箱内处理。
+
+编写规则（写入 code 模式 system prompt）：最后一行写**表达式**返回结果（写 `result = ...` 赋值会返回空 `{}`）；长输出自行切片/摘要后再返回；沙箱只跑 Python 标准库子集、不能 import 第三方库，网络/文件必须走上述函数。资源限制：单次 `run_code` 最多 100 次嵌套调用、最长 30 秒、256MiB 内存；`max_retries=3`。灰度期建议单会话验证回复质量后再开大范围；切回 `native` 只需把 `tool_mode` 改回，无需改工具代码。
+
+**定时任务 kwargs**：`once={"at": Unix时间戳}`；`interval={"seconds": 秒数}`；`cron={"expr": "秒 分 时 日 月 周"}`（6 字段，支持 `*` / 单值 / 逗号列表 / `*/N`，如 `0 0 9 * * *` = 每天 09:00:00，`*/5 * * * * *` = 每 5 秒）。`mode="notify"` 时脚本 stdout 直接发给用户（零 LLM 成本）；`mode="prompt"` 时 stdout 作为提示词交给模型（独立 `scheduler:<job.id>` 会话）；`mode="steer"` 时把 stdout 作为提示词注入 `target` 指定的**既有会话**（就是创建任务时的聊天 scope），agent 带着该会话上下文处理、历史写回同一会话，适合"到点在当前对话里提醒/跟进"这类需要上下文的后台任务。`on_error="notify"` 可在脚本失败时收到报警。`start_time`/`end_time` 为 Unix 时间戳有效期，留空不限。
+
+文件路径相对工作目录解析（与 `bash` 一致），绝对路径照常可用；所有工具结果均按 `agent.output_limit` 截断，并在 tool result、`outputs` 落盘与企微最终回复三处统一脱敏。联网工具支持代理与超时等配置（见下表）。长任务进度显示 `context: N%` 占用率，压缩开始/完成有可见提示（绕过 5 秒节流）；模型答案文本走独立的 `answer_delta` 流式通道，按 0.4s 微批刷气泡（见企微长连接接入一节）。
 
 **长回复规则**：500 字以内直接用纯文本回复；超过 500 字时 Agent 会先用 `write_file` 写成 UTF-8 的 `.html` 文件，再用 `send_user_file` 把文件发给用户，最终消息只带一句简短说明——**不会把 HTML 源码贴在聊天里**。无 IM 通道（`--once`）时在回复中给出文件路径。
 
@@ -297,7 +334,7 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 - **events.db**：`<state_dir>/events.db`，统一存事件，写入前脱敏；对话历史与审计共用同一库，不再有单独 worklog 文件。
 - **插件**：`BusPlugin` 自描述 `topics`，显式 `bus.register(plugin)`；`bus.load_plugin('module:Class', **options)` 配置驱动加载；`bus.reload_plugin(spec, plugin_name)` 热插拔（停旧→卸载→加载→启动）。配置来源必须可信（会执行任意代码）。
 - **内置插件**：`TaskRunnerPlugin`（core，订阅 `im.message`）、`WeComPlugin`（企微长连接 + 出站 sender）、`OutboundDispatcher`（按 `target` 前缀路由出站）、`SchedulerPlugin`（定时任务，cron 精确到秒，见下）。
-- **定时任务**：`SchedulerPlugin` 运行 Python 脚本 → stdout 按 `mode` 分派（`notify` 直发出站 / `prompt` 交模型处理）→ `OutboundDispatcher` 推到渠道；任务持久化在 `events.db` 的 `schedules` 表，重启恢复；每次执行写 `scheduled_job.executed` 审计事件。脚本可用环境变量 `VXBOT_JOB_ID` / `VXBOT_JOB_NAME` / `VXBOT_JOB_TARGET` 感知上下文。并发上限默认 2、脚本超时 120s。
+- **定时任务**：`SchedulerPlugin` 运行 Python 脚本 → stdout 按 `mode` 分派（`notify` 直发出站 / `prompt` 独立会话交模型 / `steer` 注入既有会话带上下文处理）→ `OutboundDispatcher` 推到渠道（dispatcher 先于 WeComPlugin 注册，避免 sender 静默失败导致提醒丢失）；任务持久化在 `events.db` 的 `schedules` 表，重启恢复；每次执行写 `scheduled_job.executed` 审计事件。脚本可用环境变量 `VXBOT_JOB_ID` / `VXBOT_JOB_NAME` / `VXBOT_JOB_TARGET` 感知上下文。并发上限默认 2、脚本超时 120s。
 - **多渠道插件**（v0.6.9）：`TelegramPlugin`（primp Bot API 长轮询）、`EmailPlugin`（IMAP 收 + SMTP 发）、`WebhookPlugin`（HTTP POST 收）；入站转 `im.message`，出站经 `OutboundDispatcher` 按 `target` 路由。
 - **EventBackend**：Protocol 抽象 `publish/subscribe/drain`，默认 `InProcessBackend`；`NATSBackend`（可选依赖 `nats-py`，延迟导入）可切换，可靠性语义由 backend 自己负责。
 
@@ -331,7 +368,9 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 1. 官方 SDK 的 `WSClient` 负责长连接、订阅认证、ping/pong 心跳与断线指数退避重连；`WECOM_HEARTBEAT_INTERVAL` / `WECOM_RECONNECT_DELAY` 以秒配置。
 2. `im/wecom/bridge` 只做消息路由：按 `allow_from` 鉴权、`msgid` 排重，把任务组装后以 `im.message` 发上总线；执行与渲染分离（见架构）。**同一会话**后续消息会被 steer 并入正在执行的任务（不排队，结果随当前回复送达）；**不同 chatid** 并行执行（受 `WECOM_MAX_CONCURRENCY` 上限）。任务收尾 race 窗口里未被消费的补充消息会自动转成新任务继续执行，不会丢失。
-3. 通过 `reply_stream` 推送「已收到任务，正在执行…」，执行期间推送进度：当前轮次、动作（等待模型 / 执行命令 / 命令完成 / 截断续跑）、工具说明、命令摘要（脱敏并截断）、已耗时、tokens（输入 / 缓存 / 输出，万）和最近输出摘要；上一条回执未完成时合并最新文案，回执一到立刻补发。
+3. 通过 `reply_stream` 首条推送「收到消息，思考中…」占位，执行期间推送阶段进度：当前轮次、动作（等待模型 / 执行命令 / 命令完成 / 截断续跑）、工具说明、命令摘要（脱敏并截断）、已耗时、tokens（输入 / 缓存 / 输出，万）和最近输出摘要；上一条回执未完成时合并最新文案，回执一到立刻补发。
+   - **答案流式**：agent 用 `run()` + `event_stream_handler` 抓取模型的文本增量（`TextPartDelta` / `PartStartEvent`），以 `answer_delta` 事件 emit——保留 `run()` 的 retry / capability / usage / 会话保存语义（不用不支持 `ModelRetry` 的 `run_stream()`）。首个答案 chunk 到达时气泡从「思考中」占位切到累积答案，逐块全量替换。
+   - **0.4s 微批防闪屏**：企微 `reply_stream` 每次发的是完整 content（全量替换），逐 token 直发会导致客户端高频重绘闪屏。因此答案 token 只累积进 buffer，按 `ANSWER_FLUSH_INTERVAL`（默认 0.4s）刷一次气泡；finish 前取消定时任务并由完整文本兜底，不丢尾部。中途的阶段进度在答案开始后不再覆盖气泡。
 4. **stream id 到期前自动换新流**：单个 stream 有效期约 10 分钟，到期前用一条 `finish=True` 的短消息收口旧 id，随即生成新 id 继续推送，最终结果落在当时活跃的 id 上，任务时长不再受单个 stream 限制。
 5. 任务超时由 `TaskRunner` 控制（`WECOM_TASK_TIMEOUT=0` 不限时）；发送失败记日志并重试，不会误报为完成。
 6. 收到 `enter_chat` 回欢迎语；收到 `disconnected_event`（被新连接顶替）只记日志并停止重连，避免两个实例互踢。
@@ -344,7 +383,7 @@ WECOM_AIBOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 ## Agent 会话与上下文管理
 
-Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：工具用类型化函数签名定义（签名即 schema），`VxHarness` 能力把 harness 语义挂进框架钩子。
+Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：工具用类型化函数签名定义（签名即 schema），`vxbot.capabilities` 下的四个 harness 风格能力（steer / progress / reply_guard / usage，均为 `AbstractCapability` 子类）把编排语义挂进框架钩子——旧的 `VxHarness` 已拆分废弃。压缩层改用官方 `pydantic-ai-harness`（`TieredCompaction` / `FallbackCompaction` / `SlidingWindowCompaction` 等）。
 
 ### 上下文是怎么构造的
 
@@ -366,7 +405,7 @@ Agent 循环由 [pydantic-ai](https://ai.pydantic.dev/) 驱动：工具用类型
 3. **每轮请求前的三层加工**（capabilities）：
    - `CompactionThreshold`（占上下文窗 85%，窗口默认 128000）触发 `compact_messages`：保头尾、固定栏目摘要（目标/已完成/待办/关键决策/文件路径），切口只落 user turn 边界，绝不拆散工具调用与结果；超窗时框架自动压缩重试
    - `ProcessHistory`（`make_context_processor`）：**先轮次截断**（历史 > `MAX_IMPORT_ROUNDS`=100 轮 → 保留头部原始任务 + 最近 `MIN_KEEP_ROUNDS`=50 轮 + 中间省略提示），**再注入 `memory/index.md` 前 500 行**（追加到末尾，内容未变则不动以护缓存）
-   - `VxHarness.before_model_request`：steer 补充 `enqueue`，上报 waiting_model 进度
+   - `SteerCapability` / `ProgressReporter`：`before_model_request` 里 steer 补充 `enqueue`，上报 waiting_model 进度
 4. **工具结果**：框架生成 `ToolCallPart` / `ToolReturnPart`。
 
 实测两轮顺序：
@@ -461,9 +500,17 @@ docker run -d --name vxbot --restart unless-stopped \
 7. **容器内 `.env`、环境变量和绑定挂载的目录对 Agent 完全可读**：模型可自行 `cat .env`，输出会进入日志、LLM 上下文，并可能经企业微信回复外发。只放可泄露的凭据，并限制出站网络。
 8. 代码内已限制单条命令超时、Agent 最大轮数和输出长度，但这些不是权限边界；危险操作仍需人工确认或审计日志。
 9. 配置文件、会话库、日志、工具输出与 memory 知识库已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。人工编辑 memory/ 需以 qbot/机器人同 uid 操作（或进入容器用 sudo）。
-10. **定时任务脚本以工作目录权限后台无人值守运行**：只创建来源可信的脚本；脚本路径被限制在工作目录内、超时 120s、输出上限并按 `output_limit` 截断。脚本 stdout 在进入 LLM 上下文或发送给用户前会脱敏，但脱敏不是唯一防线——不要在脚本里打印凭据。`mode="prompt"` 会调用模型产生费用。
+10. **定时任务脚本以工作目录权限后台无人值守运行**：只创建来源可信的脚本；脚本路径被限制在工作目录内、超时 120s、输出上限并按 `output_limit` 截断。脚本 stdout 在进入 LLM 上下文或发送给用户前会脱敏，但脱敏不是唯一防线——不要在脚本里打印凭据。`mode="prompt"` / `mode="steer"` 会调用模型产生费用。
 
 ## 当前状态
+
+**v0.7.9（已发布）**：① **CodeMode 工具体系**（v1.0 方案 Step 0~2 落地）——`harness[codemode]` 依赖先行（含 `pydantic-monty`）、`tool_mode` 开关默认 `native` 安全回滚、`code` 模式收敛为 run_code+subagent+compact+use_skill 四工具（其余 20 个折入沙箱）、编排式 instructions 与 allowlist 交互验证、端到端验证一次 run_code 并发调用折入工具；② 压缩摘要失败降级为纯本地压缩（`FallbackCompaction` 追加无摘要兜底策略），不再因 `UnexpectedModelBehavior` 中断任务；③ 企微答案流式——首条「收到消息，思考中…」占位，agent 用 `run()` + `event_stream_handler` 抓文本增量 emit `answer_delta`，气泡逐块全量替换、按 0.4s 微批防闪屏，finish 前取消定时任务、完整文本兜底不丢尾部；④ CodeMode instructions 基于 UAT 会话轨迹优化——沙箱避坑清单具体化（asyncio 需 import / gather 不支持 `return_exceptions` / time 计时不可用 / 别 import glob）、工具数口径（3→4 可见工具 / 20 沙箱函数）、速度关键（强约束一次 run_code 内并发独立调用）；⑤ `use_skill` 移出沙箱改原生工具（加载技能全文注入上下文，是给模型读的指令）；⑥ 定时任务新增 `mode="steer"`（提示词注入创建任务时的既有会话、agent 带上下文处理、历史回写该会话），并修复 **outbound 静默丢弃**——`OutboundDispatcher` 先于 `WeComPlugin` 注册、`WeComPlugin.start` 兜底注册 sender、无渠道时打 warning 留痕（此前定时提醒未送达根因）；⑦ 修复代码冗余审查报告的 P0——ruff 5 处 lint、config 两个 env 解析函数合并为 `_parse_json_list_env`，并纠正报告「删除 `EmptyReplyExceeded` 无回归风险」的误判（它是 core.py 在用的对外 re-export，已恢复并加 `__all__`）。435 测试全绿。
+
+v0.7.9：CodeMode 与定时任务治理正式发布。① CodeMode 工具体系落地——`tool_mode` 开关（默认 `native` 安全回滚）、`code` 模式收敛为 `run_code`/`subagent`/`compact`/`use_skill` 四工具、其余 20 个工具折入 Monty 沙箱，编排式 instructions + allowlist 交互验证；② CodeMode instructions 依据 UAT 会话轨迹优化（沙箱避坑清单、工具数口径、并发约束）；③ `use_skill` 改原生工具；④ 定时任务新增 `mode="steer"`——把脚本 stdout 作为提示词注入 `target` 指定的既有会话（创建任务时的聊天 scope），agent 带上下文处理、历史回写该会话；⑤ 修复 outbound 静默丢弃——dispatcher 先于 WeComPlugin 注册 + start 兜底 + 丢弃告警，解决「定时提醒未送达」；⑥ 压缩摘要失败降级纯本地兜底，不再中断任务。435 测试全绿。
+
+v0.7.8：发布前清理——压缩测试限值改 token 口径、恢复 pai 再导出（`truncate_by_rounds` / `make_index_injector`）、ruff import 排序、uv.lock 归位。此前同批：压缩层迁至官方 `pydantic-ai-harness`（`TieredCompaction` / `FallbackCompaction` / `SlidingWindowCompaction`），旧 `VxHarness` 拆成 `vxbot.capabilities` 下四个独立 capability；多 provider / 多 model 与 `switch_model`（全局 + 会话覆盖，不写 config.json）；subagent 支持指定 provider/model 与工具白名单；定时任务静默失效三连修、WeComPlugin.start 不再驱动长连接。注：所有 tag 的 pyproject 版本此前一直是 0.7.7，本次统一为 0.7.8。
+
+v0.7.5 ~ v0.7.7：issue #13 压缩治理——预处理器挂接（去重读文件 / 清旧工具结果 / 钳制超长）、统一 token 预算（context_window×0.35）、压缩自检与连续失败转确定性裁剪、摘要默认关闭可配、head/tail 预算上限、`compaction_stats` 计数落盘；修分块遇新用户轮次强制切块（孤儿工具调用导致压缩 no-op）；测试跨平台修正。
 
 v0.7.4：修复 issue #12 生产实测触发的压缩断言失败——根因为轮次截断跨轮丢弃工具 return 保留 call，导致 `open_ids` 永不闭合、旧 CompactionPart 块吞到历史末尾成为最后块被无条件收进 tail，旧 part 落在新 part 之后触发框架身份比对失败；修复为 tail 含旧 part 时新 part 插到最后一个旧 part 之后（正常路径零改动），并以真实触发机制补回归测试。363 测试、100% 覆盖率。
 

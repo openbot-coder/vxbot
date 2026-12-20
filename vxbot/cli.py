@@ -56,6 +56,13 @@ def build_plugins(cfg, bus) -> None:
     from .plugins import OutboundDispatcher, TaskRunnerPlugin
     from .plugins.scheduler import SchedulerPlugin
 
+    # OutboundDispatcher 必须先于 WeComPlugin 注册：WeComPlugin.__init__ 会立即
+    # 向它注册渠道 sender；若 dispatcher 尚未挂到 bus._plugins，注册静默失败，
+    # 之后所有 outbound（scheduler notify/steer/prompt 的结果）都会被静默丢弃
+    # （2026-12-20「1 分钟后提醒」未送达根因）。
+    dispatcher = OutboundDispatcher(bus)
+    bus.register(dispatcher)
+
     has_wecom = bool(getattr(cfg, "wecom_bot_id", "") and getattr(cfg, "wecom_secret", ""))
     if has_wecom:
         wecom = WeComPlugin(bus, cfg)
@@ -63,7 +70,7 @@ def build_plugins(cfg, bus) -> None:
         bus.register(TaskRunnerPlugin(bus, cfg, im_factory=wecom.bridge.channel_for))
     else:
         bus.register(TaskRunnerPlugin(bus, cfg, im_factory=None))
-    bus.register(OutboundDispatcher(bus))
+    logger.info(f"出站渠道注册：{sorted(getattr(dispatcher, '_channels', {}).keys())}")
 
     from .agent.core import run_agent
     from .bus import EventEnvelope as _Envelope
@@ -72,11 +79,24 @@ def build_plugins(cfg, bus) -> None:
     workdir = Path(getattr(cfg, "workdir", ".") or ".")
     state_dir = Path(getattr(cfg, "state_dir", ".") or ".")
     event_store = EventStore(state_dir / "events.db")
+    bus.register_store(event_store)  # 让 scheduled_job.executed 等审计事件真正落盘（此前 events.db 一直是空的）
 
     async def _scheduled_prompt(prompt: str, job) -> None:
-        result = await run_agent(prompt, cfg, scope=f"scheduler:{job.id}")
+        # steer 模式：注入 target 指定的既有会话（就是创建任务时的聊天 scope），
+        # agent 带该会话上下文处理、历史写回同一会话；prompt 模式：每任务独立
+        # scheduler:<job.id> 会话，互不污染。两者结果都仍走 outbound 发给用户。
+        scope = job.target if job.mode == "steer" and job.target else f"scheduler:{job.id}"
+        result = await run_agent(prompt, cfg, scope=scope)
+        from .plugins.scheduler import resolve_target
+
         await bus.publish(
-            _Envelope(topic="outbound", payload=result, source="scheduler", target=job.target, scope=job.target)
+            _Envelope(
+                topic="outbound",
+                payload=result,
+                source="scheduler",
+                target=resolve_target(bus, job.target),
+                scope=job.target,
+            )
         )
 
     bus.register(SchedulerPlugin(bus, workdir=workdir, store=event_store, on_prompt=_scheduled_prompt))
@@ -155,8 +175,10 @@ USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器�
 
 用法：
   vxbot init [--workspace DIR] [--config PATH] [--force]
-                                    交互式初始化：绑定大模型提供商与企业微信，写入配置文件
-                                    （--force 重新绑定并覆盖已有配置；--config 指定配置文件，默认 <workspace>/config.json）
+                                    交互式初始化：进入主菜单，分项配置 Provider（大模型）、
+                                    Channel（企业微信/插件/事件后端）、Workspace（Agent 通用设置），
+                                    可随时查看配置或完成退出；每项配置后立即保存
+                                    （--force 让子项默认重新绑定；--config 指定配置文件，默认 <workspace>/config.json）
   vxbot [--workspace DIR] [--config PATH] [--log-level LEVEL]   常驻服务（config.json 优先，否则环境变量）
   vxbot [--workspace DIR] --once "任务" [--log-level LEVEL]      一次性执行任务
   vxbot serve                           常驻服务的兼容别名（等价于不带子命令的 vxbot）

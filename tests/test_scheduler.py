@@ -236,3 +236,107 @@ def test_due_respects_window(tmp_path):
     job.start_time = None
     job.end_time = 300
     assert not plugin._due(job, 400)
+
+
+# -- 2026-12-16 生产回归：调度循环防死 / 重启恢复 / notify 路由 -------------
+def test_loop_survives_execute_exception(tmp_path):
+    """单任务 execute 抛异常不得杀死调度循环（原实现裸 await，炸一次全静默）。"""
+
+    async def scenario():
+        bus, plugin = make_plugin(tmp_path=tmp_path)
+
+        async def boom(job):
+            raise RuntimeError("boom")
+
+        plugin.execute = boom
+        await plugin.start()
+        job, _ = plugin.create("once", "boom", make_script(tmp_path), {"at": time.time() - 1})
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if job.run_count >= 1:
+                break
+        assert job.run_count == 1  # 异常也被计次
+        assert job.id not in plugin.jobs  # once 照常弹出
+        assert not plugin._task.done()  # 循环还活着
+        await plugin.stop()
+
+    asyncio.run(scenario())
+
+
+def test_loop_keeps_running_after_failed_job(tmp_path):
+    """失败任务之后创建的新任务仍会被调度。"""
+
+    async def scenario():
+        bus, plugin = make_plugin(tmp_path=tmp_path)
+
+        async def boom(job):
+            raise RuntimeError("boom")
+
+        plugin.execute = boom
+        await plugin.start()
+        j1, _ = plugin.create("once", "first", make_script(tmp_path), {"at": time.time() - 1})
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if j1.run_count >= 1:
+                break
+        j2, _ = plugin.create("once", "second", make_script(tmp_path), {"at": time.time() - 1})
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if j2.run_count >= 1:
+                break
+        assert j2.run_count == 1 and not plugin._task.done()
+        await plugin.stop()
+
+    asyncio.run(scenario())
+
+
+def test_start_restores_jobs_and_drops_expired(tmp_path):
+    """start() 自动从持久层恢复任务；有效期已过的丢弃并删除记录。"""
+    from vxbot.bus.events import EventStore
+
+    store = EventStore(tmp_path / "e.db")
+    try:
+        bus = EventBus()
+        plugin = SchedulerPlugin(bus, workdir=tmp_path, store=store)
+        script = make_script(tmp_path)
+        job, _ = plugin.create("once", "future", script, {"at": time.time() + 3600})
+        stale = ScheduleJob(
+            id="expired1",
+            name="old-window",
+            kind="interval",
+            kwargs={"seconds": 60},
+            py_script_path=script,
+            end_time=time.time() - 10,
+        )
+        store.save_job(stale.to_dict())
+
+        # 模拟重启：全新实例、内存为空，只靠 store
+        plugin2 = SchedulerPlugin(EventBus(), tick=0.01, workdir=tmp_path, store=EventStore(tmp_path / "e.db"))
+        try:
+            asyncio.run(plugin2.start())
+            assert job.id in plugin2.jobs
+            assert "expired1" not in plugin2.jobs
+            assert [r["id"] for r in store.load_jobs()] == [job.id]
+        finally:
+            asyncio.run(plugin2.stop())
+    finally:
+        store.close()
+
+
+def test_resolve_target_routes_session_scope(tmp_path):
+    """会话 scope / 空目标 → wecom 可路由地址；已注册渠道原样保留。"""
+    from vxbot.plugins.dispatcher import OutboundDispatcher
+    from vxbot.plugins.scheduler import resolve_target
+
+    bus = EventBus()
+    disp = OutboundDispatcher(bus)
+    disp.register_channel("wecom", lambda *a: None)
+    disp.register_channel("email", lambda *a: None)
+    bus.register(disp)
+
+    assert resolve_target(bus, "") == "wecom"
+    assert resolve_target(bus, "wecom") == "wecom"
+    assert resolve_target(bus, "wecom:wrcGroup") == "wecom:wrcGroup"
+    assert resolve_target(bus, "email:a@b.c") == "email:a@b.c"
+    assert resolve_target(bus, "sess123:wrcGroup") == "wecom:wrcGroup"
+    assert resolve_target(bus, "sess123:single:vex1023") == "wecom:vex1023"

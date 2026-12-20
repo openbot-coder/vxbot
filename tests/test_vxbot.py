@@ -24,6 +24,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.usage import RequestUsage
 
+from tests._stream_helper import streamable_model
+
 from vxbot import cli as cli_mod
 from vxbot import init_wizard as wizard
 from vxbot.agent import core as agent_core
@@ -93,7 +95,7 @@ class ScriptModel:
     def __init__(self, responses):
         self.responses = responses
         self.calls: list[list[ModelMessage]] = []
-        self.model = FunctionModel(function=self._next)
+        self.model = streamable_model(self._next)
 
     def _next(self, messages, info):
         self.calls.append(list(messages))
@@ -152,6 +154,20 @@ def test_function_calling_flow(tmp_path):
     assert progress[2]["input_tokens"] == 25000 and progress[3]["output_tokens"] == 5000
 
 
+def test_run_agent_emits_answer_delta_tokens(tmp_path):
+    """event_stream_handler 把最终答案的文本增量逐块 emit（供企微逐 token 替换气泡）。"""
+    progress = []
+    answer = "这是最终答案"
+    script = ScriptModel([model_reply(answer)])
+    asyncio.run(
+        agent_core.run_agent("流式任务", make_cfg(tmp_path), on_progress=progress.append, model=script.model)
+    )
+    deltas = [event["delta"] for event in progress if event.get("phase") == "answer_delta"]
+    assert deltas  # 至少一块
+    assert "".join(deltas) == answer  # 逐块拼接 == 完整答案，无丢失无重复
+    assert len(deltas) > 1  # 确实逐块 emit，而非一次性整段
+
+
 def test_run_agent_resumes_session_and_wraps_model_errors(tmp_path):
     """同任务复跑续上下文（load_latest）+ 模型异常转诊断文本。"""
     script = ScriptModel([model_reply("第一轮完成")])
@@ -167,7 +183,7 @@ def test_run_agent_resumes_session_and_wraps_model_errors(tmp_path):
     def boom(messages, info):
         raise RuntimeError("model exploded")
 
-    result = asyncio.run(agent_core.run_agent("失败任务", make_cfg(tmp_path), model=FunctionModel(function=boom)))
+    result = asyncio.run(agent_core.run_agent("失败任务", make_cfg(tmp_path), model=streamable_model(boom)))
     assert result.startswith("LLM 调用失败，任务未完成")
 
 
@@ -202,7 +218,7 @@ def test_run_agent_saves_partial_conversation_on_failure(tmp_path):
             return model_reply(tool_calls=[tool_part("c1", "echo saved", "跑一下")])
         raise RuntimeError("model exploded")
 
-    result = asyncio.run(agent_core.run_agent("保底任务", make_cfg(tmp_path), model=FunctionModel(function=flaky)))
+    result = asyncio.run(agent_core.run_agent("保底任务", make_cfg(tmp_path), model=streamable_model(flaky)))
     assert result.startswith("LLM 调用失败，任务未完成")
 
     script = ScriptModel([model_reply("复跑完成")])
@@ -219,7 +235,7 @@ def test_run_agent_cancel_saves_partial(tmp_path):
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(agent_core.run_agent("取消任务", make_cfg(tmp_path), model=FunctionModel(function=cancelled)))
+        asyncio.run(agent_core.run_agent("取消任务", make_cfg(tmp_path), model=streamable_model(cancelled)))
 
     entries_text = session_entries_text(tmp_path)
     assert "取消任务" in entries_text
@@ -298,8 +314,7 @@ def test_empty_reply_nudges_then_recovers(tmp_path):
 
     assert result.startswith("好的")
     # nudge 以 retry feedback 随重试请求送达模型（request-scoped，不再永久留在 user 历史）
-    # iter 路径下空回复由框架 output-retry 兜底（自带 feedback），EMPTY_NUDGE 为 core 重跑口径
-    assert any("不要留空" in str(m) or "Please return text or call a tool" in str(m) for m in script.calls[1])
+    assert any("不要留空" in str(m) for m in script.calls[1])
 
 
 def test_empty_reply_limit_returns_diagnostic(tmp_path):
@@ -616,6 +631,110 @@ def test_progress_merges_until_previous_ack(tmp_path):
     asyncio.run(scenario())
 
     assert sent == [("stream_1", "第一次进度"), ("stream_1", "第二次进度（合并待发）")]
+
+
+def test_answer_delta_accumulates_and_microbatches(tmp_path):
+    """answer_delta 首块立即发、后续按微批间隔累积全量替换（防闪屏）；答案开始后阶段进度不覆盖。"""
+    bridge = WeComBridge(make_cfg(tmp_path))
+    bridge.PROGRESS_MIN_INTERVAL = 5.0  # 故意保留阶段进度节流：answer_delta 必须绕过它
+    bridge.ANSWER_FLUSH_INTERVAL = 0.15  # 测试里缩短微批窗口
+    session = StreamSession({"headers": {"req_id": "r"}}, "stream_1", 0.0)
+    sent = []
+    gate = asyncio.Event()
+
+    async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
+        await gate.wait()
+        sent.append((stream_id, content, finish))
+
+    async def scenario():
+        bridge.sdk.reply_stream = fake_reply_stream
+        bridge.sessions["m1"] = session
+        # 首个 delta：立即发（从"思考中"切到答案）
+        await bridge._on_agent_progress(type("P", (), {"msgid": "m1", "event": {"phase": "answer_delta", "delta": "你"}})())
+        assert sent == []  # 在途未回执
+        gate.set()
+        await asyncio.sleep(0.05)
+        assert sent == [("stream_1", "你", False)]
+
+        # 后续两个 delta：不逐块刷，等微批窗口到点后一次性全量替换成累积文本
+        gate.clear()
+        await bridge._on_agent_progress(
+            type("P", (), {"msgid": "m1", "event": {"phase": "answer_delta", "delta": "好"}})()
+        )
+        await bridge._on_agent_progress(
+            type("P", (), {"msgid": "m1", "event": {"phase": "answer_delta", "delta": "呀"}})()
+        )
+        await asyncio.sleep(0.05)
+        assert sent == [("stream_1", "你", False)]  # 窗口内不新增发送 → 不闪屏
+        gate.set()
+        await asyncio.sleep(0.2)  # 等微批窗口 + 回执
+        assert sent[-1] == ("stream_1", "你好呀", False)
+        assert session.answer_buffer == "你好呀"
+        assert session.answer_started is True
+
+        # 答案开始后的阶段进度不覆盖气泡
+        before = len(sent)
+        await bridge._on_agent_progress(
+            type("P", (), {"msgid": "m1", "event": {"phase": "running_tool", "turn": 2}})()
+        )
+        await asyncio.sleep(0.05)
+        assert len(sent) == before
+
+    asyncio.run(scenario())
+
+
+def test_answer_delta_redacts_secrets_across_buffer(tmp_path):
+    """逐块答案整段 redact，避免 secret 被 chunk 切开后漏脱敏。"""
+    bridge = WeComBridge(make_cfg(tmp_path))
+    bridge.ANSWER_FLUSH_INTERVAL = 0.1
+    session = StreamSession({"headers": {"req_id": "r"}}, "stream_1", 0.0)
+    sent = []
+    gate = asyncio.Event()
+
+    async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
+        await gate.wait()
+        sent.append(content)
+
+    async def scenario():
+        bridge.sdk.reply_stream = fake_reply_stream
+        # 一个典型 secret 拆两块："sk-" + "abcdefgh"
+        bridge._on_answer_delta(session, "key=sk-")
+        bridge._on_answer_delta(session, "abcdefgh")
+        gate.set()
+        await asyncio.sleep(0.25)  # 等微批窗口到点刷出累积整段
+        # 补发在途完成后应看到脱敏后的整段
+        assert sent[-1] != "key=sk-abcdefgh"
+
+    asyncio.run(scenario())
+
+
+def test_answer_flush_cancelled_on_finish_no_tail_loss(tmp_path):
+    """finish 前取消微批定时任务，最终完整文本（含尾部）仍送达，且无 finish=False 冒出。"""
+    bridge = WeComBridge(make_cfg(tmp_path))
+    bridge.ANSWER_FLUSH_INTERVAL = 0.5  # 长窗口：finish 时微批任务必定未触发
+    session = StreamSession({"headers": {"req_id": "r"}}, "stream_1", bridge._now())
+    sent = []
+
+    async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
+        sent.append((stream_id, content, finish))
+
+    async def scenario():
+        bridge.sdk.reply_stream = fake_reply_stream
+        bridge.sessions["m1"] = session
+        # 首块立即发；第二块排入微批定时任务（0.5s 后才触发）
+        bridge._on_answer_delta(session, "开头")
+        bridge._on_answer_delta(session, "未刷新的尾部")
+        await asyncio.sleep(0.05)
+        assert session.answer_flush_task is not None
+        # 最终完整答案抵达：drain 取消微批任务，发完整文本 finish=True
+        await bridge._on_agent_result(
+            type("P", (), {"msgid": "m1", "text": "开头未刷新的尾部（完整）"})()
+        )
+        await asyncio.sleep(0.6)  # 跨过原微批触发点，确认没有多余的 finish=False 冒出
+        assert sent[-1][1] == "开头未刷新的尾部（完整）" and sent[-1][2] is True
+        assert all(f is True for _, _, f in sent[1:])  # 首块后没有残留 finish=False
+
+    asyncio.run(scenario())
 
 
 def test_stream_rotation_closes_old_id_and_renews(tmp_path):

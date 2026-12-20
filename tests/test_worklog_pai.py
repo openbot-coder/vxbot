@@ -103,7 +103,7 @@ def test_worklog_search_top_k_break(tmp_path):
 
 def test_summarize_empty_parts():
     """主模型摘要：无内容时回退（覆盖 compaction.py 的空分支）。"""
-    from vxbot.agent import compaction
+    from vxbot.agent.context import compact as compaction
 
     class Agent:
         async def run(self, prompt):

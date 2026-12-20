@@ -633,6 +633,8 @@ def test_run_agent_threads_im_into_deps(tmp_path):
     from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
     from pydantic_ai.models.function import FunctionModel
 
+    from tests._stream_helper import streamable_model
+
     channel = RecordingChannel(answer="A")
     script = [
         ModelResponse(
@@ -646,6 +648,6 @@ def test_run_agent_threads_im_into_deps(tmp_path):
         seen.append(1)
         return script[min(len(seen) - 1, len(script) - 1)]
 
-    asyncio.run(run_agent("任务", make_cfg(tmp_path), model=FunctionModel(function=scripted), im=channel))
+    asyncio.run(run_agent("任务", make_cfg(tmp_path), model=streamable_model(scripted), im=channel))
     # ask_user_question 被调用即证明 run_agent 的 im 已透传进 AgentDeps 并被工具拿到
     assert channel.asked and channel.asked[0][0] == "选哪个？"

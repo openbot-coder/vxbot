@@ -132,7 +132,9 @@ def test_iter_pages_dedup_entities(bundle: Path):
     w.atomic_write(bundle / "entities" / "index.md", "保留文件")
     w.atomic_write(bundle / "entities" / "log.md", "保留文件")
     ids = [w.page_id(p, bundle) for p, _fm, _t in w.iter_pages(bundle)]
-    assert len(ids) == 2
+    # init_bundle 会落盘内置技能 schedule-jobs，故除两个实体页外还有该技能页
+    assert "entities/实体A" in ids and "entities/用户画像A" in ids
+    assert "skills/schedule-jobs" in ids
     assert all("index" not in x for x in ids)
 
 
@@ -319,7 +321,8 @@ def test_run_lint_healthy(bundle: Path):
     w.atomic_write(bundle / "index.md", idx)
     report = w.run_lint(bundle)
     assert report["healthy"]
-    assert report["summary"]["total_pages"] == 1
+    # 1 个测试页 + init_bundle 落盘的内置技能页 schedule-jobs
+    assert report["summary"]["total_pages"] == 2
 
 
 def test_run_lint_missing_index_and_broken_links(bundle: Path):
@@ -369,7 +372,8 @@ def test_build_graph_full(bundle: Path):
     w.build_graph(bundle)
 
     data = json.loads((bundle / "graph.json").read_text(encoding="utf-8"))
-    assert data["stats"]["concepts"] == 2
+    # 2 个测试页 + init_bundle 落盘的内置技能页 schedule-jobs
+    assert data["stats"]["concepts"] == 3
     assert data["stats"]["missing"] >= 1
     assert data["stats"]["assets"] >= 1
     assert any(e["kind"] == "link" and e.get("label") == "wikilink" for e in data["edges"])
@@ -608,7 +612,10 @@ def test_list_skills_and_load_skill(bundle: Path):
     (bundle / "skills" / "scripts").mkdir(exist_ok=True)
     (bundle / "skills" / "scripts" / "deploy-guide_check.py").write_text("print(1)", encoding="utf-8")
 
-    assert w.list_skills(bundle) == [("deploy-guide", "何时用：测试技能")]
+    # init_bundle 会落盘内置技能 schedule-jobs，与测试技能一并列出
+    listed = w.list_skills(bundle)
+    assert ("deploy-guide", "何时用：测试技能") in listed
+    assert any(sid == "schedule-jobs" for sid, _desc in listed)
     loaded = w.load_skill(bundle, "deploy-guide")
     assert loaded is not None
     body, resources = loaded

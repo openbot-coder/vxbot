@@ -10,7 +10,6 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-import aibot.ws as _aibot_ws
 from aibot import WSClient, WSClientOptions, generate_req_id
 
 from ...bus import TOPIC_AGENT_PROGRESS, TOPIC_AGENT_RESULT, TOPIC_IM_MESSAGE, MessageBus
@@ -20,42 +19,6 @@ from ..base import IMAdapter, InboundMessage, MediaRef, QuestionBoard, format_an
 from . import outbound
 from .outbound import WeComChannel
 from .token import WeComTokenManager
-
-
-def _patch_heartbeat_deadlock() -> None:
-    """修 aibot/ws.py 心跳判死分支的自锁：_stop_heartbeat() cancel 的是当前心跳协程
-    自身，随后的 await self._ws.close() 被自己的 CancelledError 打断，接收循环永远挂住、
-    _schedule_reconnect 永不触发——表现为「心跳判死后假活，不再收消息也不重连」。
-    （2026-12-17 16:47 事故：判死日志之后无任何后续，进程 RUNNING 但 WS 已死。）"""
-    import websockets  # noqa: F401
-
-    async def _send_heartbeat(self):  # type: ignore[no-untyped-def]
-        if self._missed_pong_count >= self._max_missed_pong:
-            self._logger.warn(
-                f"No heartbeat ack received for {self._missed_pong_count} consecutive pings, "
-                "connection considered dead"
-            )
-            # 不 cancel 当前任务：置空引用让心跳循环自然退出
-            self._heartbeat_task = None
-            if self._ws:
-                asyncio.ensure_future(self._ws.close())
-            asyncio.ensure_future(self._schedule_reconnect())
-            return
-        self._missed_pong_count += 1
-        try:
-            await self.send(
-                {
-                    "cmd": _aibot_ws.WsCmd.HEARTBEAT,
-                    "headers": {"req_id": _aibot_ws.generate_req_id(_aibot_ws.WsCmd.HEARTBEAT)},
-                }
-            )
-        except Exception as e:
-            self._logger.error(f"Failed to send heartbeat: {e}")
-
-    _aibot_ws.WsConnectionManager._send_heartbeat = _send_heartbeat
-
-
-_patch_heartbeat_deadlock()
 
 logger = logging.getLogger(__name__)
 
@@ -149,7 +112,6 @@ PROGRESS_PHASES = {
     "steered": "收到补充消息，已并入当前任务",
     "compacting": "正在压缩上下文",
     "compacted": "上下文压缩完成",
-    "streaming": "流式生成回复中",
 }
 
 
@@ -180,11 +142,6 @@ def format_progress(event: dict[str, Any], started: float) -> str:
     thinking = clip(redact_secrets(str(event.get("thinking") or "").replace("\n", " ")), 200)
     output = clip(redact_secrets(str(event.get("output") or "")[-300:]), 300)
     lines = [head, f"- 动作：{phase}"]
-    if phase_key == "streaming":
-        partial = clip(redact_secrets(str(event.get("partial") or "")), 300)
-        if partial:
-            lines.append(f"- 已生成：{partial}")
-        return "\n".join(lines)[:1500]
     if phase_key == "waiting_model":
         # 说明刚把什么交给了模型、正在等它基于什么做决定
         if thinking:
@@ -224,6 +181,12 @@ class StreamSession:
         self.progress_task: asyncio.Task | None = None
         self.pending_progress = ""
         self.last_progress_at = 0.0
+        # 答案流式状态：首个 answer_delta 到达后，气泡从"思考中"占位切到累积答案，
+        # 之后按微批间隔刷新（见 ANSWER_FLUSH_INTERVAL），避免逐 token 全量替换导致闪屏。
+        self.answer_buffer = ""
+        self.answer_started = False
+        self.answer_last_flush_at = 0.0
+        self.answer_flush_task: asyncio.Task | None = None
 
 
 class WeComBridge(IMAdapter):
@@ -232,6 +195,9 @@ class WeComBridge(IMAdapter):
     STREAM_REFRESH_INTERVAL = 8
     STREAM_TTL = 510
     PROGRESS_MIN_INTERVAL = 5.0
+    # 答案流式微批间隔：企微 stream 每次发全量 content，逐 token 替换会闪屏；
+    # 累积 token 按此间隔刷一次（每秒约 2 次），体感连续又不闪，远快于阶段进度的 5s。
+    ANSWER_FLUSH_INTERVAL = 0.4
     # SDK 只在「已发出、等回执」阶段有 5s 超时；一旦底层 ws.send 卡住（半开连接、代理不断），
     # 所有后续回复都会排在队尾永远不返回，表现为「进度停更、最终结果永远不来」。
     # 因此每条发送都自己加一层硬超时，超时即视为连接假死并重建。
@@ -481,11 +447,53 @@ class WeComBridge(IMAdapter):
         except asyncio.CancelledError:  # pragma: no cover - 结果送达后收尾
             raise
 
+    def _on_answer_delta(self, session: StreamSession, delta: str) -> None:
+        """答案流式增量：累积 token，按微批间隔刷一次气泡。
+
+        企微 stream 每次发的是全量 content，逐 token 替换会导致客户端持续重绘闪屏。
+        因此这里只累积 buffer，由单个定时 flush 任务按 ANSWER_FLUSH_INTERVAL 刷新，
+        复用单飞 progress_task pipeline（上一条未回执时回执后补发最新文本），既不闪
+        也不乱序。首个 delta 立刻刷一次，让用户尽快看到从"思考中"切到答案。
+        """
+        if not delta:
+            return
+        first = not session.answer_started
+        session.answer_started = True
+        session.answer_buffer += delta
+        if first:
+            self._flush_answer(session)  # 首块立即显示，从占位切到答案
+        elif session.answer_flush_task is None or session.answer_flush_task.done():
+            session.answer_flush_task = asyncio.create_task(self._answer_flush_loop(session))
+
+    async def _answer_flush_loop(self, session: StreamSession) -> None:
+        """微批节流：等一个间隔后把累积文本刷进气泡；后续 delta 会再起新循环。"""
+        try:
+            await asyncio.sleep(self.ANSWER_FLUSH_INTERVAL)
+        except asyncio.CancelledError:  # pragma: no cover - finish 收尾取消
+            return
+        if session.answer_buffer and session.answer_started:
+            self._flush_answer(session)
+
+    def _flush_answer(self, session: StreamSession) -> None:
+        """把当前累积答案刷进气泡（整段 redact 防止 secret 跨 chunk 漏脱敏）。"""
+        session.answer_last_flush_at = self._now()
+        session.pending_progress = wecom_truncate(redact_secrets(session.answer_buffer))
+        task = session.progress_task
+        if task is not None and not task.done():
+            return  # 上一条在途，回执后由 _on_progress_done 补发最新累积文本
+        self._start_progress_send(session)
+
     async def _on_agent_progress(self, payload) -> None:
         session = self.sessions.get(payload.msgid)
         if session is None:  # pragma: no cover - 会话已结束
             return
         event = payload.event or {}
+        if event.get("phase") == "answer_delta":
+            self._on_answer_delta(session, str(event.get("delta") or ""))
+            return
+        # 答案已开始逐块显示后，阶段进度不再覆盖气泡（否则"仍在执行中"会把答案盖掉）
+        if session.answer_started:
+            return
         self._progress(
             session,
             format_progress(event, session.started),
@@ -512,6 +520,11 @@ class WeComBridge(IMAdapter):
 
     async def _drain_progress(self, session: StreamSession) -> None:
         """收尾前把在途的进度发送等完，避免 finish=True 之后又冒出 finish=False。"""
+        # 取消尚未触发的微批 flush 定时任务，防止 finish 后又有 finish=False 帧冒出
+        flush_task = session.answer_flush_task
+        if flush_task is not None and not flush_task.done():  # pragma: no cover - 收尾取消
+            flush_task.cancel()
+        session.answer_flush_task = None
         session.pending_progress = ""
         task = session.progress_task
         if task is not None and not task.done():  # pragma: no cover - 在途进度等待/取消
@@ -615,7 +628,7 @@ class WeComBridge(IMAdapter):
                 return
             task = self._build_task(chattype, chat, user, text, attachments)
             if not await self._reply(
-                frame, "已收到任务，正在执行…", session.stream_id
+                frame, "收到消息，思考中…", session.stream_id
             ):  # pragma: no cover - 确认发送失败
                 return
             key = msgid or generate_req_id("msg")

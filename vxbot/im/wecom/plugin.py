@@ -36,7 +36,12 @@ class WeComPlugin(BusPlugin):
         return "已发送到企微" if ok else "企微发送失败"
 
     async def start(self) -> None:
-        await self.bridge.run()  # pragma: no cover - 长连接由 supervise 层驱动
+        self._register_sender()  # 兜底：__init__ 时 dispatcher 可能尚未注册，启动时补一次
+        # 长连接由 serve() 的 supervise(bridge.run) 驱动。此前这里直接
+        # await self.bridge.run()——长连接主循环永不返回，导致
+        # bus.start_plugins() 卡死在首个插件，后续 task_runner/outbound/
+        # scheduler 全部得不到启动机会（2026-12-16 调度器静默失效第四层根因）。
+        return
 
     async def stop(self) -> None:
         # 长连接由 bridge 自身管理（supervise 层），这里不做强制关闭
