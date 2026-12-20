@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai_harness import CodeMode
 
@@ -200,3 +200,31 @@ def test_code_mode_tool_allowlist_still_effective(tmp_path):
     assert offered({"compact", "subagent"}) == ["compact", "run_code", "subagent"]
     # 折入工具（bash）在白名单里不会变成独立可见工具，只留在 run_code 沙箱内
     assert offered({"bash", "subagent"}) == ["run_code", "subagent"]
+
+
+def test_code_mode_run_code_concurrent_calls_sandboxed_tool(tmp_path):
+    """端到端：code 模式下一次 run_code 内并发调用折入的 ls，结果回传且嵌套调用可追溯。
+
+    这是重构核心收益的直接验证：一次模型往返编排多个工具、中间结果不进上下文。
+    """
+    (tmp_path / "probe.txt").write_text("hello", encoding="utf-8")
+    cfg = make_cfg(tmp_path, tool_mode="code")
+    code = "import asyncio\na, b = await asyncio.gather(ls(), ls(path='.'))\nprint('listed')\nlen(a) + len(b)"
+    state: dict = {}
+
+    def script(messages, info):
+        if len(messages) == 1:
+            state["tools"] = sorted(t.name for t in info.function_tools)
+            return ModelResponse(parts=[ToolCallPart("run_code", {"code": code})])
+        return ModelResponse(parts=[TextPart("done")])
+
+    agent = build_agent(cfg, model=FunctionModel(function=script))
+    result = agent.run_sync("列目录", deps=AgentDeps(cfg=cfg))
+    (ret,) = [
+        p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart) and p.tool_name == "run_code"
+    ]
+    assert state["tools"] == ["compact", "run_code", "subagent"]
+    nested = [c.tool_name for c in (ret.metadata or {}).get("tool_calls", {}).values()]
+    assert nested == ["ls", "ls"]  # 两次折入调用都发生
+    assert ret.content["result"] > 0
+    assert ret.content["output"].strip() == "listed"  # 坑1：有 print 时返回 output+result
