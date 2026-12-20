@@ -78,6 +78,9 @@ class Config(BaseModel):
     wecom_allow_from: str = ""  # 空 = 拒绝所有人；显式 "*" 才开放，userid 列表为白名单
     wecom_task_timeout: int = Field(default=0, ge=0)
     agent_shell: str = "auto"
+    # 工具体系模式：native=全部 23 个工具原生暴露（默认，安全回滚）；
+    # code=收敛为 run_code + subagent + compact 三个可见工具，其余 21 个折入 Monty 沙箱。
+    tool_mode: str = "native"
     compaction_fraction: float = Field(default=0.85, gt=0, le=1)
     # CompactionThreshold 按此窗口估算真实上下文；默认 128000（常见模型窗口）
     context_window: int = Field(default=128000, ge=1)
@@ -320,6 +323,7 @@ def load_config() -> Config:
         wecom_allow_from=(os.environ.get("WECOM_ALLOW_FROM") or "").strip(),
         wecom_task_timeout=env_int("WECOM_TASK_TIMEOUT", 0),
         agent_shell=os.environ.get("AGENT_SHELL") or "auto",
+        tool_mode=(os.environ.get("AGENT_TOOL_MODE") or "native").strip().lower(),
         compaction_fraction=compaction_fraction,
         context_window=context_window,
         compaction_target_fraction=compaction_target_fraction,
@@ -449,6 +453,7 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         wecom_allow_from=str(wecom.get("allow_from") or os.environ.get("WECOM_ALLOW_FROM") or "").strip(),
         wecom_task_timeout=section_int(wecom, "task_timeout", "WECOM_TASK_TIMEOUT", 0),
         agent_shell=str(agent.get("shell") or os.environ.get("AGENT_SHELL") or "auto"),
+        tool_mode=str(agent.get("tool_mode") or os.environ.get("AGENT_TOOL_MODE") or "native").strip().lower(),
         compaction_fraction=compaction_fraction,
         context_window=context_window,
         compaction_target_fraction=float(

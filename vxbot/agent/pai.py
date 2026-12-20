@@ -21,6 +21,7 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
     ClearToolResults,
@@ -48,6 +49,19 @@ SHELL_HINTS = {
     SHELL_CMD: "要执行的 cmd 命令（用 & 串联多条；没有 POSIX 工具，用 dir / findstr 等替代）。",
     SHELL_POWERSHELL: "要执行的 PowerShell 命令（支持管道与 cmdlet；不要写 bash 语法）。",
 }
+
+# CodeMode 折入选择器：原生面只保留 subagent + compact，其余 21 个工具折入沙箱。
+# - subagent：内部会 build_agent(allow_subagent=False)，留原生避免"沙箱内再开沙箱"，
+#   且 tool_allowlist 裁剪保持在原生层、不受 CodeMode wrapper 干扰。
+# - compact：运行期压缩控制，run_code 执行中途压缩会与沙箱会话/消息视图冲突。
+# 23 个工具均为普通 @agent.tool（无 requires_approval / model_facing），可按名字自由判定。
+_CODE_MODE_NATIVE_TOOLS = frozenset({"subagent", "compact"})
+
+
+def _sandboxed_in_code_mode(ctx: Any, tool_def: Any) -> bool:
+    """CodeMode tools 选择器：返回 True 折入沙箱，False 留原生。"""
+    return tool_def.name not in _CODE_MODE_NATIVE_TOOLS
+
 
 # 编排语义已从 VxHarness 拆分为 vxbot.capabilities 下的独立 capability（harness 风格）。
 # 下列符号自 capabilities 再导出，保持 core.py / 测试 / 外部调用方的向后兼容。
@@ -380,6 +394,24 @@ def build_agent(
         ),
         ProcessHistory(processor=make_index_injector(_wiki_bundle(cfg))),
     ]
+
+    # 工具体系模式：code 模式把 21 个工具折入 run_code 沙箱，原生面只留 subagent + compact。
+    # 默认 native（安全回滚）；CodeMode 作为 outermost capability，框架 get_ordering() 自动排序。
+    tool_mode = str(getattr(cfg, "tool_mode", "native") or "native").strip().lower()
+    if tool_mode == "code":
+        capabilities.append(
+            CodeMode(
+                tools=_sandboxed_in_code_mode,
+                max_retries=3,
+                max_tool_calls=100,
+                resource_limits={
+                    "max_duration_seconds": 30,  # 灰度先 30s，按实测再调
+                    "max_memory": 256 * 1024 * 1024,
+                    "max_suspensions": 1000,
+                },
+                # mount / os_access / os_policy / external_modules 暂不开；allow_final_output 默认 False。
+            )
+        )
 
     agent: Agent[AgentDeps, str] = Agent(
         model or build_model(cfg, model_override),
