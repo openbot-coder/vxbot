@@ -79,7 +79,7 @@ class Config(BaseModel):
     wecom_task_timeout: int = Field(default=0, ge=0)
     agent_shell: str = "auto"
     # 工具体系模式：native=全部 23 个工具原生暴露（默认，安全回滚）；
-    # code=收敛为 run_code + subagent + compact 三个可见工具，其余 21 个折入 Monty 沙箱。
+    # code=收敛为 run_code + subagent + compact + use_skill 四个可见工具，其余 20 个折入 Monty 沙箱。
     tool_mode: str = "native"
     compaction_fraction: float = Field(default=0.85, gt=0, le=1)
     # CompactionThreshold 按此窗口估算真实上下文；默认 128000（常见模型窗口）

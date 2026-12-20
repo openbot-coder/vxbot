@@ -1,7 +1,7 @@
 """CodeMode 工具体系重构测试（v1.0 方案 Step 1/2）。
 
-原生面 = subagent + compact，其余 21 个工具折入 run_code 沙箱。
-默认 native 模式保持原有 23 工具可见；code 模式收敛为 3 个可见工具。
+原生面 = subagent + compact + use_skill，其余 20 个工具折入 run_code 沙箱。
+默认 native 模式保持原有 23 工具可见；code 模式收敛为 4 个可见工具。
 """
 
 from __future__ import annotations
@@ -59,14 +59,15 @@ def _offered_tools(cfg) -> list[str]:
     return seen["tools"]
 
 
-def test_selector_keeps_only_subagent_and_compact_native():
-    """选择器：subagent/compact 留原生（False），其余工具折入沙箱（True）。"""
+def test_selector_keeps_subagent_compact_and_use_skill_native():
+    """选择器：subagent/compact/use_skill 留原生（False），其余工具折入沙箱（True）。"""
 
     def tool(name):
         return SimpleNamespace(name=name)
 
     assert _sandboxed_in_code_mode(None, tool("subagent")) is False
     assert _sandboxed_in_code_mode(None, tool("compact")) is False
+    assert _sandboxed_in_code_mode(None, tool("use_skill")) is False
     for name in (
         "bash",
         "ls",
@@ -93,12 +94,12 @@ def test_native_mode_default_has_no_codemode_and_all_tools(tmp_path):
     assert "run_code" not in tools
 
 
-def test_code_mode_model_facing_is_exactly_three_tools(tmp_path):
-    """code 模式：模型可见面恰为 run_code + subagent + compact。"""
+def test_code_mode_model_facing_is_exactly_four_tools(tmp_path):
+    """code 模式：模型可见面恰为 run_code + subagent + compact + use_skill。"""
     cfg = make_cfg(tmp_path, tool_mode="code")
     agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))
     assert _has_codemode(agent) is True
-    assert _offered_tools(cfg) == ["compact", "run_code", "subagent"]
+    assert _offered_tools(cfg) == ["compact", "run_code", "subagent", "use_skill"]
 
 
 def test_code_mode_capability_params(tmp_path):
@@ -170,7 +171,8 @@ def test_code_instructions_are_orchestration_style(tmp_path):
     # 沙箱避坑清单（UAT 轨迹里 5 次 retry 的根因，逐条锁定）
     assert "import asyncio" in code and "return_exceptions" in code  # asyncio 需 import + gather kwargs 限制
     assert "time" in code and ("import glob" in code or "不要 `import" in code)  # 计时不可用 + 别 import 模块
-    assert "3 个可见工具" in code and "沙箱函数" in code  # 工具数口径：3 工具 / 21 函数
+    assert "4 个可见工具" in code and "沙箱函数" in code  # 工具数口径：4 工具 / 20 函数
+    assert "use_skill" in code  # use_skill 已移出沙箱，列为原生工具
     assert "速度关键" in code  # 并发约束：把多轮往返压成一轮
     # 公共尾部仍在：memory / 回复长度 / 工作区指令
     assert "index.md" in code and "500" in code
@@ -203,6 +205,8 @@ def test_code_mode_tool_allowlist_still_effective(tmp_path):
 
     assert offered({"subagent"}) == ["run_code", "subagent"]
     assert offered({"compact", "subagent"}) == ["compact", "run_code", "subagent"]
+    # use_skill 是原生工具，白名单含它时作为独立可见工具出现
+    assert offered({"subagent", "use_skill"}) == ["run_code", "subagent", "use_skill"]
     # 折入工具（bash）在白名单里不会变成独立可见工具，只留在 run_code 沙箱内
     assert offered({"bash", "subagent"}) == ["run_code", "subagent"]
 
@@ -228,7 +232,7 @@ def test_code_mode_run_code_concurrent_calls_sandboxed_tool(tmp_path):
     (ret,) = [
         p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart) and p.tool_name == "run_code"
     ]
-    assert state["tools"] == ["compact", "run_code", "subagent"]
+    assert state["tools"] == ["compact", "run_code", "subagent", "use_skill"]
     nested = [c.tool_name for c in (ret.metadata or {}).get("tool_calls", {}).values()]
     assert nested == ["ls", "ls"]  # 两次折入调用都发生
     assert ret.content["result"] > 0

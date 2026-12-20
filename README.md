@@ -219,7 +219,7 @@ uv run vxbot init
 
 `provider_name` 选择模型提供商：`anthropic` / `google`（`gemini`）走对应原生 SDK（`models` 填各自模型名，如 `claude-sonnet-4-5` / `gemini-2.5-pro`）；`openai` 及任何其他名字（`deepseek`、`moonshot`、`vllm`…）按 OpenAI 兼容端点处理（`base_url` 指向兼容接口）。缺省为 `openai`。`agent.compaction_fraction`（或 `AGENT_COMPACTION_FRACTION`）控制上下文裁剪触发阈值（占模型上下文窗比例，缺省 `0.85`）；`agent.context_window`（或 `AGENT_CONTEXT_WINDOW`）是裁剪阈值参照的上下文窗大小（tokens，缺省 `128000`）——自定义模型名（如 `fast`）没有内置 profile 时必靠它，否则不会触发裁剪。
 
-**工具体系模式（`agent.tool_mode` / `AGENT_TOOL_MODE`）**：`native`（默认）把全部 23 个工具直接暴露给模型；`code` 收敛为 `run_code` + `subagent` + `compact` 三个可见工具——其余 21 个工具由模型在 `run_code` 里写 Python 编排调用（基于 `pydantic-ai-harness` 的 `CodeMode` + Monty 沙箱，一次往返可并发/循环调用多个工具、中间结果不进上下文）。`subagent` / `compact` 保持原生（避免沙箱内再开沙箱、压缩与沙箱会话冲突）。默认 `native` 是安全回滚档；切 `code` 前须确保依赖含 `[codemode]` extra（否则 `import CodeMode` 直接失败）。`code` 模式具体编排规则见「内置工具集」一节。
+**工具体系模式（`agent.tool_mode` / `AGENT_TOOL_MODE`）**：`native`（默认）把全部 23 个工具直接暴露给模型；`code` 收敛为 `run_code` + `subagent` + `compact` + `use_skill` 四个可见工具——其余 20 个工具由模型在 `run_code` 里写 Python 编排调用（基于 `pydantic-ai-harness` 的 `CodeMode` + Monty 沙箱，一次往返可并发/循环调用多个工具、中间结果不进上下文）。`subagent` / `compact` / `use_skill` 保持原生（避免沙箱内再开沙箱、压缩与沙箱会话冲突；`use_skill` 加载技能全文是给模型读的指令，直接调用而非在沙箱内处理）。默认 `native` 是安全回滚档；切 `code` 前须确保依赖含 `[codemode]` extra（否则 `import CodeMode` 直接失败）。`code` 模式具体编排规则见「内置工具集」一节。
 
 **工作模型切换**：Agent 内置 `switch_model` 工具（`action=set/list/current/reset`）。默认按会话 scope 切换（写入 `<state_dir>/model_prefs.json` 的 `scopes`，仅本会话生效），`global_scope=True` 写入 `global` 层对所有会话生效；两者都不改 `config.json`，优先级为 `scopes[scope] > global > config.json active_*`。切换在**下次对话**生效（当前 Agent 模型不变）。`vxbot init` 的 Provider 菜单支持增删 provider / 模型与设置工作 provider、工作模型（配置管理，不改写运行期覆盖）。环境变量模式可用 `AGENT_PROVIDERS`（JSON 数组）+ `AGENT_ACTIVE_PROVIDER` / `AGENT_ACTIVE_MODEL` 达到同样效果。
 
@@ -246,7 +246,7 @@ uv run vxbot init
 | `AGENT_LOG_LEVEL` | 日志级别 `DEBUG`/`INFO`/`WARNING`/`ERROR`（`config.json` 的 `agent.log_level` / `--log-level` 优先） | `INFO` |
 | `AGENT_MAX_STEPS` | Agent 最大轮数（每轮可含多个工具调用） | `1000` |
 | `AGENT_SHELL` | 命令执行 shell：`bash` / `cmd` / `powershell` / `auto` | `auto` |
-| `AGENT_TOOL_MODE` | 工具体系：`native`（全部工具原生暴露）/ `code`（收敛为 run_code+subagent+compact，其余折入沙箱）；`config.json` 的 `agent.tool_mode` 优先 | `native` |
+| `AGENT_TOOL_MODE` | 工具体系：`native`（全部工具原生暴露）/ `code`（收敛为 run_code+subagent+compact+use_skill，其余折入沙箱）；`config.json` 的 `agent.tool_mode` 优先 | `native` |
 | `BASH_TIMEOUT` | 单条命令超时（秒） | `60` |
 | `AGENT_OUTPUT_LIMIT` | 单次工具结果截断字符数 | `8000` |
 | `BASH_WORKDIR` | 命令执行工作目录 | 进程当前目录 |
@@ -312,10 +312,10 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 | `cancel_schedule(id, name)` / `list_schedules()` | 取消定时任务（id 或 name 二选一）/ 列出全部定时任务 |
 | `switch_model(provider, model, scope, global_scope, action)` | 切换工作模型（下次对话生效）：`action=set/list/current/reset`。默认按会话 scope 写入 model_prefs.json 的 `scopes`；`global_scope=True` 写 `global` 层对所有会话生效；均不改 config.json |
 
-**CodeMode 工具体系（`agent.tool_mode="code"`）**：默认 `native` 模式下上表工具全部直接暴露给模型。`code` 模式改用 `pydantic-ai-harness` 的 `CodeMode`（Monty 沙箱），模型可见工具收敛为三个：
+**CodeMode 工具体系（`agent.tool_mode="code"`）**：默认 `native` 模式下上表工具全部直接暴露给模型。`code` 模式改用 `pydantic-ai-harness` 的 `CodeMode`（Monty 沙箱），模型可见工具收敛为四个：
 
-- `run_code(code)`：主工具，模型写一段 Python 在沙箱内编排调用下列 21 个工具函数，一次往返可 `asyncio.gather` 并发 / `for` 循环分页，中间结果不进上下文，只回传 `run_code` 返回值。`bash / ls / read_file / glob / grep / write_file / str_replace / web_search / web_fetch / remember / recall / reflex / use_skill / ask_user_question / send_user_file / switch_model / search_work_log / read_work_log / schedule_job / cancel_schedule / list_schedules` 均折入沙箱（函数本体零改动，进度/WorkLog/计费钩子照常触发）。
-- `subagent`、`compact`：保持原生——前者避免"沙箱内再开沙箱"、后者避免运行期压缩与沙箱会话冲突。
+- `run_code(code)`：主工具，模型写一段 Python 在沙箱内编排调用下列 20 个工具函数，一次往返可 `asyncio.gather` 并发 / `for` 循环分页，中间结果不进上下文，只回传 `run_code` 返回值。`bash / ls / read_file / glob / grep / write_file / str_replace / web_search / web_fetch / remember / recall / reflex / ask_user_question / send_user_file / switch_model / search_work_log / read_work_log / schedule_job / cancel_schedule / list_schedules` 均折入沙箱（函数本体零改动，进度/WorkLog/计费钩子照常触发）。
+- `subagent`、`compact`、`use_skill`：保持原生——前两者避免"沙箱内再开沙箱"与运行期压缩冲突；`use_skill` 加载技能全文注入上下文，是给模型读的指令，直接调用而非在沙箱内处理。
 
 编写规则（写入 code 模式 system prompt）：最后一行写**表达式**返回结果（写 `result = ...` 赋值会返回空 `{}`）；长输出自行切片/摘要后再返回；沙箱只跑 Python 标准库子集、不能 import 第三方库，网络/文件必须走上述函数。资源限制：单次 `run_code` 最多 100 次嵌套调用、最长 30 秒、256MiB 内存；`max_retries=3`。灰度期建议单会话验证回复质量后再开大范围；切回 `native` 只需把 `tool_mode` 改回，无需改工具代码。
 
@@ -504,7 +504,7 @@ docker run -d --name vxbot --restart unless-stopped \
 
 ## 当前状态
 
-未发布（`develop` 领先 v0.7.8）：① **CodeMode 工具体系**（v1.0 方案 Step 0~2 落地）——`harness[codemode]` 依赖先行（含 `pydantic-monty`）、`tool_mode` 开关默认 `native` 安全回滚、`code` 模式收敛为 run_code+subagent+compact 三工具（其余 21 个折入沙箱）、编排式 instructions 与 allowlist 交互验证、端到端验证一次 run_code 并发调用折入工具；② 压缩摘要失败降级为纯本地压缩（`FallbackCompaction` 追加无摘要兜底策略），不再因 `UnexpectedModelBehavior` 中断任务；③ 企微答案流式——首条「收到消息，思考中…」占位，agent 用 `run()` + `event_stream_handler` 抓文本增量 emit `answer_delta`，气泡逐块全量替换、按 0.4s 微批防闪屏，finish 前取消定时任务、完整文本兜底不丢尾部；④ 修复代码冗余审查报告的 P0——ruff 5 处 lint、config 两个 env 解析函数合并为 `_parse_json_list_env`，并纠正报告「删除 `EmptyReplyExceeded` 无回归风险」的误判（它是 core.py 在用的对外 re-export，已恢复并加 `__all__`）。432 测试全绿。
+未发布（`develop` 领先 v0.7.8）：① **CodeMode 工具体系**（v1.0 方案 Step 0~2 落地）——`harness[codemode]` 依赖先行（含 `pydantic-monty`）、`tool_mode` 开关默认 `native` 安全回滚、`code` 模式收敛为 run_code+subagent+compact+use_skill 四工具（其余 20 个折入沙箱）、编排式 instructions 与 allowlist 交互验证、端到端验证一次 run_code 并发调用折入工具；② 压缩摘要失败降级为纯本地压缩（`FallbackCompaction` 追加无摘要兜底策略），不再因 `UnexpectedModelBehavior` 中断任务；③ 企微答案流式——首条「收到消息，思考中…」占位，agent 用 `run()` + `event_stream_handler` 抓文本增量 emit `answer_delta`，气泡逐块全量替换、按 0.4s 微批防闪屏，finish 前取消定时任务、完整文本兜底不丢尾部；④ 修复代码冗余审查报告的 P0——ruff 5 处 lint、config 两个 env 解析函数合并为 `_parse_json_list_env`，并纠正报告「删除 `EmptyReplyExceeded` 无回归风险」的误判（它是 core.py 在用的对外 re-export，已恢复并加 `__all__`）。432 测试全绿。
 
 v0.7.8：发布前清理——压缩测试限值改 token 口径、恢复 pai 再导出（`truncate_by_rounds` / `make_index_injector`）、ruff import 排序、uv.lock 归位。此前同批：压缩层迁至官方 `pydantic-ai-harness`（`TieredCompaction` / `FallbackCompaction` / `SlidingWindowCompaction`），旧 `VxHarness` 拆成 `vxbot.capabilities` 下四个独立 capability；多 provider / 多 model 与 `switch_model`（全局 + 会话覆盖，不写 config.json）；subagent 支持指定 provider/model 与工具白名单；定时任务静默失效三连修、WeComPlugin.start 不再驱动长连接。注：所有 tag 的 pyproject 版本此前一直是 0.7.7，本次统一为 0.7.8。
 

@@ -50,12 +50,13 @@ SHELL_HINTS = {
     SHELL_POWERSHELL: "要执行的 PowerShell 命令（支持管道与 cmdlet；不要写 bash 语法）。",
 }
 
-# CodeMode 折入选择器：原生面只保留 subagent + compact，其余 21 个工具折入沙箱。
+# CodeMode 折入选择器：原生面保留 subagent + compact + use_skill，其余 20 个工具折入沙箱。
 # - subagent：内部会 build_agent(allow_subagent=False)，留原生避免"沙箱内再开沙箱"，
 #   且 tool_allowlist 裁剪保持在原生层、不受 CodeMode wrapper 干扰。
 # - compact：运行期压缩控制，run_code 执行中途压缩会与沙箱会话/消息视图冲突。
+# - use_skill：加载技能全文注入上下文，是给模型读的指令而非待处理数据，留原生直接调用。
 # 23 个工具均为普通 @agent.tool（无 requires_approval / model_facing），可按名字自由判定。
-_CODE_MODE_NATIVE_TOOLS = frozenset({"subagent", "compact"})
+_CODE_MODE_NATIVE_TOOLS = frozenset({"subagent", "compact", "use_skill"})
 
 
 def _sandboxed_in_code_mode(ctx: Any, tool_def: Any) -> bool:
@@ -296,12 +297,12 @@ def load_workspace_instructions(workdir: Path | None) -> str:
     )
 
 
-# code 模式函数目录：21 个折入 run_code 沙箱的工具，按用途分组。
-# 供 build_instructions 生成编排提示；原生面 subagent/compact 不在此列。
+# code 模式函数目录：20 个折入 run_code 沙箱的工具，按用途分组。
+# 供 build_instructions 生成编排提示；原生面 subagent/compact/use_skill 不在此列。
 _CODE_MODE_FUNCTION_CATALOG = """\
 - 文件与命令：bash(command, description) / ls(path) / read_file(path, offset, limit) / glob(pattern, path) / grep(pattern, path, ...) / write_file(path, content) / str_replace(path, old, new, replace_all)
 - 网络：web_search(query, engine, max_results) / web_fetch(url)
-- 记忆与技能：remember(...) / recall(...) / reflex() / use_skill(id)
+- 记忆：remember(...) / recall(...) / reflex()
 - 交互与控制：ask_user_question(...) / send_user_file(path) / switch_model(...)
 - 工作日志：search_work_log(query, top_k) / read_work_log(id, offset, limit)
 - 定时任务：schedule_job(...) / cancel_schedule(id, name) / list_schedules()"""
@@ -319,11 +320,11 @@ def build_instructions(shell: str, workdir: Path | None = None, tool_mode: str =
         return f"""你是一个编码 Agent（CodeMode 工具体系）。
 框架自动注入长期记忆索引（memory/index.md）与工作区指令（如存在 AGENTS.md），上下文接近上限时自动裁剪。你负责拆解任务、用 Python 编排工具、判断何时完成。
 
-你只有 3 个可见工具：run_code（主工具）、subagent、compact。
+你只有 4 个可见工具：run_code（主工具）、subagent、compact、use_skill。
 - run_code：写一段 Python，在沙箱内调用下面的函数完成任务。一次 run_code 内可并发/循环调用多个函数；中间结果不进入对话上下文，只回传 run_code 的返回值。
-- subagent、compact 是原生工具，直接调用，不要写进 run_code 里（subagent 派生子代理，compact 是运行期压缩）。
+- subagent、compact、use_skill 是原生工具，直接调用，不要写进 run_code 里（subagent 派生子代理，compact 是运行期压缩，use_skill 加载技能全文到上下文）。
 
-run_code 内可调用的沙箱函数（21 个，均为异步函数，按名字 await 调用）：
+run_code 内可调用的沙箱函数（20 个，均为异步函数，按名字 await 调用）：
 {_CODE_MODE_FUNCTION_CATALOG}
 
 run_code 编写规则（务必遵守）：
@@ -337,9 +338,9 @@ run_code 编写规则（务必遵守）：
 - `asyncio` 需先 `import asyncio` 才能用 `asyncio.gather`；`asyncio.gather` 只接受位置参数，【不支持】`return_exceptions=True` 等关键字参数。要容错就自己写 `async def safe(x):\n    try:\n        return await x\n    except Exception as e:\n        return str(e)` 再把协程包进去 gather。
 - `time`/`datetime` 计时不可用（`time.monotonic()` 会报错）；不要为了计时写这类代码。
 - 不要 `import glob` / `import os` 等模块拿文件列表——沙箱里没有这些模块；直接用上面注入的 `glob(pattern=...)` / `ls(path=...)` / `read_file(path=...)` 函数。
-- 沙箱只有上面列出的 21 个函数 + 标准库子集；拿不准能否 import 的模块，一律改用注入函数或用 `bash(command=...)` 执行。
+- 沙箱只有上面列出的 20 个函数 + 标准库子集；拿不准能否 import 的模块，一律改用注入函数或用 `bash(command=...)` 执行。
 
-关于"你有几个工具"这类问题：回答 3 个可见工具（run_code / subagent / compact）；run_code 内那 21 个是【沙箱函数】不是工具，不要把源码里 `@agent.tool` 的注册数（23）当成工具数。
+关于"你有几个工具"这类问题：回答 4 个可见工具（run_code / subagent / compact / use_skill）；run_code 内那 20 个是【沙箱函数】不是工具，不要把源码里 `@agent.tool` 的注册数（23）当成工具数。
 
 示例（并发搜索并汇总）：
     import asyncio
@@ -445,7 +446,7 @@ def build_agent(
         ProcessHistory(processor=make_index_injector(_wiki_bundle(cfg))),
     ]
 
-    # 工具体系模式：code 模式把 21 个工具折入 run_code 沙箱，原生面只留 subagent + compact。
+    # 工具体系模式：code 模式把 20 个工具折入 run_code 沙箱，原生面只留 subagent + compact + use_skill。
     # 默认 native（安全回滚）；CodeMode 作为 outermost capability，框架 get_ordering() 自动排序。
     if tool_mode == "code":
         capabilities.append(
