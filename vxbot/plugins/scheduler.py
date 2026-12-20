@@ -1,7 +1,9 @@
 """SchedulerPlugin：定时任务（once/interval/cron，cron 精确到秒）→ 运行 Python 脚本 → 按 mode 分派。
 
 - type + kwargs：once={"at":ts}、interval={"seconds":n}、cron={"expr":"秒 分 时 日 月 周"}；
-- mode=prompt：脚本 stdout 作为提示词交给 LLM；mode=notify：stdout 直接发给 target；
+- mode=prompt：脚本 stdout 作为提示词交给 LLM（独立 scheduler:<job.id> 会话）；
+- mode=steer：同 prompt 但把提示词注入 target 指定的既有会话（当前聊天 scope），agent 带上下文处理并回复；
+- mode=notify：stdout 直接发给 target（不经模型）；
 - on_error=silent/notify：脚本失败/超时是否推送错误摘要；
 - start_time/end_time 有效期窗口（None 不限）；id 由系统生成；name 唯一；remark 审计；
 - 任务持久化在 events.db 的 schedules 表（由 EventStore 提供），进程重启恢复；
@@ -27,7 +29,7 @@ from ..util import redact_secrets
 logger = logging.getLogger(__name__)
 
 JOB_KINDS = ("once", "interval", "cron")
-MODES = ("prompt", "notify")
+MODES = ("prompt", "notify", "steer")
 ERROR_MODES = ("silent", "notify")
 CRON_FIELDS = 6  # 秒 分 时 日 月 周
 
@@ -413,7 +415,7 @@ class SchedulerPlugin(BusPlugin):
         out = redact_secrets(stdout).strip()
         used_llm = False
         if out:
-            if job.mode == "prompt":
+            if job.mode in ("prompt", "steer"):
                 used_llm = True
                 prompt = (
                     f"[定时任务触发] 任务名：{job.name}\n任务备注：{job.remark or '（无）'}\n"

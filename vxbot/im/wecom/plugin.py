@@ -36,6 +36,7 @@ class WeComPlugin(BusPlugin):
         return "已发送到企微" if ok else "企微发送失败"
 
     async def start(self) -> None:
+        self._register_sender()  # 兜底：__init__ 时 dispatcher 可能尚未注册，启动时补一次
         # 长连接由 serve() 的 supervise(bridge.run) 驱动。此前这里直接
         # await self.bridge.run()——长连接主循环永不返回，导致
         # bus.start_plugins() 卡死在首个插件，后续 task_runner/outbound/

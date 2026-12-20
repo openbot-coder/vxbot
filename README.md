@@ -319,7 +319,7 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 
 编写规则（写入 code 模式 system prompt）：最后一行写**表达式**返回结果（写 `result = ...` 赋值会返回空 `{}`）；长输出自行切片/摘要后再返回；沙箱只跑 Python 标准库子集、不能 import 第三方库，网络/文件必须走上述函数。资源限制：单次 `run_code` 最多 100 次嵌套调用、最长 30 秒、256MiB 内存；`max_retries=3`。灰度期建议单会话验证回复质量后再开大范围；切回 `native` 只需把 `tool_mode` 改回，无需改工具代码。
 
-**定时任务 kwargs**：`once={"at": Unix时间戳}`；`interval={"seconds": 秒数}`；`cron={"expr": "秒 分 时 日 月 周"}`（6 字段，支持 `*` / 单值 / 逗号列表 / `*/N`，如 `0 0 9 * * *` = 每天 09:00:00，`*/5 * * * * *` = 每 5 秒）。`mode="notify"` 时脚本 stdout 直接发给用户（零 LLM 成本）；`mode="prompt"` 时 stdout 作为提示词交给模型。`on_error="notify"` 可在脚本失败时收到报警。`start_time`/`end_time` 为 Unix 时间戳有效期，留空不限。
+**定时任务 kwargs**：`once={"at": Unix时间戳}`；`interval={"seconds": 秒数}`；`cron={"expr": "秒 分 时 日 月 周"}`（6 字段，支持 `*` / 单值 / 逗号列表 / `*/N`，如 `0 0 9 * * *` = 每天 09:00:00，`*/5 * * * * *` = 每 5 秒）。`mode="notify"` 时脚本 stdout 直接发给用户（零 LLM 成本）；`mode="prompt"` 时 stdout 作为提示词交给模型（独立 `scheduler:<job.id>` 会话）；`mode="steer"` 时把 stdout 作为提示词注入 `target` 指定的**既有会话**（就是创建任务时的聊天 scope），agent 带着该会话上下文处理、历史写回同一会话，适合"到点在当前对话里提醒/跟进"这类需要上下文的后台任务。`on_error="notify"` 可在脚本失败时收到报警。`start_time`/`end_time` 为 Unix 时间戳有效期，留空不限。
 
 文件路径相对工作目录解析（与 `bash` 一致），绝对路径照常可用；所有工具结果均按 `agent.output_limit` 截断，并在 tool result、`outputs` 落盘与企微最终回复三处统一脱敏。联网工具支持代理与超时等配置（见下表）。长任务进度显示 `context: N%` 占用率，压缩开始/完成有可见提示（绕过 5 秒节流）；模型答案文本走独立的 `answer_delta` 流式通道，按 0.4s 微批刷气泡（见企微长连接接入一节）。
 
@@ -334,7 +334,7 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 - **events.db**：`<state_dir>/events.db`，统一存事件，写入前脱敏；对话历史与审计共用同一库，不再有单独 worklog 文件。
 - **插件**：`BusPlugin` 自描述 `topics`，显式 `bus.register(plugin)`；`bus.load_plugin('module:Class', **options)` 配置驱动加载；`bus.reload_plugin(spec, plugin_name)` 热插拔（停旧→卸载→加载→启动）。配置来源必须可信（会执行任意代码）。
 - **内置插件**：`TaskRunnerPlugin`（core，订阅 `im.message`）、`WeComPlugin`（企微长连接 + 出站 sender）、`OutboundDispatcher`（按 `target` 前缀路由出站）、`SchedulerPlugin`（定时任务，cron 精确到秒，见下）。
-- **定时任务**：`SchedulerPlugin` 运行 Python 脚本 → stdout 按 `mode` 分派（`notify` 直发出站 / `prompt` 交模型处理）→ `OutboundDispatcher` 推到渠道；任务持久化在 `events.db` 的 `schedules` 表，重启恢复；每次执行写 `scheduled_job.executed` 审计事件。脚本可用环境变量 `VXBOT_JOB_ID` / `VXBOT_JOB_NAME` / `VXBOT_JOB_TARGET` 感知上下文。并发上限默认 2、脚本超时 120s。
+- **定时任务**：`SchedulerPlugin` 运行 Python 脚本 → stdout 按 `mode` 分派（`notify` 直发出站 / `prompt` 独立会话交模型 / `steer` 注入既有会话带上下文处理）→ `OutboundDispatcher` 推到渠道（dispatcher 先于 WeComPlugin 注册，避免 sender 静默失败导致提醒丢失）；任务持久化在 `events.db` 的 `schedules` 表，重启恢复；每次执行写 `scheduled_job.executed` 审计事件。脚本可用环境变量 `VXBOT_JOB_ID` / `VXBOT_JOB_NAME` / `VXBOT_JOB_TARGET` 感知上下文。并发上限默认 2、脚本超时 120s。
 - **多渠道插件**（v0.6.9）：`TelegramPlugin`（primp Bot API 长轮询）、`EmailPlugin`（IMAP 收 + SMTP 发）、`WebhookPlugin`（HTTP POST 收）；入站转 `im.message`，出站经 `OutboundDispatcher` 按 `target` 路由。
 - **EventBackend**：Protocol 抽象 `publish/subscribe/drain`，默认 `InProcessBackend`；`NATSBackend`（可选依赖 `nats-py`，延迟导入）可切换，可靠性语义由 backend 自己负责。
 
@@ -500,7 +500,7 @@ docker run -d --name vxbot --restart unless-stopped \
 7. **容器内 `.env`、环境变量和绑定挂载的目录对 Agent 完全可读**：模型可自行 `cat .env`，输出会进入日志、LLM 上下文，并可能经企业微信回复外发。只放可泄露的凭据，并限制出站网络。
 8. 代码内已限制单条命令超时、Agent 最大轮数和输出长度，但这些不是权限边界；危险操作仍需人工确认或审计日志。
 9. 配置文件、会话库、日志、工具输出与 memory 知识库已设为仅属主可读写（0600/0700），容器以非 root（uid 1000）运行；但 Agent 进程自身仍可读进程内的一切，不要把更高权限的凭据放进来。人工编辑 memory/ 需以 qbot/机器人同 uid 操作（或进入容器用 sudo）。
-10. **定时任务脚本以工作目录权限后台无人值守运行**：只创建来源可信的脚本；脚本路径被限制在工作目录内、超时 120s、输出上限并按 `output_limit` 截断。脚本 stdout 在进入 LLM 上下文或发送给用户前会脱敏，但脱敏不是唯一防线——不要在脚本里打印凭据。`mode="prompt"` 会调用模型产生费用。
+10. **定时任务脚本以工作目录权限后台无人值守运行**：只创建来源可信的脚本；脚本路径被限制在工作目录内、超时 120s、输出上限并按 `output_limit` 截断。脚本 stdout 在进入 LLM 上下文或发送给用户前会脱敏，但脱敏不是唯一防线——不要在脚本里打印凭据。`mode="prompt"` / `mode="steer"` 会调用模型产生费用。
 
 ## 当前状态
 

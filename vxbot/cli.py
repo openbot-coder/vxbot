@@ -56,6 +56,13 @@ def build_plugins(cfg, bus) -> None:
     from .plugins import OutboundDispatcher, TaskRunnerPlugin
     from .plugins.scheduler import SchedulerPlugin
 
+    # OutboundDispatcher 必须先于 WeComPlugin 注册：WeComPlugin.__init__ 会立即
+    # 向它注册渠道 sender；若 dispatcher 尚未挂到 bus._plugins，注册静默失败，
+    # 之后所有 outbound（scheduler notify/steer/prompt 的结果）都会被静默丢弃
+    # （2026-12-20「1 分钟后提醒」未送达根因）。
+    dispatcher = OutboundDispatcher(bus)
+    bus.register(dispatcher)
+
     has_wecom = bool(getattr(cfg, "wecom_bot_id", "") and getattr(cfg, "wecom_secret", ""))
     if has_wecom:
         wecom = WeComPlugin(bus, cfg)
@@ -63,7 +70,7 @@ def build_plugins(cfg, bus) -> None:
         bus.register(TaskRunnerPlugin(bus, cfg, im_factory=wecom.bridge.channel_for))
     else:
         bus.register(TaskRunnerPlugin(bus, cfg, im_factory=None))
-    bus.register(OutboundDispatcher(bus))
+    logger.info(f"出站渠道注册：{sorted(getattr(dispatcher, '_channels', {}).keys())}")
 
     from .agent.core import run_agent
     from .bus import EventEnvelope as _Envelope
@@ -75,7 +82,11 @@ def build_plugins(cfg, bus) -> None:
     bus.register_store(event_store)  # 让 scheduled_job.executed 等审计事件真正落盘（此前 events.db 一直是空的）
 
     async def _scheduled_prompt(prompt: str, job) -> None:
-        result = await run_agent(prompt, cfg, scope=f"scheduler:{job.id}")
+        # steer 模式：注入 target 指定的既有会话（就是创建任务时的聊天 scope），
+        # agent 带该会话上下文处理、历史写回同一会话；prompt 模式：每任务独立
+        # scheduler:<job.id> 会话，互不污染。两者结果都仍走 outbound 发给用户。
+        scope = job.target if job.mode == "steer" and job.target else f"scheduler:{job.id}"
+        result = await run_agent(prompt, cfg, scope=scope)
         from .plugins.scheduler import resolve_target
 
         await bus.publish(

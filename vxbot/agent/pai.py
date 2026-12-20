@@ -997,7 +997,7 @@ def build_agent(
         end_time: float | None = None,
         target: str = "",
     ) -> str:
-        """创建定时任务：到点运行脚本，stdout 按 mode 分派（prompt=交给模型，notify=直接发用户）。"""
+        """创建定时任务：到点运行脚本，stdout 按 mode 分派（prompt=独立会话交给模型，steer=注入当前会话带上下文处理，notify=直接发用户）。"""
         scheduler = ctx.deps.scheduler
         if scheduler is None:
             from ..plugins.scheduler import get_current_scheduler

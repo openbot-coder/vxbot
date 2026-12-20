@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from ..bus import BusPlugin, EventBus, EventEnvelope
+
+logger = logging.getLogger(__name__)
 
 
 class OutboundDispatcher(BusPlugin):
@@ -28,6 +31,8 @@ class OutboundDispatcher(BusPlugin):
             prefix, address = target.split(":", 1)
             sender = self._channels.get(prefix)
         if sender is None:
+            # 静默丢弃曾让「定时提醒没收到」极难排查，必须留痕
+            logger.warning(f"outbound 无可用渠道，消息被丢弃：target={target!r}")
             return
         payload = envelope.payload
         if isinstance(payload, str):
