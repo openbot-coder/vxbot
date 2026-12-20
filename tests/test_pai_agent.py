@@ -115,6 +115,43 @@ def test_build_agent_compaction_threshold_uses_context_window(tmp_path):
     assert fallback.context_window == 128000
 
 
+def test_compaction_fallback_chain_has_local_fallback(tmp_path):
+    """摘要模型失败时须能降级：fallback_chain 最后一个策略不含 SummarizingCompaction。
+
+    回归 issue：FallbackCompaction 直接调 TieredCompaction.compact() 不传 skip_on，
+    摘要 tier 抛 UnexpectedModelBehavior(retries 耗尽) 时若无下一个策略便冒泡到
+    run_agent，导致整个任务失败。兜底策略（纯本地 tier）保证任务不中断。
+    """
+    from pydantic_ai_harness.compaction import FallbackCompaction, SummarizingCompaction, TieredCompaction
+
+    def find_fallback(agent):
+        def walk(cap):
+            if isinstance(cap, FallbackCompaction):
+                return cap
+            for sub in getattr(cap, "capabilities", None) or []:
+                found = walk(sub)
+                if found is not None:
+                    return found
+            return None
+        found = walk(agent.root_capability)
+        assert found is not None, "FallbackCompaction not found"
+        return found
+
+    # 默认开启摘要：优先含摘要策略 + 纯本地兜底策略
+    agent = build_agent(make_cfg(tmp_path), model=FunctionModel(function=lambda m, i: None))
+    chain = find_fallback(agent).fallback_chain
+    assert len(chain) == 2
+    assert all(isinstance(s, TieredCompaction) for s in chain)
+    assert any(isinstance(t, SummarizingCompaction) for t in chain[0].tiers), "首个策略应含摘要 tier"
+    assert not any(isinstance(t, SummarizingCompaction) for t in chain[-1].tiers), "兜底策略不应调用模型摘要"
+
+    # 关闭摘要：只保留一个纯本地策略（无摘要失败风险，无需兜底）
+    agent = build_agent(make_cfg(tmp_path, compaction_summary=False), model=FunctionModel(function=lambda m, i: None))
+    chain = find_fallback(agent).fallback_chain
+    assert len(chain) == 1
+    assert not any(isinstance(t, SummarizingCompaction) for t in chain[0].tiers)
+
+
 def test_harness_captures_thinking_into_progress(tmp_path):
     """模型 ThinkingPart 进入 last_thinking，并随工具进度一并上报。"""
     from pydantic_ai.messages import ThinkingPart

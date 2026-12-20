@@ -327,8 +327,8 @@ def build_agent(
         max_summary_tokens=1024,
         retries=2,
     )
-    # 从便宜到贵：钳制超长单条 → 去重读文件 → 清旧工具结果 →（可选）摘要。
-    tiers: list[Any] = [
+    # 从便宜到贵：钳制超长单条 → 去重读文件 → 清旧工具结果（纯本地，不调用模型）。
+    local_tiers: list[Any] = [
         ClampOversizedMessages(
             max_part_chars=20000,
             keep_head_chars=2000,
@@ -337,8 +337,21 @@ def build_agent(
         DeduplicateFileReads(file_key=read_file_key),
         ClearToolResults(keep_pairs=3),
     ]
+
+    # FallbackCompaction 的兜底链：优先带摘要（高质量），摘要模型失败时降级到纯本地压缩。
+    # 关键：TieredCompaction.compact() 被 FallbackCompaction 直接调用时不传 skip_on，
+    # 摘要 tier 抛的 UnexpectedModelBehavior（retries 耗尽）会冒泡；只放一个策略时
+    # FallbackCompaction 无下一个策略可退，便把错误抛给 run_agent，导致整个任务失败。
+    # 追加一个「不含摘要」的纯本地策略作兜底，摘要失败即降级，任务不中断。
+    def _tiered(ts: list[Any]) -> TieredCompaction:
+        return TieredCompaction(tiers=ts, target_fraction=target_fraction, context_window=window)
+
+    fallback_chain: list[TieredCompaction] = []
     if want_summary:
-        tiers.append(summarizer)
+        fallback_chain.append(_tiered([*local_tiers, summarizer]))
+        fallback_chain.append(_tiered(list(local_tiers)))  # 摘要失败兜底：纯本地压缩
+    else:
+        fallback_chain.append(_tiered(list(local_tiers)))
 
     # 编排语义：原 VxHarness 已拆为 4 个 harness 风格的独立 capability：
     # - SteerCapability：steer 注入 + step 计数（before_model_request）
@@ -361,7 +374,7 @@ def build_agent(
             preserve_first_user_message=True,
         ),
         FallbackCompaction(
-            fallback_chain=[TieredCompaction(tiers=tiers, target_fraction=target_fraction, context_window=window)],
+            fallback_chain=fallback_chain,
             max_fraction=trigger_fraction,
             context_window=window,
         ),
