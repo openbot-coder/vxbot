@@ -11,7 +11,8 @@ dependencies = [
     "openai>=3.66.0",
     "pydantic-ai==2.80.0",
     # 官方 harness 压缩能力：版本与 pydantic-ai 严格对齐（0.80.0 ↔ 2.80.0）
-    "pydantic-ai-harness==0.80.0",
+    # [codemode] extra 提供 pydantic-monty（CodeMode 沙箱引擎），缺它会在 import CodeMode 时直接 ImportError
+    "pydantic-ai-harness[codemode]==0.80.0",
     "primp>=2.0.2",
     "pyyaml>=6.0.2",
     "qrcode>=7.4",
