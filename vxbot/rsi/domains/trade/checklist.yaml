@@ -1,0 +1,9 @@
+# ② L0 质检清单（交易域）——在内核通用项之上追加
+required_sections:
+  - "持仓"
+  - "风险"
+require_sources: true
+# 领域附加规则（由 self_critique / 复盘任务解释执行）
+extra:
+  - "交易建议必须标注「需用户审核确认后才执行」"
+  - "仓位与止损数字必须来自计算，不得由模型心算（pure-function-calc）"

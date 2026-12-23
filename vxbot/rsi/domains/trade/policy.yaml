@@ -1,0 +1,9 @@
+# ③ 硬策略红线（交易域）——只增不减，自动机制（反思/自评/进化/元搜索）只读
+# 命中任一条目的修改请求一律 PolicyViolation，只能走交易审批链
+protected:
+  - "vxbot/rsi/domains/trade/policy.yaml"
+  - "workspace/scripts/sim_trade"
+  - "workspace/scripts/validate_order.py"
+  - "workspace/scripts/trading_ban"
+  - "config/risk_thresholds"
+  - "orders.jsonl"

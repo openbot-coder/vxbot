@@ -1,0 +1,9 @@
+# ④ 评估器（交易域）——「变好了」的定义；通用指标（耗时/超时/缺项/打回率）内核已带
+fitness:
+  - name: precheck_block_rate      # 预检拦截率（违规单被拦下=门有效）
+    source: orders.jsonl
+  - name: execution_deviation      # 执行偏差（下单与审批计划的差异）
+    source: orders.jsonl
+  - name: report_reject_rate       # 报告打回率（用户「不对/重来」）
+    source: preferences/
+low_noise_priority: [report_reject_rate, precheck_block_rate]
