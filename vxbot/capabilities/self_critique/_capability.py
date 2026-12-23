@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -154,4 +155,4 @@ class SelfCritique(AbstractCapability[Any]):
                 new_parts.append(part)
         if not replaced:
             new_parts.append(TextPart(content=text))
-        return response.model_copy(update={"parts": new_parts})
+        return replace(response, parts=new_parts)

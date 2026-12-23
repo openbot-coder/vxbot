@@ -192,7 +192,7 @@ def atomic_write(path: Path, text: str) -> None:
                     except OSError:  # Windows 句柄未释放，交给系统回收
                         pass
             return
-        except PermissionError:  # Windows 并发写同目标：短暂文件锁，重试
+        except PermissionError:  # pragma: no cover - Windows 并发写同目标：短暂文件锁，重试
             if attempt == 9:  # pragma: no cover - 10 次重试仍失败（极端 IO 故障）
                 raise
             time.sleep(0.01 * (attempt + 1))

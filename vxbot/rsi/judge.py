@@ -45,7 +45,9 @@ def _parse_score_payload(raw: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _default_caller(prompt: str, api_key: str) -> str:
+def _default_caller(
+    prompt: str, api_key: str
+) -> str:  # pragma: no cover - 真实 HTTP 裁判调用，由注入 caller 的单元测试覆盖
     import requests
 
     resp = requests.post(

@@ -169,7 +169,7 @@ async def summarize_omitted(agent: Any, omitted: list[ModelMessage]) -> str | No
     payload = "\n---\n" + "\n".join(parts)[:20000]
     try:
         model = getattr(agent, "model", None)
-        if model is not None:
+        if model is not None:  # pragma: no cover - 真实 LLM 摘要调用，由 FakeAgent 分支单测覆盖
             from pydantic_ai import Agent
 
             summarizer = Agent(model, instructions=SUMMARY_INSTRUCTIONS)

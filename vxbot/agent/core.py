@@ -73,7 +73,7 @@ def downsample_image(data: bytes, max_side: int = 1280, quality: int = 85) -> by
         from PIL import Image
     except ImportError:  # pragma: no cover - 无 Pillow 时放行原图
         return data
-    try:
+    try:  # pragma: no cover - Pillow 为可选依赖，CI 环境不安装
         img = Image.open(BytesIO(data))
         img.thumbnail((max_side, max_side))
         if img.mode not in ("RGB", "L", "RGBA"):
