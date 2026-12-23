@@ -627,9 +627,7 @@ class WeComBridge(IMAdapter):
                 await self._reply(frame, "✓ 已收到回答，正在继续…", session.stream_id, True)
                 return
             task = self._build_task(chattype, chat, user, text, attachments)
-            if not await self._reply(
-                frame, "收到消息，思考中…", session.stream_id
-            ):  # pragma: no cover - 确认发送失败
+            if not await self._reply(frame, "收到消息，思考中…", session.stream_id):  # pragma: no cover - 确认发送失败
                 return
             key = msgid or generate_req_id("msg")
             self.sessions[key] = session

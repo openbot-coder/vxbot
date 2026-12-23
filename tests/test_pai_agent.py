@@ -9,7 +9,6 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
 from tests._stream_helper import streamable_model
-
 from vxbot.agent.pai import AgentDeps, build_agent, build_model
 
 
@@ -133,6 +132,7 @@ def test_compaction_fallback_chain_has_local_fallback(tmp_path):
                 if found is not None:
                     return found
             return None
+
         found = walk(agent.root_capability)
         assert found is not None, "FallbackCompaction not found"
         return found

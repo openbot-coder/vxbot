@@ -262,7 +262,9 @@ def _summary_flag(value: object, default: bool = True) -> bool:
 
 def load_config() -> Config:
     """环境变量模式：Docker/一次性任务用。"""
-    provider_specs = [_normalize_provider_spec(p) for p in _parse_providers_env(os.environ.get("AGENT_PROVIDERS") or "")]
+    provider_specs = [
+        _normalize_provider_spec(p) for p in _parse_providers_env(os.environ.get("AGENT_PROVIDERS") or "")
+    ]
     if provider_specs:
         # 多 provider 环境模式：api_key 取自活动 provider，不强制 OPENAI_API_KEY
         _, prov = resolve_provider_fields(

@@ -50,7 +50,7 @@ def _write_prefs(state_dir: Path | str, prefs: dict[str, Any]) -> None:
     tmp.write_text(json.dumps(prefs, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     try:  # pragma: no cover - 平台 chmod 限制
         tmp.chmod(0o600)
-    except OSError:
+    except OSError:  # pragma: no cover - 平台 chmod 限制
         pass
     os.replace(tmp, path)
 

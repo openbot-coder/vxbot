@@ -264,16 +264,14 @@ def test_steer_mode_injects_target_session(tmp_path):
     plugin = SchedulerPlugin(bus, workdir=tmp_path, on_prompt=lambda p, j: seen.append(j.mode))
     script = tmp_path / "job.py"
     script.write_text("print('data')", encoding="utf-8")
-    job, err = plugin.create(
-        "once", "st", str(script), {"at": 1}, mode="steer", target="aib4Yx:single:u1"
-    )
+    job, err = plugin.create("once", "st", str(script), {"at": 1}, mode="steer", target="aib4Yx:single:u1")
     assert err == "" and job is not None
     asyncio.run(plugin.execute(job))
     assert seen == ["steer"]  # steer 与 prompt 一样走 on_prompt（而非直接 outbound）
 
     # cli 层：steer → scope=job.target；prompt → scope=scheduler:<job.id>
-    from vxbot.cli import build_plugins
     import vxbot.agent.core as core_mod
+    from vxbot.cli import build_plugins
 
     cfg = make_cfg(tmp_path)
     for k, v in {
@@ -296,12 +294,8 @@ def test_steer_mode_injects_target_session(tmp_path):
         b2 = EventBus()
         build_plugins(cfg, b2)
         scheduler = b2._plugins["scheduler"]
-        sjob, _ = scheduler.create(
-            "once", "st2", str(script), {"at": 1}, mode="steer", target="aib4Yx:single:u1"
-        )
-        pjob, _ = scheduler.create(
-            "once", "pr", str(script), {"at": 1}, mode="prompt", target="wecom:u"
-        )
+        sjob, _ = scheduler.create("once", "st2", str(script), {"at": 1}, mode="steer", target="aib4Yx:single:u1")
+        pjob, _ = scheduler.create("once", "pr", str(script), {"at": 1}, mode="prompt", target="wecom:u")
         asyncio.run(scheduler.on_prompt("p1", sjob))
         asyncio.run(scheduler.on_prompt("p2", pjob))
     finally:
@@ -336,6 +330,7 @@ def test_dispatcher_registered_before_wecom_sender(tmp_path):
 def test_outbound_dropped_without_channel_logs_warning(tmp_path, caplog):
     """outbound 无渠道时不再静默丢弃，而是打 warning 留痕。"""
     import logging
+
     from vxbot.bus import EventEnvelope
     from vxbot.plugins.dispatcher import OutboundDispatcher
 

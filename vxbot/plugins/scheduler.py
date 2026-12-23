@@ -354,7 +354,9 @@ class SchedulerPlugin(BusPlugin):
                             await self.bus.publish(
                                 EventEnvelope(
                                     topic="outbound",
-                                    payload=f"[定时任务失败] {job.name}（{job.remark or job.id}）：{error}"[: self.output_limit],
+                                    payload=f"[定时任务失败] {job.name}（{job.remark or job.id}）：{error}"[
+                                        : self.output_limit
+                                    ],
                                     source="scheduler",
                                     target=resolve_target(self.bus, job.target),
                                     correlation_id=job.id,

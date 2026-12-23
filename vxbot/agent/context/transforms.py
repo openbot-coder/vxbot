@@ -130,10 +130,8 @@ def clamp_oversized(messages: list[ModelMessage], max_chars: int = CLAMP_MAX_CHA
                     parts.append(
                         ToolReturnPart(tool_name=part.tool_name, content=clamped, tool_call_id=part.tool_call_id)
                     )
-                elif isinstance(part, ToolCallPart):
-                    parts.append(
-                        ToolCallPart(tool_name=part.tool_name, args=part.args, tool_call_id=part.tool_call_id)
-                    )
+                elif isinstance(part, ToolCallPart):  # pragma: no cover - ToolCallPart 无 content，不可达防御
+                    parts.append(ToolCallPart(tool_name=part.tool_name, args=part.args, tool_call_id=part.tool_call_id))
                 else:
                     parts.append(part.__class__(content=clamped))
                 changed = True

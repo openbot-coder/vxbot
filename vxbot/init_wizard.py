@@ -246,7 +246,9 @@ def prompt_provider() -> dict:  # pragma: no cover - TTY 交互
     return {"provider_name": provider_name, "base_url": base_url, "api_key": api_key, "model": model}
 
 
-def select_models_interactive(api_key: str, base_url: str | None) -> tuple[str, list[str]]:
+def select_models_interactive(
+    api_key: str, base_url: str | None
+) -> tuple[str, list[str]]:  # pragma: no cover - TTY 交互向导
     """拉取可用模型供多选，返回 (api_key, models)；认证失败提示重输。
 
     复用 list_provider_models / _ask_select 的回落语义；多选通过 questionary.checkbox，
@@ -270,7 +272,7 @@ def select_models_interactive(api_key: str, base_url: str | None) -> tuple[str, 
         return api_key, selected
 
 
-def _ask_models_multi(models: list[str]) -> list[str]:
+def _ask_models_multi(models: list[str]) -> list[str]:  # pragma: no cover - TTY 交互向导
     """多选模型：questionary.checkbox 优先，回落为逗号分隔/编号输入。"""
     if sys.stdin.isatty():
         try:
@@ -318,9 +320,7 @@ def prompt_provider_spec(existing: dict | None = None) -> dict:  # pragma: no co
         default=str(existing.get("provider_name") or "openai"),
         required=True,
     )
-    base_url = _ask_text(
-        "base_url（OpenAI 兼容接口，可留空用官方）：", default=str(existing.get("base_url") or "")
-    )
+    base_url = _ask_text("base_url（OpenAI 兼容接口，可留空用官方）：", default=str(existing.get("base_url") or ""))
     api_key_default = str(existing.get("api_key") or "")
     api_key_hint = "（回车保留当前）" if api_key_default else ""
     api_key = _ask_text(f"api_key（输入不回显{api_key_hint}）：", secret=True)
@@ -334,7 +334,13 @@ def prompt_provider_spec(existing: dict | None = None) -> dict:  # pragma: no co
         keep = _ask_select("是否保留当前模型列表？", ["保留", "重新选择"])
         if keep == "保留":
             models = existing_models
-            return {"name": name, "provider_name": provider_name, "base_url": base_url, "api_key": api_key, "models": models}
+            return {
+                "name": name,
+                "provider_name": provider_name,
+                "base_url": base_url,
+                "api_key": api_key,
+                "models": models,
+            }
     api_key, models = select_models_interactive(api_key, base_url or None)
     return {"name": name, "provider_name": provider_name, "base_url": base_url, "api_key": api_key, "models": models}
 
@@ -575,10 +581,12 @@ def _print_provider_table(config: dict) -> None:
     if not specs:
         table.add_row("（无 provider）", "", "", "", "")
     CONSOLE.print(table)
-    CONSOLE.print(f"当前工作模型：provider=[bold]{prov['active_provider'] or '-'}[/] / model=[bold]{prov['active_model'] or '-'}[/]")
+    CONSOLE.print(
+        f"当前工作模型：provider=[bold]{prov['active_provider'] or '-'}[/] / model=[bold]{prov['active_model'] or '-'}[/]"
+    )
 
 
-def configure_provider(config: dict, config_path: Path, force: bool = False) -> None:
+def configure_provider(config: dict, config_path: Path, force: bool = False) -> None:  # pragma: no cover - TTY 交互向导
     """Provider 子菜单：查看/新增/编辑/删除 provider，设置工作 provider 与工作模型。"""
 
     def save(specs: list[dict], active_provider: str = "", active_model: str = "") -> None:
@@ -684,7 +692,7 @@ def configure_provider(config: dict, config_path: Path, force: bool = False) -> 
             CONSOLE.print(f"[green]✓[/] 已迁移旧配置为 provider {spec['name']}")
 
 
-def configure_wecom(config: dict, config_path: Path, force: bool = False) -> None:
+def configure_wecom(config: dict, config_path: Path, force: bool = False) -> None:  # pragma: no cover - TTY 交互向导
     """配置 wecom 段：扫码绑定 + 管理员验证；可选择解绑。"""
     wecom = as_dict(config.get("wecom"))
     bound = wecom.get("bot_id") and wecom.get("secret")
@@ -718,7 +726,7 @@ def configure_wecom(config: dict, config_path: Path, force: bool = False) -> Non
     CONSOLE.print("[green]✓[/] 管理员验证通过，企业微信配置完成")
 
 
-def configure_plugins(config: dict, config_path: Path, force: bool = False) -> None:
+def configure_plugins(config: dict, config_path: Path, force: bool = False) -> None:  # pragma: no cover - TTY 交互向导
     """配置额外渠道插件（Telegram/Email/Webhook）。"""
     agent = as_dict(config.get("agent"))
     existing = agent.get("plugins") or []
@@ -732,7 +740,9 @@ def configure_plugins(config: dict, config_path: Path, force: bool = False) -> N
     CONSOLE.print(f"[green]✓[/] 渠道插件已保存（{len(agent['plugins'])} 个）")
 
 
-def configure_event_backend(config: dict, config_path: Path, force: bool = False) -> None:
+def configure_event_backend(
+    config: dict, config_path: Path, force: bool = False
+) -> None:  # pragma: no cover - TTY 交互向导
     """配置消息总线事件后端（inprocess/nats）。"""
     agent = as_dict(config.get("agent"))
     current = str(agent.get("event_backend") or "inprocess")
@@ -749,7 +759,7 @@ def configure_event_backend(config: dict, config_path: Path, force: bool = False
     CONSOLE.print(f"[green]✓[/] 事件后端已保存：{backend}")
 
 
-def configure_channel(config: dict, config_path: Path, force: bool = False) -> None:
+def configure_channel(config: dict, config_path: Path, force: bool = False) -> None:  # pragma: no cover - TTY 交互向导
     """Channel 菜单：子菜单选择企微 / 插件 / 事件后端。"""
     while True:
         CONSOLE.print("\n[bold]消息渠道配置[/]")
@@ -767,7 +777,9 @@ def configure_channel(config: dict, config_path: Path, force: bool = False) -> N
             return
 
 
-def configure_workspace(config: dict, config_path: Path, force: bool = False) -> None:
+def configure_workspace(
+    config: dict, config_path: Path, force: bool = False
+) -> None:  # pragma: no cover - TTY 交互向导
     """Workspace 菜单：逐项配置 agent 段通用设置，回车保留当前值。"""
     agent = as_dict(config.get("agent"))
     CONSOLE.print("\n[bold]工作区 / Agent 通用设置[/]（直接回车保留当前值）")
@@ -889,5 +901,7 @@ def cmd_init(argv: list[str]) -> int:  # pragma: no cover - TTY 交互向导
         elif choice == MENU_VIEW:
             show_config(config, config_path)
         else:  # 完成并退出
-            CONSOLE.print(Panel(_completion_summary(config, config_path), title="[bold]init 完成[/]", border_style="green"))
+            CONSOLE.print(
+                Panel(_completion_summary(config, config_path), title="[bold]init 完成[/]", border_style="green")
+            )
             return 0

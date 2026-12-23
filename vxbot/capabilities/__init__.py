@@ -7,6 +7,7 @@ VxHarness 已拆分废弃，本包是其等价、可组合的官方风格实现�
 
 from .progress import ProgressReporter
 from .reply_guard import EMPTY_LIMIT, EMPTY_NUDGE, TRUNCATION_NUDGE, EmptyReplyExceeded, ReplyGuard
+from .self_critique import SelfCritique
 from .steer import SteerCapability
 from .usage import UsageAccounting
 
@@ -17,6 +18,7 @@ __all__ = [
     "EmptyReplyExceeded",
     "ProgressReporter",
     "ReplyGuard",
+    "SelfCritique",
     "SteerCapability",
     "UsageAccounting",
 ]
