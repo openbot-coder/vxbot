@@ -101,7 +101,10 @@ def _atomic_write(path: Path, content: str) -> None:
 def write_file(path: str, content: str, workdir: Path) -> str:
     """写文件（自动创建父目录），返回路径与字符数。"""
     f = resolve_path(workdir, path)
-    _atomic_write(f, content)
+    try:
+        _atomic_write(f, content)
+    except OSError as e:
+        return f"写入失败：{f}（{e.strerror or e}）。如需写系统路径（/etc 等），请改用 shell 工具配合 sudo。"
     return f"已写入 {f}（{len(content)} 字符）"
 
 
