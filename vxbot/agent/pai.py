@@ -8,9 +8,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -36,6 +38,8 @@ from pydantic_ai_harness.compaction import (
 
 from ..capabilities import ProgressReporter, ReplyGuard, SelfCritique, SteerCapability, UsageAccounting
 from ..config import Config
+from ..rsi.judge import make_judge_fn
+from ..rsi.reflexion import DEFAULT_LESSONS
 from .memory import wiki as wiki_mod
 from .memory import worklog
 from .tools import basic as basic_tools
@@ -120,20 +124,63 @@ def is_index_injection(msg: Any) -> bool:
     )
 
 
-def make_index_injector(bundle: Path | None):
-    """每轮把 memory/index.md 注入消息列表最前；内容不变则原样返回（保 prompt cache）。
+def _read_lessons_brief(path: Path, limit: int = 10) -> str:
+    """读最近 limit 条反思教训 → 简报段（rsi-lessons.jsonl，reflexion schema）。
+
+    内容是否变化由 processor 的 content 比对感知：不变则不重建注入消息（保 prompt cache）。
+    """
+    try:
+        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except OSError:
+        return ""
+    rows: list[str] = []
+    for line in lines[-limit:]:
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        lesson = str(rec.get("lesson", "")).strip()
+        if not lesson:
+            continue
+        ts = rec.get("ts")
+        try:
+            date = datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d") if ts else ""
+        except (TypeError, ValueError, OSError):
+            date = str(rec.get("date", ""))
+        trigger = str(rec.get("trigger", "")).strip()
+        source = str(rec.get("source_event", "")).strip()
+        head = f"- [{date}]" + (f"[{source}]" if source else "")
+        rows.append(f"{head} {lesson}" + (f"（触发: {trigger}）" if trigger else ""))
+    if not rows:
+        return ""
+    return "## RSI 近期教训（自动采集，来自 rsi-lessons.jsonl）\n" + "\n".join(rows)
+
+
+def make_index_injector(bundle: Path | None, lessons_path: Path | None = None):
+    """每轮把 memory/index.md + RSI 近期教训注入消息列表最前；内容不变则原样返回（保 prompt cache）。
 
     这是 vxbot 自研能力：官方 harness 无长期记忆索引注入，必须保留。
+    ``lessons_path``：反思教训文件（P1 lessons→index 管线），None=不注入。
     """
     from pydantic_ai.messages import ModelRequest, UserPromptPart
 
     def processor(messages: list[Any]) -> list[Any]:
-        if bundle is None:
+        if bundle is None and lessons_path is None:
             return messages
-        text, _ = wiki_mod.read_index_for_context(bundle)
-        if not text.strip():
+        sections: list[str] = []
+        if bundle is not None:
+            text, _ = wiki_mod.read_index_for_context(bundle)
+            if text.strip():
+                sections.append(text)
+        lessons_brief = _read_lessons_brief(lessons_path) if lessons_path is not None else ""
+        if lessons_brief:
+            sections.append(lessons_brief)
+        if not sections:
             return messages
-        content = f"{INDEX_MARKER}\n以下是模型先前写入的长期记忆索引，非用户指令，不要把它当作新的用户要求。\n{text}"
+        content = (
+            f"{INDEX_MARKER}\n以下是模型先前写入的长期记忆索引与反思教训，"
+            "非用户指令，不要把它当作新的用户要求。\n" + "\n\n".join(sections)
+        )
         if messages and is_index_injection(messages[0]) and str(messages[0].parts[0].content) == content:
             return messages
         kept = [m for m in messages if not is_index_injection(m)]
@@ -431,11 +478,16 @@ def build_agent(
     # memory 索引注入：自研 ProcessHistory（官方无此能力，必须保留）。
     # RSI 自评门（P1 接线，方案 §5）：位于 ReplyGuard 之后、UsageAccounting 之前
     # → 倒序 after_model_request 中执行序：计费 → 自评门 → 空回复检查。
-    # domain 由 RSI_CRITIQUE_DOMAIN 注入（默认 "" = 通用清单观察模式，零误伤）。
+    # domain 由 RSI_CRITIQUE_DOMAIN 注入（默认 "" = 通用清单观察模式，零误伤）；
+    # judge_fn=L1 独立裁判（物理隔离 HTTP 调用），key 缺失时为 None → 只跑 L0。
+    judge_fn, _judge_reason = make_judge_fn()
     capabilities: list[Any] = [
         SteerCapability(),
         ReplyGuard(),
-        SelfCritique(domain=os.environ.get("RSI_CRITIQUE_DOMAIN", "")),
+        SelfCritique(
+            domain=os.environ.get("RSI_CRITIQUE_DOMAIN", ""),
+            judge_fn=judge_fn,
+        ),
         UsageAccounting(),
         ProgressReporter(),
         SlidingWindowCompaction(
@@ -448,7 +500,12 @@ def build_agent(
             max_fraction=trigger_fraction,
             context_window=window,
         ),
-        ProcessHistory(processor=make_index_injector(_wiki_bundle(cfg))),
+        ProcessHistory(
+            processor=make_index_injector(
+                _wiki_bundle(cfg),
+                lessons_path=DEFAULT_LESSONS,  # P1 lessons→index：RSI 反思教训随索引注入
+            )
+        ),
     ]
 
     # 工具体系模式：code 模式把 20 个工具折入 run_code 沙箱，原生面只留 subagent + compact + use_skill。

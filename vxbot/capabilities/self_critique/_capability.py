@@ -67,8 +67,11 @@ class SelfCritique(AbstractCapability[Any]):
         self.stats: dict[str, int] = {"checked": 0, "gated": 0, "degraded": 0}
         self._streak = 0
 
-    def for_run(self) -> SelfCritique:
-        """每次 run 一份实例；stats 保留共享引用以累计进程级计数。"""
+    async def for_run(self, ctx: Any) -> SelfCritique:
+        """每次 run 一份实例（_streak 按 run 隔离）；stats 保留共享引用以累计进程级计数。
+
+        签名对齐 pydantic-ai ``AbstractCapability.for_run(ctx)``（async，带 run 上下文）。
+        """
         clone = SelfCritique(
             domain=self.domain,
             judge_fn=self.judge_fn,

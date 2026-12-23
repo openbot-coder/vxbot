@@ -252,3 +252,101 @@ def test_self_critique_capability_constructed():
     cap = SelfCritique(domain="")
     assert cap.stats == {"checked": 0, "gated": 0, "degraded": 0}
     assert cap.max_retry == 1
+
+
+# ---------------- L1 独立裁判 + lessons→index 注入（P1） ----------------
+
+class _FakePlugin:
+    def __init__(self, judge_prompt: str = "judge rule"):
+        self.judge_prompt = judge_prompt
+
+
+def test_judge_fn_pass_fail_and_error(monkeypatch):
+    from vxbot.rsi import judge as judge_mod
+
+    monkeypatch.setenv("VXQUANT_API_KEY", "***")
+    calls = []
+
+    def ok_caller(prompt: str, key: str) -> str:
+        calls.append(prompt)
+        return '{"score": 92, "failures": []}'
+
+    j, reason = judge_mod.make_judge_fn(caller=ok_caller)
+    assert reason == ""
+    assert j("产出正文", _FakePlugin()) == (True, "")
+
+    def bad_caller(prompt: str, key: str) -> str:
+        return '{"score": 55, "failures": ["缺持仓段", "无来源"]}'
+
+    j2, _ = judge_mod.make_judge_fn(caller=bad_caller)
+    ok, why = j2("产出正文", _FakePlugin())
+    assert ok is False and "缺持仓段" in why
+
+    def broken(prompt: str, key: str) -> str:
+        raise RuntimeError("boom")
+
+    j3, _ = judge_mod.make_judge_fn(caller=broken)
+    ok3, why3 = j3("产出正文", _FakePlugin())
+    assert ok3 is False and "调用失败" in why3  # 绝不静默通过
+
+    # 无 judge_prompt 的域 → L0-only 直接通过
+    assert j("x", _FakePlugin(judge_prompt=""))[0] is True
+
+    # 无 key → L1 未接线（None），不阻塞
+    monkeypatch.delenv("VXQUANT_API_KEY", raising=False)
+    assert judge_mod.make_judge_fn()[0] is None
+
+
+def test_lessons_injector_roundtrip(tmp_path):
+    import json as _json
+    from datetime import datetime
+
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    from vxbot.agent.pai import INDEX_MARKER, make_index_injector
+
+    lessons = tmp_path / "rsi-lessons.jsonl"
+    lessons.write_text(
+        _json.dumps(
+            {"ts": datetime(2026, 12, 23, 9, 0).timestamp(), "kind": "lesson",
+             "cause": "代理超时", "lesson": "cron 脚本内置代理回退", "trigger": "超时,代理",
+             "evidence": "e", "source_event": "timeout", "domain": ""},
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    inj = make_index_injector(None, lessons_path=lessons)  # bundle=None：只注入教训
+    out = inj([])
+    assert len(out) == 1
+    content = str(out[0].parts[0].content)
+    assert INDEX_MARKER in content and "RSI 近期教训" in content
+    assert "cron 脚本内置代理回退" in content and "[2026-12-23][timeout]" in content
+
+    # 内容不变 → 不重建（prompt cache 语义：同 content 时返回原对象）
+    out2 = inj(out)
+    assert out2 is out
+
+    # 追加新教训 → content 变化 → 重建
+    with lessons.open("a", encoding="utf-8") as fh:
+        fh.write(_json.dumps({"ts": 1.0, "kind": "lesson", "cause": "c2",
+                              "lesson": "新教训", "trigger": "t", "evidence": "e",
+                              "source_event": "k2", "domain": ""}, ensure_ascii=False) + "\n")
+    out3 = inj(out)
+    assert out3 is not out and "新教训" in str(out3[0].parts[0].content)
+
+
+def test_mounted_with_judge_and_lessons():
+    """挂载面验证：build_agent 所用的构造参数存在（不实际跑 agent）。"""
+    import os as _os
+
+    from vxbot.agent.pai import make_index_injector
+    from vxbot.rsi.judge import make_judge_fn
+    from vxbot.rsi.reflexion import DEFAULT_LESSONS
+
+    _os.environ.pop("VXQUANT_API_KEY", None)
+    j, _ = make_judge_fn()
+    assert j is None  # 无 key → 只跑 L0，不阻塞
+    inj = make_index_injector(None, lessons_path=DEFAULT_LESSONS)
+    assert callable(inj)

@@ -28,13 +28,11 @@ import os
 import sys
 from pathlib import Path
 
-from .reflexion import ReflexionEvent, process_event
+from .reflexion import DEFAULT_LESSONS, ReflexionEvent, process_event
 
 LLM_API = "https://api.vxquant.com/v1/chat/completions"
 LLM_MODEL = "fast"
-DEFAULT_LESSONS = Path(
-    os.environ.get("RSI_LESSONS_PATH", "/home/qbot/workspace/memory/rsi-lessons.jsonl")
-)
+LESSONS_PATH = DEFAULT_LESSONS  # 向后兼容别名（默认路径两端共用 reflexion.DEFAULT_LESSONS）
 
 
 def make_generate():

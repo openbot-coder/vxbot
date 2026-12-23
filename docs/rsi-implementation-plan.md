@@ -47,11 +47,13 @@ tests/test_rsi_framework.py         20 项骨架测试
 - [x] trade 插件五件套样板
 - [x] 骨架测试 20 项全绿
 
-### P1（接线 ✅ 部分完成 2026-12-23）
+### P1（接线 ✅ 完成 2026-12-23）
 - [x] `pai.py` 挂载 `SelfCritique(domain=...)`（在 ReplyGuard 之后、UsageAccounting 之前；domain 走环境变量 `RSI_CRITIQUE_DOMAIN`，默认 `""` 通用观察模式）
-- [ ] L1 裁判注入：独立会话调 `judge-prompt.md`（走现有 session 隔离；接口已留 `judge_fn`）
+- [x] L1 裁判注入：`vxbot/rsi/judge.py` `make_judge_fn()`——物理隔离 HTTP 调 vxquant fast + 域 `judge-prompt.md`，score<80 打回；调用异常/解析失败按打回处理（绝不静默通过）；无 `VXQUANT_API_KEY` 返回 None → 只跑 L0 不阻塞；已注入 `SelfCritique(judge_fn=...)`
 - [x] 反思事件自动采集：`vxbot/rsi/reflect_job.py`（`--events` JSONL / `--scan-log` 日志粗采集 / `--stdin`）→ `reflexion.process_event`（generate=vxquant fast，质检不过即丢弃）→ `workspace/memory/rsi-lessons.jsonl`
-- [ ] `lessons.jsonl` → index 注入管线（对齐现有 memory 机制；依赖上条数据积累）
+- [x] `lessons.jsonl` → index 注入管线：`make_index_injector(bundle, lessons_path=DEFAULT_LESSONS)` 每轮把最近 10 条 RSI 教训简报随 memory 索引一并注入（content 比对保 prompt cache；路径两端共用 `reflexion.DEFAULT_LESSONS`，可用 `RSI_LESSONS_PATH` 覆盖）
+
+> 注：`SelfCritique.for_run` 曾因签名与 pydantic-ai `for_run(ctx)`（async）不匹配导致挂载后 LLM 调用全挂，已修复（`async def for_run(self, ctx)`，stats 共享、_streak 按 run 隔离）。全量测试 463 passed。
 
 ### P2（扩展，待做）
 - [ ] 进化：变异 → 评估器打分 → 程序化审批门 → 人审；红线只读
