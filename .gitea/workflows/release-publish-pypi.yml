@@ -7,7 +7,7 @@ on:
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    runs-on: py313
     steps:
       # 不用 actions/checkout（runner 访问不了 github.com），直接用 job token 拉本仓库。
       # github.server_url 是 runner 的 loopback 注册地址，任务容器内不可达，改用公网地址。
