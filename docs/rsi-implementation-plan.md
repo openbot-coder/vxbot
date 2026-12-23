@@ -47,11 +47,11 @@ tests/test_rsi_framework.py         20 项骨架测试
 - [x] trade 插件五件套样板
 - [x] 骨架测试 20 项全绿
 
-### P1（接线，待做）
-- [ ] `pai.py` 挂载 `SelfCritique(domain=...)`（在 ReplyGuard 之后、UsageAccounting 之前）
-- [ ] L1 裁判注入：独立会话调 `judge-prompt.md`（走现有 session 隔离）
-- [ ] 反思事件自动采集：cron 失败/超时/用户打回 → `process_event`（generate 用轻量模型）
-- [ ] `lessons.jsonl` → index 注入管线（对齐现有 memory 机制）
+### P1（接线 ✅ 部分完成 2026-12-23）
+- [x] `pai.py` 挂载 `SelfCritique(domain=...)`（在 ReplyGuard 之后、UsageAccounting 之前；domain 走环境变量 `RSI_CRITIQUE_DOMAIN`，默认 `""` 通用观察模式）
+- [ ] L1 裁判注入：独立会话调 `judge-prompt.md`（走现有 session 隔离；接口已留 `judge_fn`）
+- [x] 反思事件自动采集：`vxbot/rsi/reflect_job.py`（`--events` JSONL / `--scan-log` 日志粗采集 / `--stdin`）→ `reflexion.process_event`（generate=vxquant fast，质检不过即丢弃）→ `workspace/memory/rsi-lessons.jsonl`
+- [ ] `lessons.jsonl` → index 注入管线（对齐现有 memory 机制；依赖上条数据积累）
 
 ### P2（扩展，待做）
 - [ ] 进化：变异 → 评估器打分 → 程序化审批门 → 人审；红线只读

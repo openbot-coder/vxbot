@@ -165,3 +165,90 @@ class TestDomains:
     def test_load_all(self):
         all_plugins = load_all()
         assert "trade" in all_plugins
+
+
+# ---------------- reflect_job（P1 采集链） ----------------
+
+
+
+# ---------------- reflect_job（P1 采集链） ----------------
+
+def test_reflect_process_event_roundtrip(tmp_path):
+    """事件 → generate(prompt) → 结构化质检 → lessons.jsonl（reflexion schema）。"""
+    from vxbot.rsi.reflexion import ReflexionEvent, process_event
+
+    seen = []
+
+    def gen(prompt: str) -> str:
+        seen.append(prompt)
+        return json.dumps(
+            {
+                "cause": "cron 环境缺代理导致超时",
+                "lesson": "cron 脚本必须内置代理回退并设 timeout",
+                "trigger": ["超时", "cron", "代理"],
+                "evidence": "ConnectTimeout at line 12",
+            },
+            ensure_ascii=False,
+        )
+
+    ev = ReflexionEvent(kind="timeout", task="每日扫描", summary="任务超时", evidence="line 12")
+    lessons = tmp_path / "lessons.jsonl"
+    assert process_event(ev, gen, lessons) is True
+    assert process_event(ev, gen, lessons) is True  # 每事件独立，幂等性由调用方去重
+    assert seen and "失败类型: timeout" in seen[0]
+
+    rec = json.loads(lessons.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert rec["kind"] == "lesson" and rec["cause"] and rec["trigger"]
+    assert rec["source_event"] == "timeout"
+
+
+def test_reflect_process_event_rejects_vague(tmp_path):
+    """质检丢弃空泛反思（不写文件）。"""
+    from vxbot.rsi.reflexion import ReflexionEvent, process_event
+
+    ev = ReflexionEvent(kind="error", task="t", summary="s", evidence="e")
+    lessons = tmp_path / "lessons.jsonl"
+    vague = json.dumps({"cause": "无", "lesson": "不知道", "trigger": "n/a", "evidence": "x"})
+    assert process_event(ev, lambda p: vague, lessons) is False
+    assert not lessons.exists()
+
+
+def test_reflect_job_scan_log_dry_run(tmp_path, capsys):
+    from vxbot.rsi import reflect_job
+
+    log = tmp_path / "cron.err.log"
+    log.write_text(
+        "2026-12-23 start\n"
+        "Traceback (most recent call last):\n"
+        '  File "/a.py", line 1, in <module>\n'
+        "    raise ValueError('boom')\n"
+        "ValueError: boom\n",
+        encoding="utf-8",
+    )
+    events = reflect_job.scan_log(log)
+    assert events and events[0].kind == "log-error" and "Traceback" in events[0].evidence
+
+    rc = reflect_job.main(["--scan-log", str(log), "--dry-run"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "dry-run" in out
+
+
+def test_reflect_job_missing_key_returns_2(tmp_path, capsys, monkeypatch):
+    from vxbot.rsi import reflect_job
+
+    monkeypatch.delenv("VXQUANT_API_KEY", raising=False)
+    ev = tmp_path / "e.jsonl"
+    ev.write_text('{"kind": "cron-fail", "task": "x", "summary": "s"}\n', encoding="utf-8")
+    rc = reflect_job.main(["--events", str(ev)])
+    assert rc == 2
+    assert "unprocessed" in capsys.readouterr().err
+
+
+def test_self_critique_capability_constructed():
+    """P1 接线：capability 可导入并按 domain 参数构造（pai 挂载后默认生效）。"""
+    pytest.importorskip("pydantic_ai")
+    from vxbot.capabilities import SelfCritique
+
+    cap = SelfCritique(domain="")
+    assert cap.stats == {"checked": 0, "gated": 0, "degraded": 0}
+    assert cap.max_retry == 1

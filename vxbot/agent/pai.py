@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,7 @@ from pydantic_ai_harness.compaction import (
     compact_now,
 )
 
-from ..capabilities import ProgressReporter, ReplyGuard, SteerCapability, UsageAccounting
+from ..capabilities import ProgressReporter, ReplyGuard, SelfCritique, SteerCapability, UsageAccounting
 from ..config import Config
 from .memory import wiki as wiki_mod
 from .memory import worklog
@@ -428,9 +429,13 @@ def build_agent(
     # nudge 的 empty_retry 进度才能读到含本次响应的累计 token（与原 VxHarness 一致）。
     # 压缩层：pydantic-ai-harness 官方实现（SlidingWindow + Fallback→Tiered）。
     # memory 索引注入：自研 ProcessHistory（官方无此能力，必须保留）。
+    # RSI 自评门（P1 接线，方案 §5）：位于 ReplyGuard 之后、UsageAccounting 之前
+    # → 倒序 after_model_request 中执行序：计费 → 自评门 → 空回复检查。
+    # domain 由 RSI_CRITIQUE_DOMAIN 注入（默认 "" = 通用清单观察模式，零误伤）。
     capabilities: list[Any] = [
         SteerCapability(),
         ReplyGuard(),
+        SelfCritique(domain=os.environ.get("RSI_CRITIQUE_DOMAIN", "")),
         UsageAccounting(),
         ProgressReporter(),
         SlidingWindowCompaction(
