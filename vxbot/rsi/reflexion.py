@@ -12,13 +12,11 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-DEFAULT_LESSONS = Path(
-    os.environ.get("RSI_LESSONS_PATH", "/home/qbot/workspace/memory/rsi-lessons.jsonl")
-)
+DEFAULT_LESSONS = Path(os.environ.get("RSI_LESSONS_PATH", "/home/qbot/workspace/memory/rsi-lessons.jsonl"))
 """反思教训落盘路径（append-only；reflect_job 写入、pai 上下文注入读取，两端共用本常量）。"""
 
 REQUIRED_FIELDS = ("cause", "lesson", "trigger")

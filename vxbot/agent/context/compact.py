@@ -54,11 +54,7 @@ def compact_messages(
         head = clear_old_tool_results(head, keep_pairs=1)
     overhead = len(SUMMARY_TEMPLATE.format(omitted=0)) // 4 + 8
     tail_count = 1
-    while (
-        tail_count < len(rest)
-        and tail_count < TAIL_MAX_BLOCKS
-        and is_exchange_block(rest[-tail_count - 1])
-    ):
+    while tail_count < len(rest) and tail_count < TAIL_MAX_BLOCKS and is_exchange_block(rest[-tail_count - 1]):
         tail_count += 1
     tail = list(rest[-tail_count:])
     if sum(char_size(b) for b in tail) > TAIL_MAX_CHARS:

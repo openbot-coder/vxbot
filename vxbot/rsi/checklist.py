@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import yaml
@@ -52,9 +51,7 @@ def run_l0(
 
     if budget_seconds is not None and elapsed_seconds is not None:
         if elapsed_seconds > budget_seconds:
-            failures.append(
-                f"超时：耗时 {elapsed_seconds:.0f}s 超过预算 {budget_seconds:.0f}s"
-            )
+            failures.append(f"超时：耗时 {elapsed_seconds:.0f}s 超过预算 {budget_seconds:.0f}s")
 
     sections: list[str] = list(required_sections or GENERIC_REQUIRED_SECTIONS)
     if domain:

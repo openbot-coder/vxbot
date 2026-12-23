@@ -12,6 +12,7 @@
 - ``VXQUANT_API_KEY`` 缺失 → ``make_judge_fn`` 返回 None：L1 未接线，
   SelfCritique 按「judge_fn 未注入」语义跳过该层（只跑 L0），不阻塞启动。
 """
+
 from __future__ import annotations
 
 import json

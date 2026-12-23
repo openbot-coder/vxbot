@@ -105,9 +105,7 @@ class SelfCritique(AbstractCapability[Any]):
         if any(isinstance(p, ToolCallPart) for p in response.parts):
             return response
 
-        text = "".join(
-            p.content for p in response.parts if isinstance(p, TextPart)
-        ).strip()
+        text = "".join(p.content for p in response.parts if isinstance(p, TextPart)).strip()
         if not text:
             return response
 
@@ -137,10 +135,7 @@ class SelfCritique(AbstractCapability[Any]):
 
         # 首次未过 → 发回模型重做（带具体失败项）
         if self._streak <= self.max_retry:
-            raise ModelRetry(
-                "自评门未通过，请修正后重新输出完整产出。失败项："
-                + "；".join(failed)
-            )
+            raise ModelRetry("自评门未通过，请修正后重新输出完整产出。失败项：" + "；".join(failed))
 
         # 二次仍未过 → 降级标注放行（宁可标注、不改数据）
         self.stats["degraded"] += 1

@@ -72,10 +72,11 @@ tests/test_rsi_framework.py         20 项骨架测试
 ```python
 # vxbot/agent/pai.py（capabilities 列表，ReplyGuard 之后）
 from ..capabilities import SelfCritique
+
 capabilities = [
     ...,
-    SelfCritique(domain="trade"),   # L0 按 trade 插件清单判
-    UsageAccounting(),              # 计费最后
+    SelfCritique(domain="trade"),  # L0 按 trade 插件清单判
+    UsageAccounting(),  # 计费最后
 ]
 ```
 

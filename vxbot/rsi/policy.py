@@ -44,9 +44,7 @@ class PolicyRegistry:
 
     def unregister(self, domain: str, entry: str) -> None:  # noqa: ARG002
         """红线只增不减——移除操作永久拒绝。"""
-        raise PolicyViolation(
-            "红线只增不减：PolicyRegistry 不允许移除已登记的保护条目"
-        )
+        raise PolicyViolation("红线只增不减：PolicyRegistry 不允许移除已登记的保护条目")
 
     def is_protected(self, domain: str, target: str) -> bool:
         """判断目标（路径/键/流程名）是否命中该领域红线。"""
@@ -58,10 +56,7 @@ class PolicyRegistry:
     def assert_modifiable(self, domain: str, target: str) -> None:
         """自动机制改东西前的强制检查；命中红线抛 ``PolicyViolation``。"""
         if self.is_protected(domain, target):
-            raise PolicyViolation(
-                f"红线保护：{domain} 域的 {target!r} 不允许被自动机制修改，"
-                "只能走领域审批链"
-            )
+            raise PolicyViolation(f"红线保护：{domain} 域的 {target!r} 不允许被自动机制修改，只能走领域审批链")
 
     def snapshot(self) -> dict[str, list[str]]:
         return {d: sorted(v) for d, v in self._protected.items()}

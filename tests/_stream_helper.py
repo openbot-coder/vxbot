@@ -15,13 +15,13 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from pydantic_ai._instrumentation import get_instructions
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import (
     AgentInfo,
     DeltaToolCall,
     FunctionModel,
     FunctionStreamedResponse,
 )
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.usage import RequestUsage
 
 

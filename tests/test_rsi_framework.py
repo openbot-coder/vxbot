@@ -21,8 +21,8 @@ from vxbot.rsi.reflexion import (
     validate_reflection,
 )
 
-
 # ---------- L0 门控 ----------
+
 
 class TestL0:
     def test_timeout_triggers(self):
@@ -62,6 +62,7 @@ class TestL0:
 
 # ---------- Policy 红线 ----------
 
+
 class TestPolicy:
     def test_register_and_protect(self):
         reg = PolicyRegistry()
@@ -95,6 +96,7 @@ class TestPolicy:
 
 
 # ---------- 反思链 ----------
+
 
 def _make_event() -> ReflexionEvent:
     return ReflexionEvent(
@@ -132,7 +134,7 @@ class TestReflexion:
         )
         ok = process_event(_make_event(), lambda _p: good, lesson_path)
         assert ok
-        records = [json.loads(l) for l in lesson_path.read_text().splitlines()]
+        records = [json.loads(line) for line in lesson_path.read_text().splitlines()]
         assert len(records) == 1 and records[0]["kind"] == "lesson"
         assert records[0]["source_event"] == "data_missing"
 
@@ -150,6 +152,7 @@ class TestReflexion:
 
 
 # ---------- 领域插件 ----------
+
 
 class TestDomains:
     def test_trade_plugin_five_pieces(self):
@@ -170,8 +173,8 @@ class TestDomains:
 # ---------------- reflect_job（P1 采集链） ----------------
 
 
-
 # ---------------- reflect_job（P1 采集链） ----------------
+
 
 def test_reflect_process_event_roundtrip(tmp_path):
     """事件 → generate(prompt) → 结构化质检 → lessons.jsonl（reflexion schema）。"""
@@ -256,6 +259,7 @@ def test_self_critique_capability_constructed():
 
 # ---------------- L1 独立裁判 + lessons→index 注入（P1） ----------------
 
+
 class _FakePlugin:
     def __init__(self, judge_prompt: str = "judge rule"):
         self.judge_prompt = judge_prompt
@@ -301,16 +305,21 @@ def test_lessons_injector_roundtrip(tmp_path):
     import json as _json
     from datetime import datetime
 
-    from pydantic_ai.messages import ModelRequest, UserPromptPart
-
     from vxbot.agent.pai import INDEX_MARKER, make_index_injector
 
     lessons = tmp_path / "rsi-lessons.jsonl"
     lessons.write_text(
         _json.dumps(
-            {"ts": datetime(2026, 12, 23, 9, 0).timestamp(), "kind": "lesson",
-             "cause": "代理超时", "lesson": "cron 脚本内置代理回退", "trigger": "超时,代理",
-             "evidence": "e", "source_event": "timeout", "domain": ""},
+            {
+                "ts": datetime(2026, 12, 23, 9, 0).timestamp(),
+                "kind": "lesson",
+                "cause": "代理超时",
+                "lesson": "cron 脚本内置代理回退",
+                "trigger": "超时,代理",
+                "evidence": "e",
+                "source_event": "timeout",
+                "domain": "",
+            },
             ensure_ascii=False,
         )
         + "\n",
@@ -330,9 +339,22 @@ def test_lessons_injector_roundtrip(tmp_path):
 
     # 追加新教训 → content 变化 → 重建
     with lessons.open("a", encoding="utf-8") as fh:
-        fh.write(_json.dumps({"ts": 1.0, "kind": "lesson", "cause": "c2",
-                              "lesson": "新教训", "trigger": "t", "evidence": "e",
-                              "source_event": "k2", "domain": ""}, ensure_ascii=False) + "\n")
+        fh.write(
+            _json.dumps(
+                {
+                    "ts": 1.0,
+                    "kind": "lesson",
+                    "cause": "c2",
+                    "lesson": "新教训",
+                    "trigger": "t",
+                    "evidence": "e",
+                    "source_event": "k2",
+                    "domain": "",
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
     out3 = inj(out)
     assert out3 is not out and "新教训" in str(out3[0].parts[0].content)
 

@@ -318,9 +318,7 @@ def prompt_provider_spec(existing: dict | None = None) -> dict:  # pragma: no co
         default=str(existing.get("provider_name") or "openai"),
         required=True,
     )
-    base_url = _ask_text(
-        "base_url（OpenAI 兼容接口，可留空用官方）：", default=str(existing.get("base_url") or "")
-    )
+    base_url = _ask_text("base_url（OpenAI 兼容接口，可留空用官方）：", default=str(existing.get("base_url") or ""))
     api_key_default = str(existing.get("api_key") or "")
     api_key_hint = "（回车保留当前）" if api_key_default else ""
     api_key = _ask_text(f"api_key（输入不回显{api_key_hint}）：", secret=True)
@@ -334,7 +332,13 @@ def prompt_provider_spec(existing: dict | None = None) -> dict:  # pragma: no co
         keep = _ask_select("是否保留当前模型列表？", ["保留", "重新选择"])
         if keep == "保留":
             models = existing_models
-            return {"name": name, "provider_name": provider_name, "base_url": base_url, "api_key": api_key, "models": models}
+            return {
+                "name": name,
+                "provider_name": provider_name,
+                "base_url": base_url,
+                "api_key": api_key,
+                "models": models,
+            }
     api_key, models = select_models_interactive(api_key, base_url or None)
     return {"name": name, "provider_name": provider_name, "base_url": base_url, "api_key": api_key, "models": models}
 
@@ -575,7 +579,9 @@ def _print_provider_table(config: dict) -> None:
     if not specs:
         table.add_row("（无 provider）", "", "", "", "")
     CONSOLE.print(table)
-    CONSOLE.print(f"当前工作模型：provider=[bold]{prov['active_provider'] or '-'}[/] / model=[bold]{prov['active_model'] or '-'}[/]")
+    CONSOLE.print(
+        f"当前工作模型：provider=[bold]{prov['active_provider'] or '-'}[/] / model=[bold]{prov['active_model'] or '-'}[/]"
+    )
 
 
 def configure_provider(config: dict, config_path: Path, force: bool = False) -> None:
@@ -889,5 +895,7 @@ def cmd_init(argv: list[str]) -> int:  # pragma: no cover - TTY 交互向导
         elif choice == MENU_VIEW:
             show_config(config, config_path)
         else:  # 完成并退出
-            CONSOLE.print(Panel(_completion_summary(config, config_path), title="[bold]init 完成[/]", border_style="green"))
+            CONSOLE.print(
+                Panel(_completion_summary(config, config_path), title="[bold]init 完成[/]", border_style="green")
+            )
             return 0

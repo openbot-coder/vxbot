@@ -92,6 +92,7 @@ def _ensure_builtin_skills(bundle: Path) -> bool:
             changed = True
     return changed
 
+
 INDEX_GROUPS = (
     ("fact", "事实"),
     ("decision", "决策"),

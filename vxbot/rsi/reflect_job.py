@@ -20,6 +20,7 @@
   python -m vxbot.rsi.reflect_job --scan-log /home/qbot/logs/task-scheduler.err.log
   cat events.jsonl | python -m vxbot.rsi.reflect_job --stdin
 """
+
 from __future__ import annotations
 
 import argparse

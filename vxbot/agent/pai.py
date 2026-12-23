@@ -274,12 +274,16 @@ def build_model(cfg: Config, override: dict | None = None):
         from pydantic_ai.models.anthropic import AnthropicModel
         from pydantic_ai.providers.anthropic import AnthropicProvider
 
-        return AnthropicModel(active["model"], provider=AnthropicProvider(api_key=active["api_key"], base_url=active["base_url"]))
+        return AnthropicModel(
+            active["model"], provider=AnthropicProvider(api_key=active["api_key"], base_url=active["base_url"])
+        )
     if name in ("google", "gemini"):
         from pydantic_ai.models.google import GoogleModel
         from pydantic_ai.providers.google import GoogleProvider
 
-        return GoogleModel(active["model"], provider=GoogleProvider(api_key=active["api_key"], base_url=active["base_url"]))
+        return GoogleModel(
+            active["model"], provider=GoogleProvider(api_key=active["api_key"], base_url=active["base_url"])
+        )
     provider = OpenAIProvider(base_url=active["base_url"], api_key=active["api_key"])
     return OpenAIChatModel(active["model"], provider=provider)
 
@@ -306,9 +310,9 @@ def _resolve_subagent_model(
                 names = ", ".join(p.name for p in providers)
                 return None, f"错误：provider {provider!r} 不存在，可用：{names}"
         else:
-            current = str(
-                getattr(cfg, "active_provider", "") or getattr(cfg, "provider_name", "openai")
-            ).strip().lower()
+            current = (
+                str(getattr(cfg, "active_provider", "") or getattr(cfg, "provider_name", "openai")).strip().lower()
+            )
             if alias != current:
                 return None, f"错误：当前为单 provider 配置（{current!r}），不支持指定其它 provider"
         override["provider"] = alias
@@ -667,9 +671,7 @@ def build_agent(
         if not deps.allow_subagent:
             return "错误：子代理不可再派发 subagent"
         limit = max(1, min(max_steps, int(getattr(deps.cfg, "subagent_max_steps", 20) or 20)))
-        child_model, error = _resolve_subagent_model(
-            deps.cfg, provider, model, deps.model or ctx.model
-        )
+        child_model, error = _resolve_subagent_model(deps.cfg, provider, model, deps.model or ctx.model)
         if error:
             return error
         allowlist = set(tools) if tools else None

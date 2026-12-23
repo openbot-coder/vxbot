@@ -147,5 +147,3 @@ def test_double_compaction_passes_framework_check():
     parts = [p for m in r2.messages for p in getattr(m, "parts", []) if isinstance(p, CompactionPart)]
     assert parts, "压缩结果应含摘要 part"
     assert parts[-1] is r2.part, "新摘要必须是最后一个 CompactionPart"
-
-

@@ -631,7 +631,6 @@ def test_runner_passes_chat_scope(tmp_path, monkeypatch):
 def test_run_agent_threads_im_into_deps(tmp_path):
     """run_agent(im=...) 应把通道放进 AgentDeps 并被工具使用（经 ask_user_question 观测）。"""
     from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
-    from pydantic_ai.models.function import FunctionModel
 
     from tests._stream_helper import streamable_model
 

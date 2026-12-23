@@ -144,7 +144,9 @@ def _is_compaction_assertion(exc: BaseException) -> bool:
     return False
 
 
-async def _save_captured(store: SQLiteConversationStore, captured, scope: str, prior_usage: RunUsage | None = None) -> None:
+async def _save_captured(
+    store: SQLiteConversationStore, captured, scope: str, prior_usage: RunUsage | None = None
+) -> None:
     """失败路径保底：把已产生的回合 append 落盘，同任务复跑可续。"""
     conv = getattr(captured, "conversation", None)
     if conv is None or not conv.messages:  # pragma: no cover - 空会话防御
@@ -189,9 +191,7 @@ async def run_agent(
             # 会话库 append-only：load 回来的包含最新 CompactionPart 之前已被摘要掉的旧历史。
             # 那些旧消息不再进模型上下文（模型只该看到压缩窗口），否则会 1.7M token 爆窗或每轮重压。
             window = list(post_compaction_window(conversation.messages))
-            run_conversation = dataclasses.replace(
-                conversation, messages=list(window), usage=RunUsage()
-            )
+            run_conversation = dataclasses.replace(conversation, messages=list(window), usage=RunUsage())
             # mark_stored：告知保存逻辑「窗口内这些消息已在库中」，只追加本次新增，不重写旧历史
             mark_stored(run_conversation, run_conversation.messages)
 
@@ -203,6 +203,7 @@ async def run_agent(
             空回复/截断重试失效）。PartDeltaEvent 只出现在最终答案段，工具调用轮次
             不会混入；TextPartDelta.content_delta 即模型吐出的 token 片段。
             """
+
             def emit(text: str) -> None:
                 if not text or deps.on_progress is None:
                     return

@@ -107,7 +107,9 @@ def test_compact_keeps_partial_middle_within_budget():
         req(user("tail")),
     ]
 
-    out, part = compact_messages(messages, limit=200)  # token 预算口径：总估 655；big2+尾部=156 可留，再加大块到 257 超限被丢
+    out, part = compact_messages(
+        messages, limit=200
+    )  # token 预算口径：总估 655；big2+尾部=156 可留，再加大块到 257 超限被丢
 
     assert part is not None
     rendered = str(out)

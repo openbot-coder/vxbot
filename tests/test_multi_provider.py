@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 from pydantic import ValidationError
 
@@ -216,7 +214,6 @@ def test_switch_model_end_to_end(tmp_path):
     import asyncio
 
     from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
-    from pydantic_ai.models.function import FunctionModel
 
     from tests._stream_helper import streamable_model
     from vxbot.agent.core import run_agent
@@ -249,7 +246,6 @@ def test_switch_model_invalid_provider(tmp_path):
     import asyncio
 
     from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
-    from pydantic_ai.models.function import FunctionModel
 
     from tests._stream_helper import streamable_model
     from vxbot.agent.core import run_agent

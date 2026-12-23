@@ -21,11 +21,9 @@ from pydantic_ai.messages import (
     ToolCallPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.usage import RequestUsage
 
 from tests._stream_helper import streamable_model
-
 from vxbot import cli as cli_mod
 from vxbot import init_wizard as wizard
 from vxbot.agent import core as agent_core
@@ -159,9 +157,7 @@ def test_run_agent_emits_answer_delta_tokens(tmp_path):
     progress = []
     answer = "这是最终答案"
     script = ScriptModel([model_reply(answer)])
-    asyncio.run(
-        agent_core.run_agent("流式任务", make_cfg(tmp_path), on_progress=progress.append, model=script.model)
-    )
+    asyncio.run(agent_core.run_agent("流式任务", make_cfg(tmp_path), on_progress=progress.append, model=script.model))
     deltas = [event["delta"] for event in progress if event.get("phase") == "answer_delta"]
     assert deltas  # 至少一块
     assert "".join(deltas) == answer  # 逐块拼接 == 完整答案，无丢失无重复
@@ -650,7 +646,9 @@ def test_answer_delta_accumulates_and_microbatches(tmp_path):
         bridge.sdk.reply_stream = fake_reply_stream
         bridge.sessions["m1"] = session
         # 首个 delta：立即发（从"思考中"切到答案）
-        await bridge._on_agent_progress(type("P", (), {"msgid": "m1", "event": {"phase": "answer_delta", "delta": "你"}})())
+        await bridge._on_agent_progress(
+            type("P", (), {"msgid": "m1", "event": {"phase": "answer_delta", "delta": "你"}})()
+        )
         assert sent == []  # 在途未回执
         gate.set()
         await asyncio.sleep(0.05)
@@ -674,9 +672,7 @@ def test_answer_delta_accumulates_and_microbatches(tmp_path):
 
         # 答案开始后的阶段进度不覆盖气泡
         before = len(sent)
-        await bridge._on_agent_progress(
-            type("P", (), {"msgid": "m1", "event": {"phase": "running_tool", "turn": 2}})()
-        )
+        await bridge._on_agent_progress(type("P", (), {"msgid": "m1", "event": {"phase": "running_tool", "turn": 2}})())
         await asyncio.sleep(0.05)
         assert len(sent) == before
 
@@ -727,9 +723,7 @@ def test_answer_flush_cancelled_on_finish_no_tail_loss(tmp_path):
         await asyncio.sleep(0.05)
         assert session.answer_flush_task is not None
         # 最终完整答案抵达：drain 取消微批任务，发完整文本 finish=True
-        await bridge._on_agent_result(
-            type("P", (), {"msgid": "m1", "text": "开头未刷新的尾部（完整）"})()
-        )
+        await bridge._on_agent_result(type("P", (), {"msgid": "m1", "text": "开头未刷新的尾部（完整）"})())
         await asyncio.sleep(0.6)  # 跨过原微批触发点，确认没有多余的 finish=False 冒出
         assert sent[-1][1] == "开头未刷新的尾部（完整）" and sent[-1][2] is True
         assert all(f is True for _, _, f in sent[1:])  # 首块后没有残留 finish=False
