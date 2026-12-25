@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol, runtime_checkable
 from uuid import uuid4
@@ -52,15 +53,10 @@ class EventEnvelope:
     correlation_id: str = field(default_factory=new_event_id)  # 贯穿一次任务
     scope: str = ""  # 会话 scope（审计/检索）
     event_id: str = field(default_factory=new_event_id)
-    ts: float = field(default_factory=lambda: asyncio.get_running_loop().time() if _has_loop() else 0.0)
-
-
-def _has_loop() -> bool:
-    try:
-        asyncio.get_running_loop()
-        return True
-    except RuntimeError:
-        return False
+    # ts 统一为墙钟 epoch 秒（time.time()），与 events.db 落库/NATS 发布的语义一致；
+    # 严禁使用 loop.time()（进程内单调时钟，落库后无法按真实时间查询，issue #31）。
+    # 需要自定义时间（如回放/测试）时显式传入。
+    ts: float = field(default_factory=time.time)
 
 
 @dataclass
