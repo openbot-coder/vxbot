@@ -29,6 +29,7 @@ def default_lessons_path() -> Path:
         return Path(env)
     return Path.home() / ".vxbot" / "memory" / "rsi-lessons.jsonl"
 
+
 REQUIRED_FIELDS = ("cause", "lesson", "trigger")
 """反思必须字段：归因、一句话教训、触发词。"""
 

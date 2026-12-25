@@ -66,7 +66,9 @@ def test_fresh_dir_write_and_read(tmp_path: Path):
     assert len(target.read_text(encoding="utf-8").splitlines()) == 2
 
 
-def test_reflect_job_default_lessons_resolution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+def test_reflect_job_default_lessons_resolution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
     """reflect_job CLI 未显式传 --lessons 时走 default_lessons_path 解析（env 覆盖生效）。"""
     from vxbot.rsi.reflect_job import main
 
