@@ -928,7 +928,8 @@ def build_agent(
         Args:
             provider: provider 别名（如 openai-main / deepseek）。
             model: 该 provider 下的模型名。
-            scope: 会话 scope；默认用当前会话。
+            scope: 会话 scope；默认用当前会话。会话级 set/reset 仅允许当前会话
+                自己的 scope（跨会话会被拒绝），需要影响所有会话用 global_scope=True。
             global_scope: 是否写入全局层（对所有会话生效）。
             action: set / list / current / reset。
         """
@@ -966,6 +967,16 @@ def build_agent(
 
         target_scope = GLOBAL_KEY if global_scope else (scope.strip() or deps_scope)
 
+        # 会话级归属校验（纪要 #37 方案 2）：会话级 set/reset 只允许操作当前会话
+        # 自己的 scope，防止跨会话越权改写其它会话的模型配置；全局层
+        # （global_scope=True）不受限（issue #28）
+        explicit_scope = scope.strip()
+        if not global_scope and explicit_scope and explicit_scope != deps_scope:
+            return (
+                f"错误：不能切换其它会话（{explicit_scope}）的模型配置（越权）。"
+                f"只允许当前会话（{deps_scope or '空 scope'}）或全局层（global_scope=True）。"
+            )
+
         if act == "reset":
             cleared = clear_override(cfg.state_dir, target_scope, global_scope=global_scope)
             fallback = resolve_active(cfg, get_override(cfg.state_dir, deps_scope))
@@ -1001,7 +1012,7 @@ def build_agent(
         if not chosen_model:
             return "错误：未指定模型，且无可用默认模型"
 
-        set_override(cfg.state_dir, deps_scope, alias, chosen_model, global_scope=global_scope)
+        set_override(cfg.state_dir, target_scope, alias, chosen_model, global_scope=global_scope)
         level = "全局" if global_scope else f"会话 {target_scope}"
         return (
             f"已将{level}的工作模型切换为 provider={alias} / model={chosen_model}。"
