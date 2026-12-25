@@ -353,6 +353,8 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 }
 ```
 
+> **Webhook 安全默认（fail-closed）**：`host` 默认 `127.0.0.1`，仅本机可访问。要对外暴露必须**显式**配置 `"token"`（鉴权取 `Webhook-Token` / `X-Webhook-Token` 头或 body 的 `token` 字段）**与** `"host"`（如 `0.0.0.0`）；未配置 token 时拒绝绑定非环回地址，仅可在环回上做本机调试（启动时输出告警）。请求体默认上限 1MB，超限返回 413；插件停止时立即释放监听端口。
+
 > 注：`agent.progress` 是流式展示信号，不是事实记录，不落入 events.db。审计关注的事实/状态/终态都在库里。
 
 ## 企业微信智能机器人长连接接入

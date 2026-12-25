@@ -466,7 +466,7 @@ PLUGIN_SPECS = {
 PLUGIN_OPTION_KEYS = {
     "Telegram": ("token", "allowed_users"),
     "Email": ("imap_host", "smtp_host", "username", "password"),
-    "Webhook": ("port", "path", "token"),
+    "Webhook": ("port", "path", "token", "host"),
 }
 
 
