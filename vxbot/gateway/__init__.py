@@ -15,6 +15,16 @@ from .contract import (
     GatewayPlugin,
     TokenSpec,
 )
+from .jobrunner import (
+    ESCALATE_THRESHOLD,
+    TOPIC_GATEWAY_TICK,
+    TOPIC_OUTBOUND_NOTIFY,
+    TOPIC_SCHEDULE_FIRED,
+    TOPIC_TASK_COMPLETED,
+    TOPIC_TASK_ERROR,
+    GatewayJobRunner,
+    GatewayScheduler,
+)
 from .kernel import GatewayConfigError, GatewayKernel, PluginRecord
 from .tasks import (
     KINDS,
@@ -33,11 +43,14 @@ from .tasks import (
 
 __all__ = [
     "DEFAULT_PRIORITY",
+    "ESCALATE_THRESHOLD",
     "KINDS",
     "GatewayConfigError",
     "GatewayEnvelope",
+    "GatewayJobRunner",
     "GatewayKernel",
     "GatewayPlugin",
+    "GatewayScheduler",
     "ON_ERROR_CHOICES",
     "ON_ERROR_NOTIFY",
     "ON_ERROR_SILENT",
@@ -47,8 +60,13 @@ __all__ = [
     "ScheduleTaskBase",
     "TokenSpec",
     "TOPIC_GATEWAY_AUDIT",
+    "TOPIC_GATEWAY_TICK",
+    "TOPIC_OUTBOUND_NOTIFY",
     "TOPIC_PLUGIN_FAILED",
     "TOPIC_PLUGIN_STARTED",
+    "TOPIC_SCHEDULE_FIRED",
+    "TOPIC_TASK_COMPLETED",
+    "TOPIC_TASK_ERROR",
     "VALID_ROLES",
     "describe_registry",
     "load_task",
