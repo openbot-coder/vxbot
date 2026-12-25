@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,9 +13,11 @@ from pydantic_ai.models.function import FunctionModel
 
 from vxbot.agent import core, pai
 from vxbot.bot_cli import cmd_compaction_stats
+from vxbot.bus import EventBus
 from vxbot.capabilities.reply_guard._capability import ReplyGuard
 from vxbot.im.wecom.bridge import StreamSession, WeComBridge
 from vxbot.plugins import scheduler
+from vxbot.plugins.scheduler import SchedulerPlugin
 
 
 class TestCore:
@@ -132,65 +135,53 @@ class TestSchedulerLoopEdges:
     def test_resolve_target_fallback(self):
         assert scheduler.resolve_target(None, "session:single") == "wecom"
 
-    def test_notify_and_store_in_loop(self):
-        bus = SimpleNamespace(published=[], publish=None)
-        store = SimpleNamespace(saved=[], deleted=[])
+    def test_notify_and_store_in_run_one(self, tmp_path):
+        """issue #32 重构：notify/store 收尾从 _loop 移入 _run_one，语义保持
+        （on_error=notify 发布、once delete、非 once save）。"""
+        async def scenario():
+            bus = EventBus()
+            plugin = SchedulerPlugin(bus, workdir=tmp_path)
+            saved: list[dict] = []
+            deleted: list[str] = []
+            published: list[object] = []
+            store = SimpleNamespace(
+                save_job=lambda d: saved.append(d),
+                delete_job=lambda jid: deleted.append(jid),
+            )
+            plugin.store = store
 
-        async def _publish(env):
-            bus.published.append(env)
+            async def _publish(env):
+                published.append(env)
 
-        def _save_job(d):
-            store.saved.append(d)
+            bus.publish = _publish
 
-        def _delete_job(jid):
-            store.deleted.append(jid)
+            j_once = scheduler.ScheduleJob(
+                id="j1",
+                name="任务一",
+                kind="once",
+                kwargs={"at": 0},
+                py_script_path="x.py",
+                on_error="notify",
+                target="session:single",
+                remark="备注",
+            )
+            j_cron = scheduler.ScheduleJob(
+                id="j2",
+                name="任务二",
+                kind="cron",
+                kwargs={"expr": "* * * * *"},
+                py_script_path="x.py",
+                on_error="notify",
+            )
 
-        bus.publish = _publish
-        store.save_job = _save_job
-        store.delete_job = _delete_job
+            async def boom(_job):
+                raise RuntimeError("boom")
 
-        j_once = scheduler.ScheduleJob(
-            id="j1",
-            name="任务一",
-            kind="once",
-            kwargs={"at": 0},
-            py_script_path="x.py",
-            on_error="notify",
-            target="session:single",
-            remark="备注",
-        )
-        j_cron = scheduler.ScheduleJob(
-            id="j2",
-            name="任务二",
-            kind="cron",
-            kwargs={"expr": "* * * * *"},
-            py_script_path="x.py",
-            on_error="notify",
-        )
-        calls = {"n": 0}
+            plugin.execute = boom
+            await plugin._run_one(j_once, time.time())
+            await plugin._run_one(j_cron, time.time())
+            assert len(published) == 2
+            assert deleted == ["j1"]
+            assert len(saved) == 1
 
-        async def _execute(_job):
-            calls["n"] += 1
-            if calls["n"] == 2:
-                asyncio.current_task().cancel()
-            raise RuntimeError("boom")
-
-        fake = SimpleNamespace(
-            tick=0,
-            jobs={"j1": j_once, "j2": j_cron},
-            bus=bus,
-            store=store,
-            output_limit=200,
-            _due=lambda _j, _now: True,
-            execute=_execute,
-        )
-
-        async def _run():
-            t = asyncio.create_task(scheduler.SchedulerPlugin._loop(fake))
-            with pytest.raises(asyncio.CancelledError):
-                await t
-
-        asyncio.run(_run())
-        assert len(bus.published) == 2
-        assert store.deleted == ["j1"]
-        assert len(store.saved) == 1
+        asyncio.run(scenario())
