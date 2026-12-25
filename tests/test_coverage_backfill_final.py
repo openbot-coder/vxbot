@@ -138,6 +138,7 @@ class TestSchedulerLoopEdges:
     def test_notify_and_store_in_run_one(self, tmp_path):
         """issue #32 重构：notify/store 收尾从 _loop 移入 _run_one，语义保持
         （on_error=notify 发布、once delete、非 once save）。"""
+
         async def scenario():
             bus = EventBus()
             plugin = SchedulerPlugin(bus, workdir=tmp_path)
