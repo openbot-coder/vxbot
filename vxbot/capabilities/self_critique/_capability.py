@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -32,6 +33,24 @@ if TYPE_CHECKING:
     from vxbot.deps import AgentDeps
 
 DEGRADE_PREFIX = "⚠️ 未通过自评门（降级标注，数据未改动）："
+
+# L1/L2 同步阻塞调用（judge/refine，内含同步 HTTP）的总超时：
+# 到点按打回处理（绝不静默通过），事件循环与其它会话不受影响（issue #27）
+JUDGE_CALL_TIMEOUT = 90.0
+
+# judge/refine 线程调用的进程级并发上限：多会话同时过门时排队，避免打满线程池
+_BLOCK_GATE = asyncio.Semaphore(4)
+
+
+async def _call_blocking(fn: Callable[..., Any], *args: Any) -> Any:
+    """把同步阻塞调用移入线程池执行（不冻结事件循环），并限时兜底（issue #27）。
+
+    超时抛 ``TimeoutError``，由调用方按「不静默通过」语义处理；
+    ``to_thread`` 的线程会随底层 HTTP 超时自行结束，结果仅被丢弃。
+    """
+    async with _BLOCK_GATE:
+        return await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout=JUDGE_CALL_TIMEOUT)
+
 
 #: L1 裁判签名：(产出文本, 领域插件) -> (是否通过, 具体问题)
 JudgeFn = Callable[[str, DomainPlugin], tuple[bool, str]]
@@ -114,9 +133,12 @@ class SelfCritique(AbstractCapability[Any]):
         plugin = self._plugin()
         failed = self._run_l0(text, plugin)
 
-        # L1 独立裁判（可选层）
+        # L1 独立裁判（可选层）：同步 HTTP 移入线程池，超时按打回处理（不静默通过）
         if not failed and self.judge_fn is not None:
-            ok, why = self.judge_fn(text, plugin)
+            try:
+                ok, why = await _call_blocking(self.judge_fn, text, plugin)
+            except TimeoutError:
+                ok, why = False, f"L1裁判超时({JUDGE_CALL_TIMEOUT:.0f}s)，不静默通过"
             if not ok:
                 failed = [f"L1裁判打回: {why}" if why else "L1裁判打回"]
 
@@ -127,9 +149,12 @@ class SelfCritique(AbstractCapability[Any]):
         self.stats["gated"] += 1
         self._streak += 1
 
-        # L2 精修（可选层）：按判改稿后重判 L0，过了才采纳
+        # L2 精修（可选层）：按判改稿后重判 L0，过了才采纳（同步调用同样移出事件循环）
         if self.refine_fn is not None:
-            fixed = self.refine_fn(text, "；".join(failed))
+            try:
+                fixed = await _call_blocking(self.refine_fn, text, "；".join(failed))
+            except TimeoutError:
+                fixed = None  # 精修超时：按精修失败处理，走原有打回/降级路径
             if fixed and not self._run_l0(fixed, plugin):
                 self._streak = 0
                 return self._replace_text(response, fixed)
