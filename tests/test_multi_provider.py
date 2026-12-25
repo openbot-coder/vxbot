@@ -349,6 +349,43 @@ def test_switch_unknown_action_and_empty_scope(tmp_path):
     assert "非空 scope" in empty
 
 
+def test_switch_model_cross_scope_rejected(tmp_path):
+    """越权校验（纪要验收 2）：显式 scope 与当前会话不同 → 拒绝且不落盘；global 层不受限。"""
+    cfg = config_from_config_json(_multi_data(), tmp_path)
+    # 显式跨会话 scope 被 set 拒绝，两个 scope 均无覆盖
+    denied = _run_switch_tool(cfg, {"provider": "ds", "model": "deepseek-chat", "scope": "chat-b"}, scope="chat-a")
+    assert "越权" in denied and "chat-b" in denied
+    assert get_override(cfg.state_dir, "chat-a") is None
+    assert get_override(cfg.state_dir, "chat-b") is None
+    # 跨会话 reset 同样被拒（reset 分支共享归属校验）
+    set_override(cfg.state_dir, "chat-b", "ds", "deepseek-chat")
+    denied_reset = _run_switch_tool(cfg, {"action": "reset", "scope": "chat-b"}, scope="chat-a")
+    assert "越权" in denied_reset
+    assert get_override(cfg.state_dir, "chat-b") == {"provider": "ds", "model": "deepseek-chat"}
+    # 全局层不受归属校验限制：显式 scope + global_scope=True 正常落全局
+    allowed = _run_switch_tool(
+        cfg,
+        {"provider": "ds", "model": "deepseek-chat", "scope": "chat-b", "global_scope": True},
+        scope="chat-a",
+    )
+    assert "全局" in allowed
+    assert get_override(cfg.state_dir, "") == {"provider": "ds", "model": "deepseek-chat"}
+
+
+def test_switch_model_explicit_own_scope_takes_effect(tmp_path):
+    """回归（纪要验收 1）：显式传当前会话自己的 scope 时，target_scope 生效且仅影响该 scope。"""
+    cfg = config_from_config_json(_multi_data(), tmp_path)
+    ok = _run_switch_tool(cfg, {"provider": "ds", "model": "deepseek-chat", "scope": "chat-own"}, scope="chat-own")
+    assert "已将会话 chat-own" in ok
+    # 仅目标 scope 落盘，其它会话不受影响
+    assert get_override(cfg.state_dir, "chat-own") == {"provider": "ds", "model": "deepseek-chat"}
+    assert get_override(cfg.state_dir, "chat-other") is None
+    # 不传 scope → 回退 deps_scope（target_scope 计算正确，set/reset 语义一致）
+    fallback = _run_switch_tool(cfg, {"provider": "oa", "model": "gpt-4o"}, scope="chat-fb")
+    assert "已将会话 chat-fb" in fallback
+    assert get_override(cfg.state_dir, "chat-fb") == {"provider": "oa", "model": "gpt-4o"}
+
+
 def test_switch_set_defaults_and_validation(tmp_path):
     cfg = config_from_config_json(_multi_data(), tmp_path)
     # provider/model 留空 → 回退 active_provider / 该 provider 首个模型
