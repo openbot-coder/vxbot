@@ -197,6 +197,10 @@ class SchedulerPlugin(BusPlugin):
         self.on_prompt = on_prompt  # 回调(prompt, job) → 可选；prompt 模式调用模型
         self.jobs: dict[str, ScheduleJob] = {}
         self._task: asyncio.Task[Any] | None = None
+        # issue #32：max_concurrent 真正生效——并发派发 + 信号量限流；
+        # py3.13 的 Semaphore 不再绑定 loop，实例创建即可复用
+        self._sem: asyncio.Semaphore = asyncio.Semaphore(self.max_concurrent)
+        self._inflight: set[asyncio.Task[Any]] = set()
 
     # -- 任务管理 --------------------------------------------------------
     def create(
@@ -335,6 +339,12 @@ class SchedulerPlugin(BusPlugin):
             except asyncio.CancelledError:
                 pass
             self._task = None
+        # 已派发未完成的任务（含排队等待信号量的）一并取消
+        for t in list(self._inflight):
+            t.cancel()
+        if self._inflight:
+            await asyncio.gather(*list(self._inflight), return_exceptions=True)
+        self._inflight.clear()
 
     async def _loop(self) -> None:
         while True:
@@ -343,39 +353,53 @@ class SchedulerPlugin(BusPlugin):
             for job in list(self.jobs.values()):
                 if not job.enabled or not self._due(job, now_ts):
                     continue
-                error = ""
-                try:
-                    await self.execute(job)
-                except Exception as exc:  # noqa: BLE001 - 单任务异常绝不能杀死调度循环
-                    error = f"{type(exc).__name__}: {exc}"
-                    logger.error(f"定时任务执行异常（{job.id}/{job.name}）：{error}", exc_info=True)
-                    if job.on_error == "notify":
-                        try:
-                            await self.bus.publish(
-                                EventEnvelope(
-                                    topic="outbound",
-                                    payload=f"[定时任务失败] {job.name}（{job.remark or job.id}）：{error}"[
-                                        : self.output_limit
-                                    ],
-                                    source="scheduler",
-                                    target=resolve_target(self.bus, job.target),
-                                    correlation_id=job.id,
-                                )
-                            )
-                        except Exception:  # pragma: no cover - 报警失败只能吞掉
-                            pass
-                job.last_run = now_ts
-                job.run_count += 1
-                if self.store is not None:
+                self._dispatch(job, now_ts)
+
+    def _dispatch(self, job: ScheduleJob, now_ts: float) -> None:
+        """到点即派发：create_task 后台执行，受 max_concurrent 信号量限流（issue #32）。
+
+        立即更新 last_run/run_count 并移除 once 任务——排队等待信号量的任务
+        不会在下一 tick 被重复派发；持久化在任务收尾时进行。
+        """
+        job.last_run = now_ts
+        job.run_count += 1
+        if job.kind == "once":
+            self.jobs.pop(job.id, None)
+        task = asyncio.get_running_loop().create_task(self._run_one(job, now_ts))
+        task.set_name(f"sched-{job.id}")  # 便于日志/测试定位
+        self._inflight.add(task)
+        task.add_done_callback(self._inflight.discard)
+
+    async def _run_one(self, job: ScheduleJob, now_ts: float) -> None:
+        async with self._sem:
+            try:
+                await self.execute(job)
+            except Exception as exc:  # noqa: BLE001 - 单任务异常绝不能杀死调度循环
+                error = f"{type(exc).__name__}: {exc}"
+                logger.error(f"定时任务执行异常（{job.id}/{job.name}）：{error}", exc_info=True)
+                if job.on_error == "notify":
                     try:
-                        if job.kind == "once":
-                            self.store.delete_job(job.id)
-                        else:
-                            self.store.save_job(job.to_dict())
-                    except Exception:  # pragma: no cover - 持久化失败不影响调度
+                        await self.bus.publish(
+                            EventEnvelope(
+                                topic="outbound",
+                                payload=f"[定时任务失败] {job.name}（{job.remark or job.id}）：{error}"[
+                                    : self.output_limit
+                                ],
+                                source="scheduler",
+                                target=resolve_target(self.bus, job.target),
+                                correlation_id=job.id,
+                            )
+                        )
+                    except Exception:  # pragma: no cover - 报警失败只能吞掉
                         pass
-                if job.kind == "once":
-                    self.jobs.pop(job.id, None)
+            if self.store is not None:
+                try:
+                    if job.kind == "once":
+                        self.store.delete_job(job.id)
+                    else:
+                        self.store.save_job(job.to_dict())
+                except Exception:  # pragma: no cover - 持久化失败不影响调度
+                    pass
 
     def _due(self, job: ScheduleJob, now_ts: float) -> bool:
         if job.start_time is not None and now_ts < job.start_time:
