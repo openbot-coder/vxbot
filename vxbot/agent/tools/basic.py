@@ -94,14 +94,21 @@ def _atomic_write(path: Path, content: str) -> None:
         tmp.write_text(content, encoding="utf-8")
         os.replace(tmp, path)
     finally:
-        if tmp.exists():  # pragma: no cover - 写入失败的临时文件清理
-            tmp.unlink()
+        if tmp.exists():  # 清理残留临时文件；清理失败静默容忍（如无权限目录），避免掩盖真实异常
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def write_file(path: str, content: str, workdir: Path) -> str:
     """写文件（自动创建父目录），返回路径与字符数。"""
     f = resolve_path(workdir, path)
-    _atomic_write(f, content)
+    try:
+        _atomic_write(f, content)
+    except OSError as e:
+        # 写系统路径（/etc 等）无权限时返回可读错误，引导模型改用 shell + sudo，而非异常穿透终止 LLM 调用
+        return f"写入失败：{f}（{e.strerror or e}）。如需写系统路径（/etc 等），请改用 shell 工具配合 sudo。"
     return f"已写入 {f}（{len(content)} 字符）"
 
 
@@ -112,12 +119,18 @@ def str_replace(path: str, old: str, new: str, workdir: Path, replace_all: bool 
         return f"错误：文件不存在：{f}"
     if not old:
         return "错误：old_string 不能为空"
-    text = f.read_text(encoding="utf-8")
+    try:
+        text = f.read_text(encoding="utf-8")
+    except OSError as e:
+        return f"读取失败：{f}（{e.strerror or e}）。如需读取系统路径文件，请改用 shell 工具配合 sudo。"
     count = text.count(old)
     if count == 0:
         return "错误：未找到要替换的内容"
     if count > 1 and not replace_all:
         return f"错误：找到 {count} 处匹配，请提供更长上下文或设置 replace_all=True"
     updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
-    _atomic_write(f, updated)
+    try:
+        _atomic_write(f, updated)
+    except OSError as e:
+        return f"写入失败：{f}（{e.strerror or e}）。如需修改系统路径文件，请改用 shell 工具配合 sudo。"
     return f"已替换 {count if replace_all else 1} 处：{f}"

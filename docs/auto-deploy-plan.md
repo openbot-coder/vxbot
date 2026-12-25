@@ -1,6 +1,11 @@
-# 方案：Release 后自动部署到 qbot@100.88.77.77
+# 方案：Release 后自动部署到 vxbot prod 机器
 
-> 状态：**已实施**（2026-12-13）。实际落地按 P2 变体：目标机 cron 每 5 分钟轮询 Gitea Release API（token 存 `/home/qbot/.gitea-token`），发现新 tag 即部署到 `/home/qbot/vxbot`、`uv tool install --reinstall . -e`（清华镜像）、supervisor 重启，失败自动回滚；首次 v0.6.3 与 v0.6.4 均部署成功。原方案讨论保留如下。
+> **2026-12-24 角色统一口径（以此为准，覆盖下文历史目标机描述）**：
+> - UAT = `quant-host` / `home-gateway`（100.88.100.100，`/home/vex1023/uat/`，程序 `vxbot-uat`，只认预发布 tag，不配企微，禁止与 prod 共用同一机器人）
+> - prod = `zd.vxquant.com`（zd-cloud，43.139.235.200）与 `proxy.vxquant.com`（us-onboard，43.135.162.242）两台机器；各机 `/home/qbot/deploy-vxbot.sh`（`DEPLOY_ROLE=prod`）cron 每 5 分钟只认 develop 正式 tag 部署 `/home/qbot/vxbot`
+> - `openbot-worker`（100.88.77.77）为运维机，既非 UAT 也非 prod，本机自动部署已停用（2026-12-24）
+>
+> 状态：**已实施**（2026-12-13，下文 `qbot@100.88.77.77` 为历史记录，现按上述角色口径执行）。实际落地按 P2 变体：目标机 cron 每 5 分钟轮询 Gitea Release API（token 存 `/home/qbot/.gitea-token`），发现新 tag 即部署到 `/home/qbot/vxbot`、`uv tool install --reinstall . -e`（清华镜像）、supervisor 重启，失败自动回滚；首次 v0.6.3 与 v0.6.4 均部署成功。原方案讨论保留如下。
 
 ## 1. 目标
 
