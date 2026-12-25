@@ -134,8 +134,6 @@ def test_events_fix_ts_cli_dispatch(tmp_path: Path, capsys: pytest.CaptureFixtur
     db = tmp_path / "st" / "events.db"
     _mk_db(db, [("bad", 0.0, "im.message"), ("good", time.time(), "im.message")])
     with pytest.raises(SystemExit) as ei:
-        bot_cli.main(
-            ["events-fix-ts", "--state-dir", str(tmp_path / "st"), "--log-level", "ERROR"]
-        )
+        bot_cli.main(["events-fix-ts", "--state-dir", str(tmp_path / "st"), "--log-level", "ERROR"])
     assert ei.value.code == 0
     assert "dry-run" in capsys.readouterr().out
