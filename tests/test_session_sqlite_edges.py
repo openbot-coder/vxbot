@@ -156,7 +156,10 @@ def test_bot_cli_state_dir_from_config(tmp_path):
     assert bot_cli._state_dir(args) == (tmp_path / ".vxbot").resolve()
 
 
-def test_bot_cli_main_dispatch_and_help(capsys):
+def test_bot_cli_main_dispatch_and_help(tmp_path, monkeypatch, capsys):
+    # 隔离 CWD：bot_cli 对缺失 state_dir 会调 setup_logging，相对路径会在 CWD 下真实建目录（issue #36）
+    monkeypatch.chdir(tmp_path)
+    missing_dir = str(tmp_path / "definitely" / "missing" / "path")
     bot_cli.main(["--help"])
     assert "session-search" in capsys.readouterr().out
 
@@ -169,24 +172,26 @@ def test_bot_cli_main_dispatch_and_help(capsys):
     assert "bot-cli" in capsys.readouterr().out
 
     with pytest.raises(SystemExit) as exc:
-        bot_cli.main(["migrate", "--state-dir", "E:/definitely/missing/path"])
+        bot_cli.main(["migrate", "--state-dir", missing_dir])
     assert exc.value.code == 2
     assert "session-search" in capsys.readouterr().out
 
     with pytest.raises(SystemExit) as exc:
-        bot_cli.main(["session-search", "--state-dir", "E:/definitely/missing/path"])
+        bot_cli.main(["session-search", "--state-dir", missing_dir])
     assert exc.value.code == 1
     assert "请提供检索词" in capsys.readouterr().out
 
     with pytest.raises(SystemExit) as exc:
-        bot_cli.main(["session-search", "q", "--state-dir", "E:/definitely/missing/path"])
+        bot_cli.main(["session-search", "q", "--state-dir", missing_dir])
     assert exc.value.code == 1
     assert "不存在" in capsys.readouterr().out
 
     with pytest.raises(SystemExit) as exc:
-        bot_cli.main(["session-list", "--state-dir", "E:/definitely/missing/path"])
+        bot_cli.main(["session-list", "--state-dir", missing_dir])
     assert exc.value.code == 1
     assert "不存在" in capsys.readouterr().out
+    # 验收：缺失路径拒绝语义保持，且不再向 CWD 泄漏目录
+    assert not (tmp_path / "E:").exists()
 
 
 def test_bot_cli_empty_list(tmp_path, capsys):

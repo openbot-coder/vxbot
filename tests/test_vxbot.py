@@ -1089,12 +1089,14 @@ def test_help_does_not_require_env(monkeypatch, capsys):
     assert "用法" in output and "--once" in output
 
 
-def test_main_accepts_serve_alias(monkeypatch):
+def test_main_accepts_serve_alias(tmp_path, monkeypatch):
     """0.3.0 起 serve 可省略，但保留兼容别名：vxbot serve 等价于 vxbot 常驻。"""
+    # state_dir 用 tmp_path 绝对路径并隔离 CWD，避免 setup_logging 在仓库根建 ws/logs（issue #36）
+    monkeypatch.chdir(tmp_path)
     ran = []
     monkeypatch.setattr(sys, "argv", ["vxbot", "serve"])
     monkeypatch.setattr(cli_mod, "read_config_json", lambda path: {})
-    monkeypatch.setattr(cli_mod, "load_config", lambda: make_cfg(Path("ws")))
+    monkeypatch.setattr(cli_mod, "load_config", lambda: make_cfg(tmp_path))
     monkeypatch.setattr(cli_mod, "serve", lambda cfg: "service-coroutine")
     monkeypatch.setattr(cli_mod, "_run_service", lambda coro: ran.append(coro))
 
@@ -1103,10 +1105,11 @@ def test_main_accepts_serve_alias(monkeypatch):
     assert ran == ["service-coroutine"]
 
 
-def test_main_rejects_stray_task_without_once(monkeypatch):
+def test_main_rejects_stray_task_without_once(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["vxbot", "顺便跑个任务"])
     monkeypatch.setattr(cli_mod, "read_config_json", lambda path: {})
-    monkeypatch.setattr(cli_mod, "load_config", lambda: make_cfg(Path("ws")))
+    monkeypatch.setattr(cli_mod, "load_config", lambda: make_cfg(tmp_path))
 
     with pytest.raises(SystemExit, match="常驻模式不接受任务参数"):
         cli_mod.main()
