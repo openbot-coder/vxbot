@@ -39,7 +39,7 @@ from pydantic_ai_harness.compaction import (
 from ..capabilities import ProgressReporter, ReplyGuard, SelfCritique, SteerCapability, UsageAccounting
 from ..config import Config
 from ..rsi.judge import make_judge_fn
-from ..rsi.reflexion import DEFAULT_LESSONS
+from ..rsi.reflexion import default_lessons_path
 from .memory import wiki as wiki_mod
 from .memory import worklog
 from .tools import basic as basic_tools
@@ -507,7 +507,7 @@ def build_agent(
         ProcessHistory(
             processor=make_index_injector(
                 _wiki_bundle(cfg),
-                lessons_path=DEFAULT_LESSONS,  # P1 lessons→index：RSI 反思教训随索引注入
+                lessons_path=default_lessons_path(),  # P1 lessons→index：RSI 反思教训随索引注入（运行时解析，env 可覆盖）
             )
         ),
     ]

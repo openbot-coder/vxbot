@@ -29,11 +29,10 @@ import os
 import sys
 from pathlib import Path
 
-from .reflexion import DEFAULT_LESSONS, ReflexionEvent, process_event
+from .reflexion import ReflexionEvent, default_lessons_path, process_event
 
 LLM_API = "https://api.vxquant.com/v1/chat/completions"
 LLM_MODEL = "fast"
-LESSONS_PATH = DEFAULT_LESSONS  # 向后兼容别名（默认路径两端共用 reflexion.DEFAULT_LESSONS）
 
 
 def make_generate():
@@ -129,9 +128,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--events", type=Path, help="结构化事件 JSONL 文件")
     parser.add_argument("--scan-log", type=Path, action="append", default=[], help="日志文件（可多次）")
     parser.add_argument("--stdin", action="store_true", help="从 stdin 读事件 JSONL")
-    parser.add_argument("--lessons", type=Path, default=DEFAULT_LESSONS, help="lessons.jsonl 落盘路径")
+    parser.add_argument("--lessons", type=Path, default=None, help="lessons.jsonl 落盘路径（默认 RSI_LESSONS_PATH 或 ~/.vxbot/memory/rsi-lessons.jsonl）")
     parser.add_argument("--dry-run", action="store_true", help="只列出事件，不调 LLM 不写文件")
     args = parser.parse_args(argv)
+    args.lessons = args.lessons or default_lessons_path()
 
     events: list[ReflexionEvent] = []
     if args.events:
