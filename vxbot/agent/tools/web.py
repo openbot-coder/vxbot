@@ -3,6 +3,8 @@
 web_search 默认抓 cn.bing.com，失败或无结果时回落 DuckDuckGo HTML；
 web_fetch 抓 URL 并用 primp 的 text_markdown 转 Markdown。两处都有 SSRF 防护：
 只走 http/https、拒绝环回/私网/链路本地/保留地址与云元数据端点。
+web_fetch 额外关闭客户端自动重定向，改为手写逐跳校验（防 302 跳内网/元数据
+端点绕过），并对每个域名目标做请求前双重 DNS 解析（缩窄 DNS rebinding 窗口）。
 """
 
 from __future__ import annotations
@@ -11,7 +13,7 @@ import ipaddress
 import re
 import socket
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import primp
 
@@ -19,14 +21,42 @@ SEARCH_ENGINES = ("bing", "duckduckgo")
 BING_URL = "https://cn.bing.com/search?q={query}"
 DDG_URL = "https://html.duckduckgo.com/html/?q={query}"
 
+# web_fetch 手动重定向上限：初始请求之外最多跟随 3 跳
+MAX_REDIRECT_HOPS = 3
+_REDIRECT_CODES = (300, 301, 302, 303, 307, 308)
+
 _TITLE_RE = re.compile(r"^[ \t]*## \[(.+?)\](?:\[(\d+)\]|\(([^)]+)\))", re.M)
 _REF_RE = re.compile(r"^\[(\d+)\]: (.+)$", re.M)
 _MD_NOISE_RE = re.compile(r"\*\*|\[\d+\]")
 
 
-def make_client(proxy: str = "", timeout: int = 30) -> primp.Client:
-    """构造 primp 客户端：代理与超时来自配置，伪装 Chrome 降低被拦概率。"""
-    return primp.Client(proxy=proxy or None, timeout=timeout, impersonate="chrome")
+def make_client(proxy: str = "", timeout: int = 30, follow_redirects: bool = True) -> primp.Client:
+    """构造 primp 客户端：代理与超时来自配置，伪装 Chrome 降低被拦概率。
+
+    follow_redirects 默认 True 供 web_search 使用（目标固定可信）；web_fetch 必须
+    显式传 False，改为手动逐跳校验，防止客户端自动 302 跳到内网/元数据端点绕过
+    SSRF 防护。
+    """
+    return primp.Client(
+        proxy=proxy or None,
+        timeout=timeout,
+        impersonate="chrome",
+        follow_redirects=follow_redirects,
+    )
+
+
+def _ips_are_safe(ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address], allow_local: bool) -> tuple[bool, str]:
+    """判定解析出的 IP 列表是否全部安全（环回/私网/链路本地/保留/组播/未指定地址均拒绝）。"""
+    for ip in ips:
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            if not allow_local:
+                return False, f"拒绝访问本地/私网地址：{ip}"
+    return True, ""
+
+
+def _resolved_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """把主机名解析为 IP 列表；解析失败抛 OSError 由调用方统一处理。"""
+    return [ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, None)]
 
 
 def is_safe_url(url: str, allow_local: bool = False) -> tuple[bool, str]:
@@ -46,19 +76,47 @@ def is_safe_url(url: str, allow_local: bool = False) -> tuple[bool, str]:
         return True, ""
     # 字面 IP 直接判定，不依赖 DNS（避免 mock/解析差异漏判环回地址）
     try:
-        literal = ipaddress.ip_address(host)
-        candidates = [literal]
+        candidates = [ipaddress.ip_address(host)]
     except ValueError:
         try:
-            infos = socket.getaddrinfo(host, None)
+            candidates = _resolved_ips(host)
         except OSError:
             return False, f"域名解析失败：{host}"
-        candidates = [ipaddress.ip_address(info[4][0]) for info in infos]
-    for ip in candidates:
-        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            if not allow_local:
-                return False, f"拒绝访问本地/私网地址：{ip}"
+    return _ips_are_safe(candidates, allow_local)
+
+
+def _check_target(url: str, allow_local: bool) -> tuple[bool, str]:
+    """发起 HTTP 请求前的完整校验：is_safe_url + 域名目标的双重 DNS 解析比对。
+
+    primp 无法在连接层 pin IP，采用「请求前两次独立解析、任一次解析出私网/环回
+    地址即拒绝」收敛 DNS rebinding 窗口：首次解析公网、二次解析私网的切换会在
+    发起 HTTP 请求之前被拦截。字面 IP 无需解析，直接放行到 is_safe_url 的判定。
+    """
+    safe, reason = is_safe_url(url, allow_local)
+    if not safe:
+        return False, reason
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        # 域名目标：两次独立解析均须全部安全才放行
+        for _ in range(2):
+            try:
+                ips = _resolved_ips(host)
+            except OSError:
+                return False, f"域名解析失败：{host}"
+            safe, reason = _ips_are_safe(ips, allow_local)
+            if not safe:
+                return False, reason
     return True, ""
+
+
+def _header_value(headers: Any, name: str) -> str:
+    """大小写不敏感地读取响应头；headers 为 None 或缺头时返回空串。"""
+    for key, value in (headers or {}).items():
+        if str(key).lower() == name:
+            return str(value)
+    return ""
 
 
 def parse_search_results(markdown: str, max_results: int) -> list[dict[str, str]]:
@@ -129,23 +187,47 @@ def web_fetch(
     allow_local: bool = False,
     output_limit: int = 8000,
 ) -> str:
-    """抓取 URL 并转 Markdown；带 SSRF、下载字节与内容长度上限。"""
+    """抓取 URL 并转 Markdown；带 SSRF、逐跳重定向校验、下载字节与内容长度上限。
+
+    客户端禁用自动重定向，手动最多跟随 MAX_REDIRECT_HOPS 跳：每一跳重新做完整
+    SSRF 校验（含双重 DNS 解析），相对 Location 先归一化再校验，任何一跳目标
+    不安全即终止并拒绝；字节数上限对每一跳响应都生效。
+    """
     from ...util import truncate
 
-    safe, reason = is_safe_url(url, allow_local)
-    if not safe:
-        return f"错误：{reason}"
-    try:
-        client = make_client(proxy, timeout)
-        response = client.get(url)
-    except Exception as exc:  # pragma: no cover - 网络错误由测试以假对象覆盖主分支
-        return f"抓取失败：{type(exc).__name__}: {exc}"
-    if response.status_code >= 400:
-        return f"抓取失败：HTTP {response.status_code}：{url}"
-    content: Any = response.content
-    if len(content) > max_bytes:
-        return f"错误：下载内容超过 {max_bytes} 字节上限"
-    title_match = re.search(r"<title[^>]*>(.*?)</title>", content.decode("utf-8", "replace"), re.I | re.S)
-    markdown = response.text_markdown
-    header = f"# {title_match.group(1).strip()}\n\n" if title_match else ""
-    return truncate(header + markdown, min(max_chars, output_limit))
+    current = url
+    hops = 0
+    while True:
+        safe, reason = _check_target(current, allow_local)
+        if not safe:
+            return f"错误：{reason}"
+        try:
+            client = make_client(proxy, timeout, follow_redirects=False)
+            response = client.get(current)
+        except Exception as exc:  # primp 网络异常 / 连接失败等
+            return f"抓取失败：{type(exc).__name__}: {exc}"
+        if response.status_code in _REDIRECT_CODES:
+            location = _header_value(getattr(response, "headers", None), "location")
+            if not location:
+                return f"抓取失败：HTTP {response.status_code}（重定向缺少 Location 头）：{current}"
+            body: Any = response.content
+            if len(body) > max_bytes:
+                return f"错误：下载内容超过 {max_bytes} 字节上限"
+            if hops >= MAX_REDIRECT_HOPS:
+                return f"错误：重定向超过 {MAX_REDIRECT_HOPS} 次上限：{current}"
+            next_url = urljoin(current, location)
+            safe, reason = is_safe_url(next_url, allow_local)
+            if not safe:
+                return f"错误：重定向目标被拒绝（第 {hops + 1} 跳 → {next_url}）：{reason}"
+            current = next_url
+            hops += 1
+            continue
+        if response.status_code >= 400:
+            return f"抓取失败：HTTP {response.status_code}：{current}"
+        content: Any = response.content
+        if len(content) > max_bytes:
+            return f"错误：下载内容超过 {max_bytes} 字节上限"
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", content.decode("utf-8", "replace"), re.I | re.S)
+        markdown = response.text_markdown
+        header = f"# {title_match.group(1).strip()}\n\n" if title_match else ""
+        return truncate(header + markdown, min(max_chars, output_limit))
