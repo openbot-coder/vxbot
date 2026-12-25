@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,7 @@ def append_result(state_dir: Path, scope: str, tool_name: str, content: str) -> 
     """写入一条完整工具结果，返回含 id 的元数据；失败时返回错误元数据而不抛出。"""
     path = _path(state_dir, scope)
     record = {
-        "id": f"{int(time.time() * 1000)}",
+        "id": f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}",
         "scope": str(scope or ""),
         "tool": str(tool_name or ""),
         "ts": time.time(),
