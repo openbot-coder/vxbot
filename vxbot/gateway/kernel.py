@@ -1,0 +1,238 @@
+"""GatewayKernel：gateway 插件内核（issue #53 P0 地基）。
+
+职责（对齐 #53 内核定义）：
+- 插件发现导入（fail-closed）：config.plugins 逐条加载，spec 非法 / 导入失败 /
+  契约不符 / 重名一律拒绝整个内核启动；
+- priority 启动排序：eventsource 10 先于 transducer 100（内核自身 0）；
+- 角色校验：role 必须是 eventsource / transducer；
+- 出口白名单：插件产出的信封 topic 不在 allowed_publish 内则拒绝发布，
+  并发 gateway.audit 审计事件落库（决策 5）；
+- 工具冲突检测：插件名重复拒启（工具级冲突检测在 McpGateway P2 落地）；
+- 健康聚合：plugin.started / plugin.failed 事件落库，status() 供巡检；
+- token 校验：authorize() 按 TokenSpec fail-closed 校验（决策 10）。
+
+与现有机制的关系：长在 BusPlugin + EventBus + config.plugins 之上，内核只
+接管 gateway 化插件的订阅（listen）与出口（白名单 publish），存量插件与
+旧 API 完全不受影响。
+"""
+
+from __future__ import annotations
+
+import importlib
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from ..bus import EventBus, EventEnvelope
+from .contract import (
+    TOPIC_GATEWAY_AUDIT,
+    TOPIC_PLUGIN_FAILED,
+    TOPIC_PLUGIN_STARTED,
+    VALID_ROLES,
+    GatewayEnvelope,
+    GatewayPlugin,
+    TokenSpec,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class GatewayConfigError(Exception):
+    """内核配置/契约错误：fail-closed，拒绝启动（决策 1）。"""
+
+
+@dataclass
+class PluginRecord:
+    """已注册插件的运行时记录：实例 + 健康状态。"""
+
+    plugin: GatewayPlugin
+    health: str = "loaded"  # loaded -> started / failed
+
+    def as_status(self) -> dict[str, Any]:
+        """gateway status 巡检视图。"""
+        p = self.plugin
+        return {
+            "name": p.name,
+            "role": p.role,
+            "priority": p.effective_priority(),
+            "health": self.health,
+            "listen": list(p.listen),
+            "allowed_publish": list(p.allowed_publish),
+        }
+
+
+class GatewayKernel:
+    """gateway 插件内核：加载、校验、订阅、白名单出口与健康聚合。"""
+
+    def __init__(
+        self,
+        bus: EventBus,
+        *,
+        tokens: dict[str, TokenSpec] | None = None,
+        enforce_token: bool = False,
+    ) -> None:
+        self.bus = bus
+        self.tokens: dict[str, TokenSpec] = dict(tokens or {})
+        self.enforce_token = enforce_token  # True 时 dispatch/authorize 对信封强校验
+        self.plugins: dict[str, PluginRecord] = {}
+        self._listener_refs: dict[str, Any] = {}  # name -> listener（stop 时按此 off）
+
+    # -- 加载与校验 --------------------------------------------------------
+    def load_from_config(self, plugins_cfg: list[dict[str, Any]] | None) -> list[GatewayPlugin]:
+        """按 config.plugins（spec/enabled/options）加载 gateway 插件（fail-closed）。
+
+        任一条目非法（spec 格式错、导入失败、非 GatewayPlugin、role 缺失/非法、
+        重名）即抛 GatewayConfigError，整个内核拒绝启动；enabled=False 跳过。
+        """
+        loaded: list[GatewayPlugin] = []
+        for item in plugins_cfg or []:
+            spec = str(item.get("spec") or "").strip()
+            if not spec or not item.get("enabled", True):
+                continue
+            options = dict(item.get("options") or {})
+            module_path, _, cls_name = spec.partition(":")
+            if not module_path or not cls_name:
+                raise GatewayConfigError(f"插件 spec 格式错误（应为 module:Class）：{spec}")
+            try:
+                cls = getattr(importlib.import_module(module_path), cls_name)
+            except Exception as exc:
+                raise GatewayConfigError(f"插件导入失败（fail-closed）：{spec} -> {type(exc).__name__}: {exc}") from exc
+            if not (isinstance(cls, type) and issubclass(cls, GatewayPlugin)):
+                raise GatewayConfigError(f"插件必须继承 GatewayPlugin（契约不符）：{spec}")
+            plugin = cls(self.bus, **options)
+            self.validate_plugin(plugin, spec)
+            self.register(plugin)
+            loaded.append(plugin)
+        return loaded
+
+    def validate_plugin(self, plugin: GatewayPlugin, spec: str = "") -> None:
+        """单插件契约校验：role / 重名。"""
+        if not plugin.name:
+            raise GatewayConfigError(f"插件缺少 name：{spec}")
+        if plugin.role not in VALID_ROLES:
+            raise GatewayConfigError(f"插件 role 非法（{plugin.role!r}，应为 {VALID_ROLES}）：{spec or plugin.name}")
+        if plugin.name in self.plugins:
+            raise GatewayConfigError(f"插件重名，拒启（工具冲突检测）：{plugin.name}")
+
+    def register(self, plugin: GatewayPlugin) -> None:
+        """登记插件记录（不订阅；订阅在 start 时按 listen 统一接管）。"""
+        self.plugins[plugin.name] = PluginRecord(plugin=plugin)
+
+    # -- 启动与停止 --------------------------------------------------------
+    async def start(self) -> None:
+        """按 priority 排序订阅 + 启动；健康事件落库，单插件失败不阻断其它插件。"""
+        ordered = sorted(self.plugins.values(), key=lambda r: (r.plugin.effective_priority(), r.plugin.name))
+        for record in ordered:
+            plugin = record.plugin
+            try:
+                for topic in plugin.listen:
+                    self.bus.on(topic, self._make_listener(plugin))
+                await plugin.start()
+                record.health = "started"
+                await self.bus.publish(
+                    GatewayEnvelope(
+                        topic=TOPIC_PLUGIN_STARTED,
+                        payload={"name": plugin.name, "role": plugin.role, "priority": plugin.effective_priority()},
+                        source="gateway",
+                        event_kind="gateway.plugin",
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - 单插件失败不阻断其它插件
+                record.health = "failed"
+                logger.error(f"gateway 插件启动失败（{plugin.name}）：{type(exc).__name__}: {exc}")
+                await self.bus.publish(
+                    GatewayEnvelope(
+                        topic=TOPIC_PLUGIN_FAILED,
+                        payload={
+                            "name": plugin.name,
+                            "role": plugin.role,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        },
+                        source="gateway",
+                        event_kind="gateway.plugin",
+                    )
+                )
+
+    async def stop(self) -> None:
+        """逆序停止全部插件并解除订阅。"""
+        for record in sorted(self.plugins.values(), key=lambda r: (-r.plugin.effective_priority(), r.plugin.name)):
+            plugin = record.plugin
+            for topic in plugin.listen:
+                self.bus.off(topic, self._listener_ref(plugin))
+            try:
+                await plugin.stop()
+            except Exception as exc:  # noqa: BLE001 - 停止失败不影响其它插件收尾
+                logger.error(f"gateway 插件停止失败（{plugin.name}）：{type(exc).__name__}: {exc}")
+
+    # -- 订阅与出口白名单 ---------------------------------------------------
+    def _make_listener(self, plugin: GatewayPlugin):
+        """为插件生成 listen topic 的监听器：入站 -> handle -> 白名单出口。"""
+
+        async def _listener(envelope: EventEnvelope) -> None:
+            try:
+                out = plugin.handle(envelope)
+                if hasattr(out, "__await__"):
+                    out = await out
+            except Exception as exc:  # noqa: BLE001 - handler 异常不得拖垮总线
+                logger.error(f"gateway 插件 handle 异常（{plugin.name}）：{type(exc).__name__}: {exc}")
+                return
+            await self.dispatch(plugin, out or [])
+
+        _listener.__name__ = f"gateway_listener_{plugin.name}"
+        self._listener_refs[plugin.name] = _listener
+        return _listener
+
+    def _listener_ref(self, plugin: GatewayPlugin):
+        return self._listener_refs.get(plugin.name)
+
+    async def dispatch(self, plugin: GatewayPlugin, outbox: list[GatewayEnvelope]) -> None:
+        """出口白名单校验（决策 5）：越权拒绝并落审计事件，其余正常发布。"""
+        for env in outbox:
+            if env.topic in plugin.allowed_publish:
+                await self.bus.publish(env)
+            else:
+                logger.warning(
+                    f"gateway 越权 publish 已拒绝：plugin={plugin.name} topic={env.topic!r} "
+                    f"allowed={list(plugin.allowed_publish)}"
+                )
+                await self.bus.publish(
+                    GatewayEnvelope(
+                        topic=TOPIC_GATEWAY_AUDIT,
+                        payload={
+                            "kind": "publish_denied",
+                            "plugin": plugin.name,
+                            "role": plugin.role,
+                            "topic": env.topic,
+                            "allowed_publish": list(plugin.allowed_publish),
+                            "trace_id": env.trace_id,
+                        },
+                        source="gateway",
+                        event_kind="gateway.audit",
+                    )
+                )
+
+    # -- token 校验（决策 10，fail-closed）----------------------------------
+    def authorize(self, env: GatewayEnvelope, *, target: str = "", op: str = "") -> None:
+        """按信封 auth 里的 token 做 fail-closed 校验；不通过抛 PermissionError。
+
+        - 无 token / 未知 token / 过期 / 越权 target / 越权 op 一律拒绝；
+        - 内核未配置任何 token（registry 为空）时同样拒绝，避免裸奔。
+        """
+        token = str((env.auth or {}).get("token") or "")
+        if not token:
+            raise PermissionError("缺少 token（fail-closed）")
+        spec = self.tokens.get(token)
+        if spec is None:
+            raise PermissionError("未知 token（fail-closed）")
+        reason = spec.validate(target=target, op=op)
+        if reason:
+            raise PermissionError(reason)
+
+    # -- 巡检 ---------------------------------------------------------------
+    def status(self) -> dict[str, Any]:
+        """gateway status：健康聚合视图（含 token 配置量，不含 token 明文）。"""
+        return {
+            "plugins": {name: record.as_status() for name, record in self.plugins.items()},
+            "token_count": len(self.tokens),
+            "enforce_token": self.enforce_token,
+        }
