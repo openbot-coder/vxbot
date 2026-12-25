@@ -10,7 +10,9 @@ from vxbot.agent.tools import web as wt
 
 
 class FakeResponse:
-    def __init__(self, markdown: str, status_code: int = 200, content: bytes = b"x", headers: dict[str, str] | None = None):
+    def __init__(
+        self, markdown: str, status_code: int = 200, content: bytes = b"x", headers: dict[str, str] | None = None
+    ):
         self.text_markdown = markdown
         self.status_code = status_code
         self.content = content

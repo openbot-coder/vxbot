@@ -48,7 +48,14 @@ def make_client(proxy: str = "", timeout: int = 30, follow_redirects: bool = Tru
 def _ips_are_safe(ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address], allow_local: bool) -> tuple[bool, str]:
     """判定解析出的 IP 列表是否全部安全（环回/私网/链路本地/保留/组播/未指定地址均拒绝）。"""
     for ip in ips:
-        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+        if (
+            ip.is_loopback
+            or ip.is_private
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
             if not allow_local:
                 return False, f"拒绝访问本地/私网地址：{ip}"
     return True, ""
