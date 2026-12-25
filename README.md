@@ -223,7 +223,7 @@ uv run vxbot init
 
 **工作模型切换**：Agent 内置 `switch_model` 工具（`action=set/list/current/reset`）。默认按会话 scope 切换（写入 `<state_dir>/model_prefs.json` 的 `scopes`，仅本会话生效），`global_scope=True` 写入 `global` 层对所有会话生效；两者都不改 `config.json`，优先级为 `scopes[scope] > global > config.json active_*`。切换在**下次对话**生效（当前 Agent 模型不变）。`vxbot init` 的 Provider 菜单支持增删 provider / 模型与设置工作 provider、工作模型（配置管理，不改写运行期覆盖）。环境变量模式可用 `AGENT_PROVIDERS`（JSON 数组）+ `AGENT_ACTIVE_PROVIDER` / `AGENT_ACTIVE_MODEL` 达到同样效果。
 
-`allow_from` 控制谁可以命令机器人：留空（缺省）表示**拒绝所有人**，必须显式配置；`*` 表示所有人，其余为逗号分隔的 userid 白名单，白名单外的用户收到「没有使用权限」回复。`admin_userid` 仅记录 init 验证通过的管理员。
+`allow_from` 控制谁可以命令机器人：留空（缺省）表示**拒绝所有人**，必须显式配置；`*` 表示所有人，其余为逗号分隔的 userid 白名单，白名单外的用户收到「没有使用权限」回复。`admin_userid` 记录 init 验证通过的管理员，会加载为 `Config.wecom_admin_userid`（也可用环境变量 `WECOM_ADMIN_USERID` 兜底）：定时任务空 target 时按「显式 chatid > `admin_userid` > `allow_from` 唯一项」回退投递，仍无目标则显式报错（dispatcher 记 warning），不再静默丢弃。
 
 ### 环境变量
 

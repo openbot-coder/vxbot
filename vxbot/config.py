@@ -75,6 +75,7 @@ class Config(BaseModel):
     wecom_reconnect_delay: int = Field(default=5, ge=1)
     wecom_max_concurrency: int = Field(default=2, ge=1)
     wecom_bot_name: str = "vxbot"
+    wecom_admin_userid: str = ""  # init 验证通过的管理员 userid，空 target 兜底投递目标
     wecom_allow_from: str = ""  # 空 = 拒绝所有人；显式 "*" 才开放，userid 列表为白名单
     wecom_task_timeout: int = Field(default=0, ge=0)
     agent_shell: str = "auto"
@@ -322,6 +323,7 @@ def load_config() -> Config:
         wecom_reconnect_delay=env_int("WECOM_RECONNECT_DELAY", 5),
         wecom_max_concurrency=env_int("WECOM_MAX_CONCURRENCY", 2),
         wecom_bot_name=os.environ.get("WECOM_BOT_NAME") or "vxbot",
+        wecom_admin_userid=(os.environ.get("WECOM_ADMIN_USERID") or "").strip(),
         wecom_allow_from=(os.environ.get("WECOM_ALLOW_FROM") or "").strip(),
         wecom_task_timeout=env_int("WECOM_TASK_TIMEOUT", 0),
         agent_shell=os.environ.get("AGENT_SHELL") or "auto",
@@ -452,6 +454,7 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         wecom_reconnect_delay=section_int(wecom, "reconnect_delay", "WECOM_RECONNECT_DELAY", 5),
         wecom_max_concurrency=section_int(wecom, "max_concurrency", "WECOM_MAX_CONCURRENCY", 2),
         wecom_bot_name=str(wecom.get("bot_name") or "vxbot"),
+        wecom_admin_userid=str(wecom.get("admin_userid") or os.environ.get("WECOM_ADMIN_USERID") or "").strip(),
         wecom_allow_from=str(wecom.get("allow_from") or os.environ.get("WECOM_ALLOW_FROM") or "").strip(),
         wecom_task_timeout=section_int(wecom, "task_timeout", "WECOM_TASK_TIMEOUT", 0),
         agent_shell=str(agent.get("shell") or os.environ.get("AGENT_SHELL") or "auto"),
