@@ -16,8 +16,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-DEFAULT_LESSONS = Path(os.environ.get("RSI_LESSONS_PATH", "/home/qbot/workspace/memory/rsi-lessons.jsonl"))
-"""反思教训落盘路径（append-only；reflect_job 写入、pai 上下文注入读取，两端共用本常量）。"""
+
+def default_lessons_path() -> Path:
+    """lessons.jsonl 默认路径：``RSI_LESSONS_PATH`` 环境变量优先，否则挂用户目录 ``~/.vxbot/memory/``。
+
+    运行时解析（调用时求值），不在模块导入时锁死：既告别生产机硬编码
+    /home/qbot，也避免 import 时 cwd 漂移导致路径漂移；父目录由写入方
+    （append_lesson 的 mkdir）保证存在，读取方对缺失文件容错。
+    """
+    env = os.environ.get("RSI_LESSONS_PATH")
+    if env:
+        return Path(env)
+    return Path.home() / ".vxbot" / "memory" / "rsi-lessons.jsonl"
+
 
 REQUIRED_FIELDS = ("cause", "lesson", "trigger")
 """反思必须字段：归因、一句话教训、触发词。"""
