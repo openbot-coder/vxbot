@@ -16,17 +16,43 @@ from .contract import (
     TokenSpec,
 )
 from .kernel import GatewayConfigError, GatewayKernel, PluginRecord
+from .tasks import (
+    KINDS,
+    ON_ERROR_CHOICES,
+    ON_ERROR_NOTIFY,
+    ON_ERROR_SILENT,
+    REGISTRY,
+    ScheduleSpec,
+    ScheduleTaskBase,
+    describe_registry,
+    load_task,
+    register_task,
+    run_task_once,
+    validate_task_class,
+)
 
 __all__ = [
     "DEFAULT_PRIORITY",
+    "KINDS",
     "GatewayConfigError",
     "GatewayEnvelope",
     "GatewayKernel",
     "GatewayPlugin",
+    "ON_ERROR_CHOICES",
+    "ON_ERROR_NOTIFY",
+    "ON_ERROR_SILENT",
     "PluginRecord",
+    "REGISTRY",
+    "ScheduleSpec",
+    "ScheduleTaskBase",
     "TokenSpec",
     "TOPIC_GATEWAY_AUDIT",
     "TOPIC_PLUGIN_FAILED",
     "TOPIC_PLUGIN_STARTED",
     "VALID_ROLES",
+    "describe_registry",
+    "load_task",
+    "register_task",
+    "run_task_once",
+    "validate_task_class",
 ]
