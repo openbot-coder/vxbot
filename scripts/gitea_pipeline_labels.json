@@ -1,0 +1,12 @@
+[
+  {"name": "stage:triage", "color": "d4a72c", "description": "待评审 / 需求未冻结"},
+  {"name": "stage:approved", "color": "2cbe4e", "description": "契约已冻结，允许建分支开发"},
+  {"name": "stage:in-progress", "color": "0e8a16", "description": "开发进行中（已关联 PR）"},
+  {"name": "stage:done", "color": "6e7781", "description": "已合并交付并关单"},
+  {"name": "type:feature", "color": "1d76db", "description": "功能需求"},
+  {"name": "type:bug", "color": "d93f0b", "description": "缺陷修复"},
+  {"name": "type:task", "color": "5319e7", "description": "运维/重构/ chores"},
+  {"name": "priority:p0", "color": "b60205", "description": "最高优先级"},
+  {"name": "priority:p1", "color": "fbca04", "description": "高优先级"},
+  {"name": "priority:p2", "color": "c5def5", "description": "常规优先级"}
+]
