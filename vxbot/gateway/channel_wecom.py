@@ -63,18 +63,30 @@ class WeComChannel(GatewayPlugin):
         *,
         token: str = "",
         allowed_targets: tuple[str, ...] = (),
+        scope_prefix: str = "",
     ) -> None:
         super().__init__(bus)
         self.sender = sender
         self.token = token
         self.allowed_targets = tuple(allowed_targets)
+        # 会话 scope 前缀：与遗留链路口径一致（f"{wecom_bot_id}:{chat}"），
+        # 换机器人即换会话；不传则回退空串（仅按 chatid 定位目标，scope 留给上层）。
+        self.scope_prefix = str(scope_prefix or "")
 
     # -- 入站映射 -----------------------------------------------------------
     def _map_inbound(self, envelope: GatewayEnvelope) -> GatewayEnvelope:
-        """遗留信封 → GatewayEnvelope：payload 透传，meta 标记网关视角。"""
+        """遗留入站（InboundMessage / dict / 其它）→ GatewayEnvelope：归一成 dict 并标记网关视角。"""
         if envelope.meta.get("gateway") == "wecom":
             return []  # type: ignore[return-value]  # 环回护栏：拒绝二次映射
-        payload = envelope.payload if isinstance(envelope.payload, dict) else {"raw": envelope.payload}
+        payload = envelope.payload
+        if hasattr(payload, "model_dump"):
+            payload = payload.model_dump()  # 遗留企微桥发的是 InboundMessage（不是 dict）
+        if not isinstance(payload, dict):
+            payload = {"raw": payload}
+        # 遗留字段叫 chat，网关侧统一认 chatid；两者都给，下游只读 chatid/target
+        chat = str(payload.get("chatid") or payload.get("chat") or payload.get("target") or envelope.target or "")
+        if chat and payload.get("chatid") != chat:
+            payload = {**payload, "chatid": chat}
         auth = dict(envelope.auth)
         if self.token and not auth.get("token"):
             auth["token"] = self.token
@@ -82,9 +94,12 @@ class WeComChannel(GatewayPlugin):
             topic=TOPIC_IM_MESSAGE,
             payload=payload,
             source=envelope.source,
-            target=envelope.target,
+            target=chat,
             reply_to=envelope.reply_to,
             correlation_id=envelope.trace_id,  # trace 贯穿：复用 correlation_id
+            scope=f"{self.scope_prefix}:{chat}"
+            if chat and self.scope_prefix
+            else str(getattr(envelope, "scope", "") or ""),
             event_kind="im.message",
             auth=auth,
             meta={**envelope.meta, "gateway": "wecom"},

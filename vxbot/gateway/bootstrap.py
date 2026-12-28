@@ -75,6 +75,7 @@ def build_gateway_runtime(
     *,
     sender: Sender | None = None,
     runtime_token: str | None = None,
+    im_factory: Any = None,
 ) -> GatewayRuntime | None:
     """按 cfg.gateway 装配运行时；未启用返回 None（默认零侵入）。"""
     options = getattr(cfg, "gateway", None) or {}
@@ -97,6 +98,8 @@ def build_gateway_runtime(
     if agent is not None:
         if hasattr(agent, "bind_config"):
             agent.bind_config(cfg)
+        if im_factory is not None and hasattr(agent, "bind_im_factory"):
+            agent.bind_im_factory(im_factory)  # ask_user_question / send_user_file 的会话通道
         if not getattr(agent, "runtime_token", ""):
             agent.runtime_token = runtime_token
         if sessions is not None and hasattr(agent, "bind_session_ops"):
@@ -104,6 +107,10 @@ def build_gateway_runtime(
     token = runtime_token if runtime_token is not None else os.environ.get(ENV_GATEWAY_TOKEN, "")
     targets = tuple(str(t) for t in (options.get("allowed_targets") or ()))
     if options.get("wecom_channel"):
-        kernel.register(WeComChannel(bus, sender=sender, token=token, allowed_targets=targets))
+        # scope 前缀与遗留链路口径一致（f"{wecom_bot_id}:{chat}"），保证切网关后同一会话历史不断
+        scope_prefix = str(getattr(cfg, "wecom_bot_id", "") or "wecom")
+        kernel.register(
+            WeComChannel(bus, sender=sender, token=token, allowed_targets=targets, scope_prefix=scope_prefix)
+        )
     heartbeat = GatewayHeartbeat(bus, interval=float(options.get("tick_interval", 1.0)))
     return GatewayRuntime(kernel, heartbeat, registry)

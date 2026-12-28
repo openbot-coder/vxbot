@@ -140,7 +140,12 @@ def build_plugins(cfg, bus) -> None:
     # get_current_scheduler）与网关登记制任务互不重叠，去掉会打断 schedule_job 工具。
     from .gateway.bootstrap import build_gateway_runtime
 
-    runtime = build_gateway_runtime(cfg, bus, sender=wecom.send_text if wecom is not None else None)
+    runtime = build_gateway_runtime(
+        cfg,
+        bus,
+        sender=wecom.send_text if wecom is not None else None,
+        im_factory=wecom.bridge.channel_for if wecom is not None else None,
+    )
     if runtime is not None:
         bus.gateway = runtime
 

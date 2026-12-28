@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
-from ..bus import EventBus, EventEnvelope
+from ..bus import TOPIC_AGENT_PROGRESS, EventBus, EventEnvelope
 from .channel_wecom import TOPIC_IM_MESSAGE
 from .contract import GatewayEnvelope, GatewayPlugin
 from .jobrunner import (
@@ -50,13 +50,25 @@ class AgentTask:
     orchestrate: bool = False
     subtasks: list[str] = field(default_factory=list)
     steer_mode: bool = False
+    user: str = ""
+    chattype: str = "single"
+    msgid: str = ""
+    attachments: list[dict[str, Any]] = field(default_factory=list)
 
 
-async def _default_runner(text: str, cfg: Any, *, scope: str) -> str:
-    """默认执行器：复用 vxbot 既有 Agent 会话入口。"""
+async def _default_runner(
+    text: str,
+    cfg: Any,
+    *,
+    scope: str,
+    im: Any = None,
+    on_progress: Any = None,
+    attachments: list[Any] | None = None,
+) -> str:
+    """默认执行器：复用 vxbot 既有 Agent 会话入口（带会话通道与进度回调）。"""
     from ..agent.core import run_agent
 
-    return await run_agent(text, cfg, scope=scope)
+    return await run_agent(text, cfg, on_progress, attachments, im=im, scope=scope)
 
 
 async def _default_planner(text: str, runner: Runner, cfg: Any, scope: str) -> list[str]:
@@ -106,9 +118,13 @@ class AgentRunner(GatewayPlugin):
         notify: bool = True,
         runtime_token: str = "",
         delegate_timeout: float = 30.0,
+        im_factory: Callable[[Any], Any] | None = None,
     ) -> None:
         super().__init__(bus)
         self.kernel = kernel
+        # im_factory(InboundMessage) → 会话出站通道（ask_user_question / send_user_file 用）；
+        # 由 bootstrap 注入（生产为 WeComBridge.channel_for），未注入时 → 无通道降级
+        self.im_factory = im_factory
         self.runner: Runner = runner or _default_runner
         self.planner: Planner | None = planner
         self.session_ops = session_ops
@@ -128,6 +144,10 @@ class AgentRunner(GatewayPlugin):
 
     def bind_config(self, cfg: Any) -> None:
         self.cfg = cfg
+
+    def bind_im_factory(self, im_factory: Any) -> None:
+        """注入会话出站通道工厂（bootstrap 负责接线，config 里没法放 callable）。"""
+        self.im_factory = im_factory
 
     # -- 契约入口 -----------------------------------------------------------
     async def handle(self, envelope: EventEnvelope) -> list[GatewayEnvelope]:  # noqa: A003
@@ -180,6 +200,7 @@ class AgentRunner(GatewayPlugin):
             scope = str(envelope.scope or target)
             if not text:
                 return None
+            attachments = payload.get("attachments") if isinstance(payload.get("attachments"), list) else []
             return AgentTask(
                 source=TOPIC_IM_MESSAGE,
                 text=text,
@@ -188,6 +209,10 @@ class AgentRunner(GatewayPlugin):
                 trace_id=trace,
                 job_id=str(payload.get("job_id") or ""),
                 auth=auth,
+                user=str(payload.get("user") or ""),
+                chattype=str(payload.get("chattype") or "single"),
+                msgid=str(payload.get("msgid") or ""),
+                attachments=[item for item in attachments if isinstance(item, dict)],
             )
 
         if envelope.topic == TOPIC_SCHEDULE_FIRED:
@@ -266,7 +291,7 @@ class AgentRunner(GatewayPlugin):
             return [self._audit("task_text_missing", {"topic": task.source, "scope": task.scope})]
         auth = self._effective_auth(task)
         try:
-            result = await self.runner(text, self.cfg, scope=task.scope)
+            result = await self.runner(text, self.cfg, scope=task.scope, **self._im_kwargs(task))
         except Exception as exc:  # noqa: BLE001 - handler 异常不得拖垮总线
             logger.warning("gateway agent 执行异常：%s", exc)
             return [
@@ -310,6 +335,49 @@ class AgentRunner(GatewayPlugin):
         if (self.notify if notify is None else notify) and task.target:
             out.append(self._notify(task, str(result), auth))
         return out
+
+    def _im_kwargs(self, task: AgentTask) -> dict[str, Any]:
+        """im.message 来源且已注入通道工厂时，补「会话交互通道 + 进度回调」。
+
+        没有这一步，网关接管的会话里 ask_user_question / send_user_file 会退化成
+        「当前会话不支持与用户交互（没有 IM 通道）」，进度气泡也全哑。
+        """
+        if self.im_factory is None or task.source != TOPIC_IM_MESSAGE or not task.target:
+            return {}
+        from ..im.base import InboundMessage, MediaRef
+
+        try:
+            attachments = [MediaRef(**item) for item in task.attachments]
+        except Exception:  # noqa: BLE001 - 附件字段不合规时不带附件，别把任务打挂
+            attachments = []
+        msg = InboundMessage(
+            chat=task.target,
+            user=task.user,
+            text=task.text,
+            task=task.text,
+            msgid=task.msgid or task.trace_id,
+            chattype=task.chattype or "single",
+            attachments=attachments,
+        )
+        try:
+            im = self.im_factory(msg)
+        except Exception as exc:  # noqa: BLE001 - 通道构造失败时降级为无通道
+            logger.warning("gateway 会话通道构造失败：%s", exc)
+            im = None
+        return {"im": im, "on_progress": self._progress_cb(task), "attachments": attachments}
+
+    def _progress_cb(self, task: AgentTask):
+        """进度回调：走遗留同款 agent.progress 事件，企微气泡照常刷新。"""
+        if not task.msgid:
+            return None
+        loop = asyncio.get_running_loop()
+
+        def on_progress(event: dict[str, Any]) -> None:
+            from ..agent.runner import AgentEvent
+
+            loop.call_soon_threadsafe(self.bus.emit, TOPIC_AGENT_PROGRESS, AgentEvent(msgid=task.msgid, event=event))
+
+        return on_progress
 
     def _effective_auth(self, task: AgentTask) -> dict[str, Any]:
         if task.auth:

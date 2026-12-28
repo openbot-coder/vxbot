@@ -96,7 +96,7 @@ class GatewayKernel:
         self.enforce_token = enforce_token  # True 时 dispatch/authorize 对信封强校验
         self.plugins: dict[str, PluginRecord] = {}
         self.tools: dict[str, str] = {}  # 工具名 -> owner（内建/插件；工具级冲突检测）
-        self._listener_refs: dict[str, Any] = {}  # name -> listener（stop 时按此 off）
+        self._listener_refs: dict[tuple[str, str], Any] = {}  # (name, topic) -> listener（stop 时按此 off）
 
     # -- 加载与校验 --------------------------------------------------------
     def load_from_config(self, plugins_cfg: list[dict[str, Any]] | None) -> list[GatewayPlugin]:
@@ -174,7 +174,7 @@ class GatewayKernel:
             plugin = record.plugin
             try:
                 for topic in plugin.listen:
-                    self.bus.on(topic, self._make_listener(plugin))
+                    self.bus.on(topic, self._make_listener(plugin, topic))
                 await plugin.start()
                 record.health = "started"
                 await self.bus.publish(
@@ -207,17 +207,20 @@ class GatewayKernel:
         for record in sorted(self.plugins.values(), key=lambda r: (-r.plugin.effective_priority(), r.plugin.name)):
             plugin = record.plugin
             for topic in plugin.listen:
-                self.bus.off(topic, self._listener_ref(plugin))
+                self.bus.off(topic, self._listener_ref(plugin, topic))
             try:
                 await plugin.stop()
             except Exception as exc:  # noqa: BLE001 - 停止失败不影响其它插件收尾
                 logger.error(f"gateway 插件停止失败（{plugin.name}）：{type(exc).__name__}: {exc}")
 
     # -- 订阅与出口白名单 ---------------------------------------------------
-    def _make_listener(self, plugin: GatewayPlugin):
+    def _make_listener(self, plugin: GatewayPlugin, topic: str = ""):
         """为插件生成 listen topic 的监听器：入站 -> handle -> 白名单出口。"""
 
-        async def _listener(envelope: EventEnvelope) -> None:
+        async def _listener(event: Any) -> None:
+            # 入站兼容：总线有 publish(envelope) 与 emit(topic, payload) 两种形态，
+            # 遗留渠道（企微/邮件/Telegram/Webhook）走后者，统一适配成网关信封再进 handle。
+            envelope = self._coerce_envelope(topic, event)
             # 发送/处理前 fail-closed：无 token / 越权直接拒，绝不让渠道真正发出
             if self.enforce_token and envelope.topic in ENFORCED_TOPICS:
                 payload = envelope.payload if isinstance(envelope.payload, dict) else {}
@@ -254,11 +257,30 @@ class GatewayKernel:
             await self.dispatch(plugin, out or [])
 
         _listener.__name__ = f"gateway_listener_{plugin.name}"
-        self._listener_refs[plugin.name] = _listener
+        self._listener_refs[(plugin.name, topic)] = _listener
         return _listener
 
-    def _listener_ref(self, plugin: GatewayPlugin):
-        return self._listener_refs.get(plugin.name)
+    def _listener_ref(self, plugin: GatewayPlugin, topic: str = ""):
+        return self._listener_refs.get((plugin.name, topic))
+
+    def _coerce_envelope(self, topic: str, event: Any) -> GatewayEnvelope:
+        """把总线上的任意入参统一成 GatewayEnvelope（payload 形态兜底）。"""
+        if isinstance(event, GatewayEnvelope):
+            return event
+        if isinstance(event, EventEnvelope):
+            return GatewayEnvelope(
+                topic=event.topic or topic,
+                payload=event.payload,
+                source=event.source,
+                target=event.target,
+                reply_to=event.reply_to,
+                correlation_id=event.correlation_id,
+                scope=event.scope,
+                event_kind=event.topic or topic,
+                auth=dict(getattr(event, "auth", None) or {}),
+                meta=dict(getattr(event, "meta", None) or {}),
+            )
+        return GatewayEnvelope(topic=topic, payload=event, source="bus", event_kind=topic)
 
     async def dispatch(self, plugin: GatewayPlugin, outbox: list[GatewayEnvelope]) -> None:
         """出口白名单 + token 强校验（决策 5/10）：拒绝落审计事件，其余发布。"""
