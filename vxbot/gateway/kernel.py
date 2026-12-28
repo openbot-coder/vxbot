@@ -23,6 +23,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from vxbot.bus.backends.nats import attach_nats_bridge
+
 from ..bus import EventBus, EventEnvelope
 from .contract import (
     TOPIC_GATEWAY_AUDIT,
@@ -89,6 +91,7 @@ class GatewayKernel:
         enforce_token: bool = False,
     ) -> None:
         self.bus = bus
+        attach_nats_bridge(bus)
         self.tokens: dict[str, TokenSpec] = dict(tokens or {})
         self.enforce_token = enforce_token  # True 时 dispatch/authorize 对信封强校验
         self.plugins: dict[str, PluginRecord] = {}
@@ -197,6 +200,7 @@ class GatewayKernel:
                         event_kind="gateway.plugin",
                     )
                 )
+        await self.bus.drain()  # NATS backend 建立订阅以接收远端插件帧
 
     async def stop(self) -> None:
         """逆序停止全部插件并解除订阅。"""
@@ -214,6 +218,32 @@ class GatewayKernel:
         """为插件生成 listen topic 的监听器：入站 -> handle -> 白名单出口。"""
 
         async def _listener(envelope: EventEnvelope) -> None:
+            # 发送/处理前 fail-closed：无 token / 越权直接拒，绝不让渠道真正发出
+            if self.enforce_token and envelope.topic in ENFORCED_TOPICS:
+                payload = envelope.payload if isinstance(envelope.payload, dict) else {}
+                target = str(payload.get("target") or payload.get("chatid") or "")
+                try:
+                    self.authorize(envelope, target=target, op=envelope.topic)
+                except PermissionError as exc:
+                    logger.warning(
+                        f"gateway 入站鉴权已拒绝：plugin={plugin.name} topic={envelope.topic!r} reason={exc}"
+                    )
+                    await self.bus.publish(
+                        GatewayEnvelope(
+                            topic=TOPIC_GATEWAY_AUDIT,
+                            payload={
+                                "kind": "auth_denied",
+                                "plugin": plugin.name,
+                                "role": plugin.role,
+                                "topic": envelope.topic,
+                                "reason": str(exc),
+                                "trace_id": envelope.trace_id,
+                            },
+                            source="gateway",
+                            event_kind="gateway.audit",
+                        )
+                    )
+                    return
             try:
                 out = plugin.handle(envelope)
                 if hasattr(out, "__await__"):
