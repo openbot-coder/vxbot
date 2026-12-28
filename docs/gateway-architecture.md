@@ -133,6 +133,8 @@ flowchart TB
 ```
 
 - `runtime.plugin_names` 暴露内核已加载插件名，供旧加载器跳过重复挂载。
+- **遗留 `TaskRunnerPlugin` 让位互锁**（`cli._gateway_im_ready`）：网关要接管 `im.message` 必须同时满足三要素——`gateway.agent_runner` 已加载、存在入站渠道插件（`allowed_publish` 含 `im.message`，即 `gateway.wecom` 或 `gateway.<channel>`）、`enforce_token` 开启时 runtime token 与 token 登记表都非空。齐备则不再挂载遗留 `TaskRunnerPlugin`（否则同一条消息会被两条链路各跑一次 agent → 重复回复）；缺任一要素则保留遗留链路并打 warning（避免入站/出站被 fail-closed 拒发导致消息静默丢失）。
+- 遗留 `SchedulerPlugin` **始终保留**：其定时任务来源（`events.db` 的 `schedules` 表 + 工具层 `get_current_scheduler`）与网关登记制任务互不重叠。
 - 网关插件配在 `config.gateway.plugins`；`config.plugins` 仍是存量总线插件配置段，两者互不影响。
 
 ## 6. 心跳、定时任务与 JobRunner（`heartbeat.py` / `tasks.py` / `jobrunner.py`）
