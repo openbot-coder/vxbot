@@ -36,8 +36,17 @@ from .contract import (
 from .jobrunner import TOPIC_OUTBOUND_NOTIFY
 from .tokens import hash_token
 
-# 出口/入站映射信封强校验 token（决策 10，fail-closed）
-ENFORCED_TOPICS = frozenset({TOPIC_OUTBOUND_NOTIFY, "im.message"})
+# 入站/能力调用/出站投递三处强校验 token（决策 10，fail-closed）
+ENFORCED_TOPICS = frozenset(
+    {
+        TOPIC_OUTBOUND_NOTIFY,
+        "im.message",
+        "agent.request",
+        "session.steer",
+        "session.queue",
+        "session.compact",
+    }
+)
 
 logger = logging.getLogger(__name__)
 

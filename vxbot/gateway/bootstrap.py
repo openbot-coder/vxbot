@@ -87,6 +87,20 @@ def build_gateway_runtime(
         enforce_token=bool(options.get("enforce_token", True)),
     )
     kernel.load_from_config(list(options.get("plugins") or []))
+    # P1 装配：向插件注入内核与会话状态（插件未配置时零影响）
+    plugin_map = {name: rec.plugin for name, rec in kernel.plugins.items()}
+    for plugin in plugin_map.values():
+        if hasattr(plugin, "bind_kernel"):
+            plugin.bind_kernel(kernel)
+    agent = plugin_map.get("gateway.agent_runner")
+    sessions = plugin_map.get("gateway.session_ops")
+    if agent is not None:
+        if hasattr(agent, "bind_config"):
+            agent.bind_config(cfg)
+        if not getattr(agent, "runtime_token", ""):
+            agent.runtime_token = runtime_token
+        if sessions is not None and hasattr(agent, "bind_session_ops"):
+            agent.bind_session_ops(sessions)
     token = runtime_token if runtime_token is not None else os.environ.get(ENV_GATEWAY_TOKEN, "")
     targets = tuple(str(t) for t in (options.get("allowed_targets") or ()))
     if options.get("wecom_channel"):
