@@ -532,8 +532,9 @@ def test_bootstrap_p1_binding():
 async def test_default_runner_and_planner_json_error(monkeypatch):
     calls: list[tuple[str, str, str]] = []
 
-    async def fake_run_agent(text, cfg, *, scope):
+    async def fake_run_agent(text, cfg, on_progress=None, attachments=None, *, im=None, scope=None):
         calls.append((text, type(cfg).__name__, scope))
+        assert (on_progress, attachments, im) == (None, None, None)
         return "default-runner-ok"
 
     monkeypatch.setattr("vxbot.agent.core.run_agent", fake_run_agent)
