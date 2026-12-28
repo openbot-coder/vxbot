@@ -135,6 +135,9 @@ class AgentRunner(GatewayPlugin):
         self._delegations: dict[str, list[dict[str, Any]]] = {}
         self._orch_waits: dict[str, asyncio.Future] = {}
         self._orch_expected: dict[str, int] = {}
+        # 同一会话（scope）串行：并发跑同一 scope 会交错写会话历史、抢同一个进度气泡。
+        # 键=scope，量级=会话数（有界于实际聊天数），常驻不回收以免出现排队竞争。
+        self._scope_locks: dict[str, asyncio.Lock] = {}
 
     def bind_kernel(self, kernel: Any) -> None:
         self.kernel = kernel
@@ -165,6 +168,15 @@ class AgentRunner(GatewayPlugin):
         if denied is not None:
             return [denied]
 
+        # 企微会话来源：同一 scope 内串行（与遗留 TaskRunner 的按 chat 串行同口径）
+        if task.source == TOPIC_IM_MESSAGE:
+            lock = self._scope_locks.setdefault(task.scope or task.target, asyncio.Lock())
+            async with lock:
+                return await self._dispatch_task(task)
+        return await self._dispatch_task(task)
+
+    async def _dispatch_task(self, task: AgentTask) -> list[GatewayEnvelope]:
+        """按任务形态分派：外部委托 / LLM 编排 / 单任务执行。"""
         if task.delegated:
             return await self._run_delegated(task)
         if task.orchestrate:

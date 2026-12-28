@@ -243,3 +243,34 @@ def test_bootstrap_injects_im_factory_and_scope_prefix(tmp_path):
     agent = runtime.kernel.plugins["gateway.agent_runner"].plugin
     assert agent.im_factory == "FACTORY"
     assert runtime.kernel.plugins["gateway.wecom"].plugin.scope_prefix == "bot-A"
+
+
+@asyncio_case
+async def test_same_scope_messages_run_serially_but_other_scopes_parallel():
+    """同一会话串行（避免交错写会话历史/抢气泡），不同会话仍并行。"""
+    bus = EventBus()
+    timeline: list[tuple[str, str]] = []
+
+    async def runner(text, cfg, *, scope, im=None, on_progress=None, attachments=None):
+        timeline.append(("start", text))
+        await asyncio.sleep(0.08)
+        timeline.append(("end", text))
+        return f"done:{text}"
+
+    kernel, _ = _wire(bus, runner=runner)
+    await kernel.start()
+    await asyncio.sleep(0)
+
+    bus.emit(TOPIC_IM_MESSAGE, _inbound("第一条", msgid="m1"))
+    bus.emit(TOPIC_IM_MESSAGE, _inbound("第二条", msgid="m2"))
+    await asyncio.sleep(0.02)
+    bus.emit(TOPIC_IM_MESSAGE, _inbound("别的会话", chat="grp-9", chatid="grp-9", chattype="group", msgid="m3"))
+    await asyncio.sleep(0.3)
+
+    # 同 scope：第一条 end 必须在第二条 start 之前（串行）
+    assert timeline.index(("end", "第一条")) < timeline.index(("start", "第二条"))
+    # 不同 scope 并行：别的会话在第一条还没跑完时就已启动
+    assert timeline.index(("start", "别的会话")) < timeline.index(("end", "第一条"))
+    # 三条都跑完
+    assert ("end", "第二条") in timeline and ("end", "别的会话") in timeline
+    await kernel.stop()
