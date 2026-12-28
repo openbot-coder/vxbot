@@ -225,7 +225,9 @@ class GatewayKernel:
                 try:
                     self.authorize(envelope, target=target, op=envelope.topic)
                 except PermissionError as exc:
-                    logger.warning(f"gateway 入站鉴权已拒绝：plugin={plugin.name} topic={envelope.topic!r} reason={exc}")
+                    logger.warning(
+                        f"gateway 入站鉴权已拒绝：plugin={plugin.name} topic={envelope.topic!r} reason={exc}"
+                    )
                     await self.bus.publish(
                         GatewayEnvelope(
                             topic=TOPIC_GATEWAY_AUDIT,

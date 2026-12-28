@@ -35,6 +35,11 @@ bot-cli = "vxbot.bot_cli:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+# P3 可选依赖 acp 用 git direct reference（内部包 acpclient 未上 PyPI），
+# hatchling 默认拒绝该写法，需显式允许
+[tool.hatch.metadata]
+allow-direct-references = true
+
 # CI 虚拟环境不能进 sdist：里面有跨目录的符号链接，构建归档时会被拒绝
 [tool.hatch.build]
 exclude = [".ci-venv", ".venv", "dist", "*.log"]

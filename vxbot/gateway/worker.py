@@ -39,17 +39,14 @@ class GatewayWorker:
             (
                 p
                 for p in entries
-                if p.get("name") == plugin_name
-                or str(p.get("spec", "")).rsplit(":", 1)[-1] == plugin_name
+                if p.get("name") == plugin_name or str(p.get("spec", "")).rsplit(":", 1)[-1] == plugin_name
             ),
             None,
         )
         if entry is None:
             raise ValueError(f"独立 worker 未找到插件配置：{plugin_name}")
         self.plugin_name = str(entry.get("name") or plugin_name)
-        self.backend = backend or NATSBackend(
-            str(gw.get("nats_url", "nats://127.0.0.1:4222")), client=client
-        )
+        self.backend = backend or NATSBackend(str(gw.get("nats_url", "nats://127.0.0.1:4222")), client=client)
         self.bus = MessageBus(self.backend)
         registry = TokenRegistry(
             Path(str(config.get("state_dir", "."))) / str(gw.get("token_file", "gateway_tokens.json"))

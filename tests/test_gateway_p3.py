@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import sys
 import types
@@ -89,6 +90,7 @@ class FakeConn:
 # 验收 1：新渠道纯增行配置启用
 # ---------------------------------------------------------------------------
 
+
 def _gateway_cfg(tmp_path: Path, plugins: list[dict]) -> Config:
     return Config(
         model="test-model",
@@ -157,13 +159,21 @@ def test_channel_base_errors_and_notify() -> None:
 
     async def run() -> list[GatewayEnvelope]:
         out: list[GatewayEnvelope] = []
-        out += await ch.handle(GatewayEnvelope(topic="channel.webhook.inbound", payload={"text": "hi"}, correlation_id="c9"))
-        out += await ch.handle(GatewayEnvelope(topic="channel.webhook.inbound", payload={"trace_id": "t9", "text": "hi"}, meta={"gateway": "webhook"}))
+        out += await ch.handle(
+            GatewayEnvelope(topic="channel.webhook.inbound", payload={"text": "hi"}, correlation_id="c9")
+        )
+        out += await ch.handle(
+            GatewayEnvelope(
+                topic="channel.webhook.inbound", payload={"trace_id": "t9", "text": "hi"}, meta={"gateway": "webhook"}
+            )
+        )
         out += await ch.handle(GatewayEnvelope(topic="other", payload={}))
         out += await ch.handle(GatewayEnvelope(topic=TOPIC_OUTBOUND_NOTIFY, payload="bad"))
         out += await ch.handle(GatewayEnvelope(topic=TOPIC_OUTBOUND_NOTIFY, payload={"target": "webhook:ok"}))
         out += await ch.handle(GatewayEnvelope(topic=TOPIC_OUTBOUND_NOTIFY, payload={"text": "x"}))
-        out += await ch.handle(GatewayEnvelope(topic=TOPIC_OUTBOUND_NOTIFY, payload={"text": "x", "target": "webhook:other"}))
+        out += await ch.handle(
+            GatewayEnvelope(topic=TOPIC_OUTBOUND_NOTIFY, payload={"text": "x", "target": "webhook:other"})
+        )
         return out
 
     out = asyncio.run(run())
@@ -179,7 +189,9 @@ def test_channel_base_errors_and_notify() -> None:
     with pytest.raises(RuntimeError, match="未配置 sender"):
         asyncio.run(Bare(bus).send("x", "bare:1"))
     sent: list[tuple[str, str]] = []
-    ch3 = WebhookChannel(bus, endpoint="https://direct.local/hook", sender=lambda text, target: sent.append((text, target)) or "ok")
+    ch3 = WebhookChannel(
+        bus, endpoint="https://direct.local/hook", sender=lambda text, target: sent.append((text, target)) or "ok"
+    )
     assert asyncio.run(ch3.send("hello", "webhook:ok")) == "ok"
     assert sent == [("hello", "webhook:ok")]
 
@@ -188,22 +200,30 @@ def test_channel_base_errors_and_notify() -> None:
 
     ch4 = WebhookChannel(bus, sender=asender)
     assert asyncio.run(ch4.send("hello", "webhook:ok")) == "async ok"
-    ok = asyncio.run(ch4.handle(GatewayEnvelope(topic=TOPIC_OUTBOUND_NOTIFY, payload={"text": "hi", "target": "webhook:ok"})))
+    ok = asyncio.run(
+        ch4.handle(GatewayEnvelope(topic=TOPIC_OUTBOUND_NOTIFY, payload={"text": "hi", "target": "webhook:ok"}))
+    )
     assert ok[0].payload["ok"] is True
-    neg = asyncio.run(ch4.handle(GatewayEnvelope(topic=TOPIC_OUTBOUND_NOTIFY, payload={"text": "失败", "target": "webhook:ok"})))
+    neg = asyncio.run(
+        ch4.handle(GatewayEnvelope(topic=TOPIC_OUTBOUND_NOTIFY, payload={"text": "失败", "target": "webhook:ok"}))
+    )
     assert neg[0].payload["ok"] is False
 
     async def boom(text: str, target: str) -> None:
         raise ConnectionError("net down")
 
     ch5 = WebhookChannel(bus, sender=boom)
-    err = asyncio.run(ch5.handle(GatewayEnvelope(topic=TOPIC_OUTBOUND_NOTIFY, payload={"text": "hi", "target": "webhook:ok"})))
+    err = asyncio.run(
+        ch5.handle(GatewayEnvelope(topic=TOPIC_OUTBOUND_NOTIFY, payload={"text": "hi", "target": "webhook:ok"}))
+    )
     assert err[0].payload["ok"] is False and "ConnectionError" in err[0].payload["detail"]
 
 
 def test_webhook_channel(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, dict]] = []
-    ch = WebhookChannel(MessageBus(), endpoint="https://hook.local/in", http_post=lambda u, b: calls.append((u, b)) or "200")
+    ch = WebhookChannel(
+        MessageBus(), endpoint="https://hook.local/in", http_post=lambda u, b: calls.append((u, b)) or "200"
+    )
     assert asyncio.run(ch.send("hi", "webhook:ok")) == "200"
     assert calls == [("https://hook.local/in", {"text": "hi", "target": "webhook:ok"})]
 
@@ -217,7 +237,9 @@ def test_webhook_channel(monkeypatch: pytest.MonkeyPatch) -> None:
     resp = MagicMock()
     resp.__enter__.return_value.read.return_value = b'{"ok":true}'
     seen: list = []
-    monkeypatch.setattr("vxbot.gateway.channel_webhook.urllib.request.urlopen", lambda req, timeout=5: seen.append(req) or resp)
+    monkeypatch.setattr(
+        "vxbot.gateway.channel_webhook.urllib.request.urlopen", lambda req, timeout=5: seen.append(req) or resp
+    )
     assert wh_http_post("https://hook.local/x", {"text": "hi"}) == '{"ok":true}'
     assert seen[0].get_method() == "POST"
     ch3 = WebhookChannel(MessageBus())
@@ -356,6 +378,7 @@ def test_telegram_channel(monkeypatch: pytest.MonkeyPatch) -> None:
 # 验收 2：NATS 完整信封透传 + 任一插件可拆独立进程
 # ---------------------------------------------------------------------------
 
+
 def test_nats_envelope_roundtrip() -> None:
     gw = GatewayEnvelope(
         topic=TOPIC_OUTBOUND_NOTIFY,
@@ -404,6 +427,7 @@ def test_nats_backend_subscribe_publish_drain(monkeypatch: pytest.MonkeyPatch) -
 
     # 无 client 时 drain 是 no-op
     asyncio.run(NATSBackend("gw.test").drain())
+
     # 无 drain 方法的 client
     class NoDrain:
         async def subscribe(self, subject, cb):
@@ -530,7 +554,9 @@ def test_plugin_split_into_independent_process(tmp_path: Path) -> None:
     }
     cfg_path.write_text(json.dumps(cfg_json), encoding="utf-8")
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr("vxbot.gateway.worker.GatewayWorker", lambda c, n: types.SimpleNamespace(start=lambda: asyncio.sleep(0)))
+    monkeypatch.setattr(
+        "vxbot.gateway.worker.GatewayWorker", lambda c, n: types.SimpleNamespace(start=lambda: asyncio.sleep(0))
+    )
     assert worker_main(["--config", str(cfg_path), "--plugin", "gateway.webhook"]) == 0
     monkeypatch.undo()
 
@@ -538,6 +564,7 @@ def test_plugin_split_into_independent_process(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 验收 3：ACP client 委托（基于 acpclient，深度限制 1 层）
 # ---------------------------------------------------------------------------
+
 
 class FakeACPClient:
     def __init__(self, cmd, cwd, transport):
@@ -616,8 +643,20 @@ def test_acp_client_delegate_success_and_depth_limit() -> None:
     assert client2.calls == []
 
     # 自引用与链标记同样拒绝
-    assert asyncio.run(d2.handle(GatewayEnvelope(topic="agent.delegate", payload={"prompt": "x"}, source="gateway.acp_client")))[0].payload["kind"] == "acp_depth_denied"
-    assert asyncio.run(d2.handle(GatewayEnvelope(topic="agent.delegate", payload={"prompt": "x"}, meta={"acp_delegate_chain": True})))[0].payload["kind"] == "acp_depth_denied"
+    assert (
+        asyncio.run(
+            d2.handle(GatewayEnvelope(topic="agent.delegate", payload={"prompt": "x"}, source="gateway.acp_client"))
+        )[0].payload["kind"]
+        == "acp_depth_denied"
+    )
+    assert (
+        asyncio.run(
+            d2.handle(
+                GatewayEnvelope(topic="agent.delegate", payload={"prompt": "x"}, meta={"acp_delegate_chain": True})
+            )
+        )[0].payload["kind"]
+        == "acp_depth_denied"
+    )
     assert d2._depth_of(GatewayEnvelope(topic="t", payload={"delegate_depth": "bad"})) == MAX_DELEGATE_DEPTH
     assert d2._depth_of(GatewayEnvelope(topic="t", payload={"delegate_depth": 0})) == 0
 
@@ -642,12 +681,16 @@ def test_acp_client_errors_and_default_factory(monkeypatch: pytest.MonkeyPatch) 
             return {"stopReason": "end_turn"}
 
     d2 = AcpClientDelegate(bus, client_factory=lambda *a: StreamClient(*a))
-    assert asyncio.run(d2.handle(GatewayEnvelope(topic="agent.delegate", payload={"text": "hi"})))[0].payload["text"] == "chunkflat42"
+    assert (
+        asyncio.run(d2.handle(GatewayEnvelope(topic="agent.delegate", payload={"text": "hi"})))[0].payload["text"]
+        == "chunkflat42"
+    )
     assert _update_text("junk") == ""
     assert _update_text({"other": 1}) == ""
 
     # ACP 异常 → task.error + audit，且 close 被调用
     broken = FakeACPClient([], "", "")
+
     def fail_prompt(*args, **kwargs):
         raise RuntimeError("agent 崩溃 token=SECRET")
 
@@ -664,19 +707,27 @@ def test_acp_client_errors_and_default_factory(monkeypatch: pytest.MonkeyPatch) 
         close = None  # type: ignore[assignment]
 
     d4 = AcpClientDelegate(bus, client_factory=lambda *a: NoClose(*a))
-    assert asyncio.run(d4.handle(GatewayEnvelope(topic="agent.delegate", payload={"prompt": "hi"})))[0].topic == "task.completed"
+    assert (
+        asyncio.run(d4.handle(GatewayEnvelope(topic="agent.delegate", payload={"prompt": "hi"})))[0].topic
+        == "task.completed"
+    )
 
-    # 默认工厂：真实 acpclient 导入 + 缺失 fail-closed
+    # 默认工厂：acpclient 可导入时构造真实客户端（用 stub 模块，不依赖可选依赖是否安装）
+    stub_acpclient = types.ModuleType("acpclient")
+    stub_acpclient.ACPClient = FakeACPClient  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "acpclient", stub_acpclient)
     real = _default_client_factory(["echo"], ".", "ndjson")
     assert real.cmd == ["echo"]
+    # 缺失 acpclient 时 fail-closed
     with pytest.raises(RuntimeError, match="acpclient 未安装"):
         monkeypatch.setitem(sys.modules, "acpclient", None)
         _default_client_factory(["echo"], ".", "ndjson")
 
 
 @pytest.mark.skipif(
-    not Path("/tmp/acpclient/tests/fixtures/mock_acp_agent.py").exists(),
-    reason="acpclient mock agent fixture 不可用",
+    importlib.util.find_spec("acpclient") is None
+    or not Path("/tmp/acpclient/tests/fixtures/mock_acp_agent.py").exists(),
+    reason="acpclient 可选依赖或 mock agent fixture 不可用",
 )
 def test_acp_delegate_real_acp_agent_subprocess() -> None:
     """真实 acpclient + MockACPAgent 子进程端到端委托。"""
@@ -687,3 +738,25 @@ def test_acp_delegate_real_acp_agent_subprocess() -> None:
     assert out[0].payload["delegate_depth"] == 1
     assert out[0].payload["session_id"]
     assert out[1].payload["kind"] == "acp_delegate"
+
+
+def test_agent_runner_direct_handle_authorize_denied() -> None:
+    """kernel listener 的 P3 fail-closed 拦截在上游先行拒绝，agent_runner 自身
+    _authorize 的拒权分支需直接调 handle 覆盖（P1 遗留覆盖路径）。"""
+    from vxbot.gateway.agent_runner import AgentRunner
+    from vxbot.gateway.channel_wecom import TOPIC_IM_MESSAGE
+
+    bus = MessageBus()
+    kernel = GatewayKernel(bus, tokens={TOK: _tok_spec()}, enforce_token=True)
+    runner = AgentRunner(bus, kernel=kernel, runtime_token=TOK)
+
+    env = GatewayEnvelope(
+        topic=TOPIC_IM_MESSAGE,
+        payload={"text": "hi", "chatid": "chat-denied"},
+        meta={"gateway": "wecom"},
+        auth={"token": TOK},
+        correlation_id="t-direct-denied",
+    )
+    out = asyncio.run(runner.handle(env))
+    assert [e.topic for e in out] == ["gateway.audit"]
+    assert out[0].payload["kind"] == "auth_denied"

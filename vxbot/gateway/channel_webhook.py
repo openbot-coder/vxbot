@@ -47,9 +47,7 @@ class WebhookChannel(BaseChannel):
         url = self.endpoint or target.removeprefix(self.target_prefix)
         if not url.startswith(("http://", "https://")):
             raise ValueError(f"webhook 目标非 HTTP URL：{url}")
-        return await asyncio.to_thread(
-            self.http_post, url, {"text": text, "target": target}
-        )
+        return await asyncio.to_thread(self.http_post, url, {"text": text, "target": target})
 
     def receive(
         self,

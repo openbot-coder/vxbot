@@ -156,9 +156,7 @@ class AcpClientDelegate(GatewayPlugin):
         try:
             client = self.client_factory(self.cmd, self.cwd, self.transport)
             client.register_notification_handler(
-                lambda method, params: chunks.append(_update_text(params))
-                if method == "session/update"
-                else None
+                lambda method, params: chunks.append(_update_text(params)) if method == "session/update" else None
             )
             client.start()
             client.initialize()
@@ -199,9 +197,7 @@ class AcpClientDelegate(GatewayPlugin):
                         meta={"gateway": "acp_client", "delegate_depth": depth + 1},
                     )
                 )
-            outbox.append(
-                _audit("acp_delegate", trace_id=trace, detail=f"session={session_id}", ok=True, depth=depth)
-            )
+            outbox.append(_audit("acp_delegate", trace_id=trace, detail=f"session={session_id}", ok=True, depth=depth))
         except Exception as exc:  # noqa: BLE001 - 外部 agent 异常不拖垮总线
             err = f"{type(exc).__name__}: {exc}"
             logger.warning("ACP 委托失败：%s", err)

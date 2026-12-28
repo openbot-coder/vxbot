@@ -27,9 +27,7 @@ TOPIC_OUTBOUND_NOTIFY = "outbound.notify"
 
 Sender = Callable[[str, str], Awaitable[Any] | Any]
 _SECRET_KEY = re.compile(r"token|secret|password|authorization|api[_-]?key", re.I)
-_SECRET_VALUE = re.compile(
-    r"(\b(?:token|secret|password|authorization|api[_-]?key)\s*[=:]\s*)\S+", re.I
-)
+_SECRET_VALUE = re.compile(r"(\b(?:token|secret|password|authorization|api[_-]?key)\s*[=:]\s*)\S+", re.I)
 
 
 def sanitize(payload: Any) -> Any:
@@ -37,10 +35,7 @@ def sanitize(payload: Any) -> Any:
     if isinstance(payload, str):
         return _SECRET_VALUE.sub(r"\1***", payload)
     if isinstance(payload, dict):
-        return {
-            k: ("***" if _SECRET_KEY.search(str(k)) else sanitize(v))
-            for k, v in payload.items()
-        }
+        return {k: ("***" if _SECRET_KEY.search(str(k)) else sanitize(v)) for k, v in payload.items()}
     if isinstance(payload, list):
         return [sanitize(v) for v in payload]
     return payload
@@ -162,10 +157,7 @@ class BaseChannel(GatewayPlugin):
         if envelope.meta.get("gateway") == self.channel:
             return []  # 环回护栏
         payload = envelope.payload
-        corr = (
-            envelope.correlation_id
-            or (payload.get("trace_id", "") if isinstance(payload, dict) else "")
-        )
+        corr = envelope.correlation_id or (payload.get("trace_id", "") if isinstance(payload, dict) else "")
         return [
             self.inbound(
                 payload,
