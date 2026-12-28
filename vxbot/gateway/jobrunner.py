@@ -146,11 +146,17 @@ class GatewayJobRunner(GatewayPlugin):
     allowed_publish = (TOPIC_TASK_COMPLETED, TOPIC_TASK_ERROR, TOPIC_GATEWAY_AUDIT, TOPIC_OUTBOUND_NOTIFY)
 
     def __init__(
-        self, bus: Any, timeout_override: float | None = None, escalate_threshold: int = ESCALATE_THRESHOLD
+        self,
+        bus: Any,
+        timeout_override: float | None = None,
+        escalate_threshold: int = ESCALATE_THRESHOLD,
+        *,
+        token: str = "",
     ) -> None:
         super().__init__(bus)
         self.timeout_override = timeout_override
         self.escalate_threshold = escalate_threshold
+        self.token = token
         self._fail_streak: dict[str, int] = {}
 
     async def handle(self, envelope: GatewayEnvelope) -> list[GatewayEnvelope]:  # noqa: A003
@@ -211,6 +217,7 @@ class GatewayJobRunner(GatewayPlugin):
                     source=self.name,
                     correlation_id=trace,
                     event_kind="outbound",
+                    auth={"token": self.token},
                 )
             )
         if escalated:

@@ -56,14 +56,28 @@ class WeComChannel(GatewayPlugin):
     priority = 10
     allowed_publish = (TOPIC_IM_MESSAGE, TOPIC_GATEWAY_AUDIT)
 
-    def __init__(self, bus: Any, sender: Sender | None = None) -> None:
+    def __init__(
+        self,
+        bus: Any,
+        sender: Sender | None = None,
+        *,
+        token: str = "",
+        allowed_targets: tuple[str, ...] = (),
+    ) -> None:
         super().__init__(bus)
         self.sender = sender
+        self.token = token
+        self.allowed_targets = tuple(allowed_targets)
 
     # -- 入站映射 -----------------------------------------------------------
     def _map_inbound(self, envelope: GatewayEnvelope) -> GatewayEnvelope:
         """遗留信封 → GatewayEnvelope：payload 透传，meta 标记网关视角。"""
+        if envelope.meta.get("gateway") == "wecom":
+            return []  # type: ignore[return-value]  # 环回护栏：拒绝二次映射
         payload = envelope.payload if isinstance(envelope.payload, dict) else {"raw": envelope.payload}
+        auth = dict(envelope.auth)
+        if self.token and not auth.get("token"):
+            auth["token"] = self.token
         return GatewayEnvelope(
             topic=TOPIC_IM_MESSAGE,
             payload=payload,
@@ -72,7 +86,7 @@ class WeComChannel(GatewayPlugin):
             reply_to=envelope.reply_to,
             correlation_id=envelope.trace_id,  # trace 贯穿：复用 correlation_id
             event_kind="im.message",
-            auth=envelope.auth,
+            auth=auth,
             meta={**envelope.meta, "gateway": "wecom"},
         )
 
@@ -86,6 +100,8 @@ class WeComChannel(GatewayPlugin):
             return _audit(False, "outbound", "拒发：文本为空")
         if not target:
             return _audit(False, "outbound", "拒发：缺少目标（target/chatid）")
+        if self.allowed_targets and target not in self.allowed_targets:
+            return _audit(False, "outbound", f"拒发：目标 {target} 不在白名单")
         if self.sender is None:
             return _audit(False, "outbound", "拒发：渠道未配置 sender（fail-closed）")
         try:
@@ -99,7 +115,8 @@ class WeComChannel(GatewayPlugin):
     # -- 契约入口 -----------------------------------------------------------
     async def handle(self, envelope: GatewayEnvelope) -> list[GatewayEnvelope]:  # noqa: A003
         if envelope.topic == TOPIC_IM_MESSAGE:
-            return [self._map_inbound(envelope)]
+            mapped = self._map_inbound(envelope)
+            return mapped if isinstance(mapped, list) else [mapped]
         if envelope.topic == TOPIC_OUTBOUND_NOTIFY:
             return [await self._send_notify(envelope.payload)]
         return []

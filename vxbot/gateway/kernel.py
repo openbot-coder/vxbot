@@ -33,6 +33,11 @@ from .contract import (
     GatewayPlugin,
     TokenSpec,
 )
+from .jobrunner import TOPIC_OUTBOUND_NOTIFY
+from .tokens import hash_token
+
+# 出口/入站映射信封强校验 token（决策 10，fail-closed）
+ENFORCED_TOPICS = frozenset({TOPIC_OUTBOUND_NOTIFY, "im.message"})
 
 logger = logging.getLogger(__name__)
 
@@ -186,11 +191,21 @@ class GatewayKernel:
         return self._listener_refs.get(plugin.name)
 
     async def dispatch(self, plugin: GatewayPlugin, outbox: list[GatewayEnvelope]) -> None:
-        """出口白名单校验（决策 5）：越权拒绝并落审计事件，其余正常发布。"""
+        """出口白名单 + token 强校验（决策 5/10）：拒绝落审计事件，其余发布。"""
         for env in outbox:
-            if env.topic in plugin.allowed_publish:
+            denied = None
+            if env.topic not in plugin.allowed_publish:
+                denied = "出口白名单拒绝"
+            elif self.enforce_token and env.topic in ENFORCED_TOPICS:
+                target = str(env.payload.get("target") or env.payload.get("chatid") or "")
+                try:
+                    self.authorize(env, target=target, op=env.topic)
+                except PermissionError as exc:
+                    denied = str(exc)
+            if denied is None:
                 await self.bus.publish(env)
             else:
+                logger.warning(f"gateway 出口已拒绝：plugin={plugin.name} topic={env.topic!r} reason={denied}")
                 logger.warning(
                     f"gateway 越权 publish 已拒绝：plugin={plugin.name} topic={env.topic!r} "
                     f"allowed={list(plugin.allowed_publish)}"
@@ -199,10 +214,15 @@ class GatewayKernel:
                     GatewayEnvelope(
                         topic=TOPIC_GATEWAY_AUDIT,
                         payload={
-                            "kind": "publish_denied",
+                            "kind": "auth_denied"
+                            if self.enforce_token
+                            and env.topic in ENFORCED_TOPICS
+                            and env.topic in plugin.allowed_publish
+                            else "publish_denied",
                             "plugin": plugin.name,
                             "role": plugin.role,
                             "topic": env.topic,
+                            "reason": denied,
                             "allowed_publish": list(plugin.allowed_publish),
                             "trace_id": env.trace_id,
                         },
@@ -222,6 +242,9 @@ class GatewayKernel:
         if not token:
             raise PermissionError("缺少 token（fail-closed）")
         spec = self.tokens.get(token)
+        if spec is None:
+            digest = hash_token(token)
+            spec = next((c for c in self.tokens.values() if c.token == digest), None)
         if spec is None:
             raise PermissionError("未知 token（fail-closed）")
         reason = spec.validate(target=target, op=op)

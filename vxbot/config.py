@@ -109,6 +109,8 @@ class Config(BaseModel):
     plugins: list[dict[str, Any]] = Field(default_factory=list)
     event_backend: str = "inprocess"  # inprocess | nats（nats 需可选依赖）
     nats_url: str = "nats://127.0.0.1:4222"
+    # Gateway（issue #53）：默认关闭，零侵入；config.json 的 gateway 段透传至此
+    gateway: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("provider_name")
     @classmethod
@@ -489,4 +491,5 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         .strip()
         .lower(),
         nats_url=str(agent.get("nats_url") or os.environ.get("AGENT_NATS_URL") or "nats://127.0.0.1:4222").strip(),
+        gateway=as_dict(data.get("gateway")),
     )

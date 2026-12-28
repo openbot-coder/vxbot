@@ -101,6 +101,13 @@ def build_plugins(cfg, bus) -> None:
 
     bus.register(SchedulerPlugin(bus, workdir=workdir, store=event_store, on_prompt=_scheduled_prompt))
 
+    # Gateway P0（issue #53）：默认关闭；启用时复用 WeComPlugin.send_text 作为出口 sender
+    from .gateway.bootstrap import build_gateway_runtime
+
+    runtime = build_gateway_runtime(cfg, bus, sender=wecom.send_text if has_wecom else None)
+    if runtime is not None:
+        bus.gateway = runtime
+
     for spec_item in getattr(cfg, "plugins", None) or []:
         spec = str(spec_item.get("spec") or "").strip()
         if not spec or not spec_item.get("enabled", True):
@@ -117,8 +124,11 @@ async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
     """运行常驻服务：有企微则长连接，否则由其它插件驱动，任一渠道收到消息即处理。"""
     bus = MessageBus()
     build_plugins(cfg, bus)
+    runtime = getattr(bus, "gateway", None)
     wecom = bus._plugins.get("wecom")
     await bus.start_plugins()
+    if runtime is not None:
+        await runtime.start()
     try:
         if wecom is not None:
             await supervise("WeCom 长连接", wecom.bridge.run)
@@ -126,6 +136,8 @@ async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
             # 无企微：由其它渠道插件驱动，保持事件循环运行
             await asyncio.Event().wait()
     finally:
+        if runtime is not None:
+            await runtime.stop()
         await bus.stop_plugins()
         await bus.drain()
 
@@ -182,9 +194,35 @@ USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器�
   vxbot [--workspace DIR] [--config PATH] [--log-level LEVEL]   常驻服务（config.json 优先，否则环境变量）
   vxbot [--workspace DIR] --once "任务" [--log-level LEVEL]      一次性执行任务
   vxbot serve                           常驻服务的兼容别名（等价于不带子命令的 vxbot）
+  vxbot gateway status                    查看 gateway 内核/心跳/token 状态
+  vxbot gateway token add NAME [--targets A,B] [--ops A,B] [--ttl S]
+                                          签发 token（明文仅显示一次，文件仅存 SHA-256 摘要）
+  vxbot gateway token list|revoke NAME     列出元数据 / 吊销 token
   vxbot --help                              显示本帮助
 
 config.json 结构见 README；未提供 config.json 时从环境变量读取（OPENAI_API_KEY 等）。"""
+
+
+def _dispatch_gateway(argv: list[str]) -> int | None:
+    """提前拦截 `vxbot [全局选项] gateway ...`，避免顶层 argparse 吞掉子命令选项。"""
+    if "gateway" not in argv:
+        return None
+    idx = argv.index("gateway")
+    from .gateway.cli import cmd_gateway
+
+    prefix_parser = argparse.ArgumentParser(prog="vxbot", add_help=False)
+    prefix_parser.add_argument("--workspace", default=".")
+    prefix_parser.add_argument("--config", default=None)
+    prefix = prefix_parser.parse_known_args(argv[:idx])[0]
+    workspace = Path(prefix.workspace).expanduser().resolve()
+    config_path = Path(prefix.config).expanduser().resolve() if prefix.config else workspace / CONFIG_NAME
+    data = read_config_json(config_path)
+    cfg = config_from_config_json(data, workspace) if data else load_config()
+    setup_logging(
+        normalize_log_level(getattr(cfg, "log_level", "INFO")),
+        log_dir=Path(cfg.state_dir) / "logs",
+    )
+    return cmd_gateway(argv[idx + 1 :], cfg=cfg)
 
 
 def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令测试与 code review 承担
@@ -204,6 +242,9 @@ def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令�
         argv = argv[1:]  # serve 是常驻服务的兼容别名，0.3.0 起可省略
     once = "--once" in argv
     argv = [arg for arg in argv if arg != "--once"]
+    gateway_code = _dispatch_gateway(argv)
+    if gateway_code is not None:
+        raise SystemExit(gateway_code)
     parser = argparse.ArgumentParser(prog="vxbot", add_help=False)
     parser.add_argument("--workspace", default=".", help="workspace 目录（默认当前目录）")
     parser.add_argument("--config", default=None, help="配置文件路径（默认 <workspace>/config.json）")
