@@ -45,6 +45,9 @@ ENFORCED_TOPICS = frozenset(
         "session.steer",
         "session.queue",
         "session.compact",
+        "tool.search",
+        "tool.describe",
+        "tool.call",
     }
 )
 
@@ -89,6 +92,7 @@ class GatewayKernel:
         self.tokens: dict[str, TokenSpec] = dict(tokens or {})
         self.enforce_token = enforce_token  # True 时 dispatch/authorize 对信封强校验
         self.plugins: dict[str, PluginRecord] = {}
+        self.tools: dict[str, str] = {}  # 工具名 -> owner（内建/插件；工具级冲突检测）
         self._listener_refs: dict[str, Any] = {}  # name -> listener（stop 时按此 off）
 
     # -- 加载与校验 --------------------------------------------------------
@@ -131,6 +135,33 @@ class GatewayKernel:
     def register(self, plugin: GatewayPlugin) -> None:
         """登记插件记录（不订阅；订阅在 start 时按 listen 统一接管）。"""
         self.plugins[plugin.name] = PluginRecord(plugin=plugin)
+
+    # -- 工具命名空间（McpGateway P2：同名拒启） ----------------------------
+    def register_tool(self, name: str, owner: str) -> None:
+        """登记工具名；与不同 owner 已登记的工具重名即抛错拒启。"""
+        name = str(name or "").strip()
+        if not name:
+            raise GatewayConfigError("工具名不能为空")
+        existing = self.tools.get(name)
+        if existing is not None and existing != owner:
+            raise GatewayConfigError(f"工具名冲突，拒启：{name}（{existing} vs {owner}）")
+        self.tools[name] = owner
+
+    def register_tools(self, names: list[str] | tuple[str, ...] | set[str], owner: str) -> None:
+        """按 owner 批量登记工具名（同名不同 owner 整批拒绝，保持原子性）。"""
+        cleaned = [str(n or "").strip() for n in names]
+        if any(not n for n in cleaned):
+            raise GatewayConfigError("工具名不能为空")
+        conflicts = [n for n in cleaned if self.tools.get(n) not in (None, owner)]
+        if conflicts:
+            raise GatewayConfigError(f"工具名冲突，拒启：{', '.join(sorted(set(conflicts)))}（{owner}）")
+        for n in cleaned:
+            self.tools[n] = owner
+
+    def is_tool_conflict(self, name: str, owner: str) -> bool:
+        """判断工具名是否已被其他 owner 占用。"""
+        existing = self.tools.get(str(name or ""))
+        return existing is not None and existing != owner
 
     # -- 启动与停止 --------------------------------------------------------
     async def start(self) -> None:
@@ -267,4 +298,5 @@ class GatewayKernel:
             "plugins": {name: record.as_status() for name, record in self.plugins.items()},
             "token_count": len(self.tokens),
             "enforce_token": self.enforce_token,
+            "tools": dict(self.tools),
         }
