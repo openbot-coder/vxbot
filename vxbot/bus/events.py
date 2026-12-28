@@ -21,8 +21,15 @@ from typing import Any
 from ..util import redact_secrets
 from .core import EventEnvelope
 
-FACT_TOPICS = ("im.message", "agent.result")
-STATE_TOPICS = ("task.started", "task.completed", "task.error", "context.compacted", "scheduled_job.executed")
+FACT_TOPICS = ("im.message", "agent.result", "tool.result")
+STATE_TOPICS = (
+    "task.started",
+    "task.completed",
+    "task.error",
+    "context.compacted",
+    "scheduled_job.executed",
+    "gateway.audit",
+)
 
 
 class EventStore:
