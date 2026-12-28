@@ -83,10 +83,14 @@ class WeComChannel(GatewayPlugin):
             payload = payload.model_dump()  # 遗留企微桥发的是 InboundMessage（不是 dict）
         if not isinstance(payload, dict):
             payload = {"raw": payload}
-        # 遗留字段叫 chat，网关侧统一认 chatid；两者都给，下游只读 chatid/target
-        chat = str(payload.get("chatid") or payload.get("chat") or payload.get("target") or envelope.target or "")
-        if chat and payload.get("chatid") != chat:
-            payload = {**payload, "chatid": chat}
+        # 遗留字段叫 chat（会话标识：单聊 single:<user>），出站寻址要的是 chatid
+        # （单聊=userid，群聊=群 chatid），口径与企微桥 channel_for 一致。
+        chat = str(payload.get("chat") or payload.get("chatid") or payload.get("target") or envelope.target or "")
+        chattype = str(payload.get("chattype") or "single")
+        user = str(payload.get("user") or "")
+        chatid = str(payload.get("chatid") or "") or (user if chattype == "single" and user else chat)
+        if chatid and payload.get("chatid") != chatid:
+            payload = {**payload, "chatid": chatid}
         auth = dict(envelope.auth)
         if self.token and not auth.get("token"):
             auth["token"] = self.token
@@ -94,7 +98,7 @@ class WeComChannel(GatewayPlugin):
             topic=TOPIC_IM_MESSAGE,
             payload=payload,
             source=envelope.source,
-            target=chat,
+            target=chatid,
             reply_to=envelope.reply_to,
             correlation_id=envelope.trace_id,  # trace 贯穿：复用 correlation_id
             scope=f"{self.scope_prefix}:{chat}"

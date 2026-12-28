@@ -150,6 +150,26 @@ async def test_channel_maps_inbound_message_payload_to_chatid_and_scope():
     assert mapped[0].scope == "bot-A:vex1023"
     assert mapped[0].auth["token"] == "tok"
 
+    # 真实企微桥口径：单聊 chat=single:<user>，出站寻址要用 userid，scope 仍按 chat 拼
+    single = await ch.handle(
+        GatewayEnvelope(topic=TOPIC_IM_MESSAGE, payload=_inbound(chat="single:vex1023"), source="wecom")
+    )
+    assert single[0].payload["chatid"] == "vex1023"
+    assert single[0].target == "vex1023"
+    assert single[0].scope == "bot-A:single:vex1023"
+
+    # 群聊：chat 即群 chatid，寻址用群 chatid
+    group = await ch.handle(
+        GatewayEnvelope(
+            topic=TOPIC_IM_MESSAGE,
+            payload=_inbound(chat="grp-9", chattype="group", user="u1"),
+            source="wecom",
+        )
+    )
+    assert group[0].payload["chatid"] == "grp-9"
+    assert group[0].target == "grp-9"
+    assert group[0].scope == "bot-A:grp-9"
+
     # 非 dict / 非 pydantic 的载荷：降级进 raw，不炸
     raw = await ch.handle(GatewayEnvelope(topic=TOPIC_IM_MESSAGE, payload=object(), source="wecom"))
     assert "raw" in raw[0].payload
