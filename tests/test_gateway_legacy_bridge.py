@@ -13,7 +13,7 @@ import asyncio
 import functools
 from types import SimpleNamespace
 
-from vxbot.bus import TOPIC_AGENT_PROGRESS, EventBus, EventEnvelope
+from vxbot.bus import TOPIC_AGENT_PROGRESS, TOPIC_AGENT_RESULT, EventBus, EventEnvelope
 from vxbot.gateway import GatewayEnvelope, GatewayKernel
 from vxbot.gateway.agent_runner import AgentRunner, AgentTask
 from vxbot.gateway.bootstrap import build_gateway_runtime
@@ -72,7 +72,7 @@ async def test_legacy_emit_inbound_message_flows_through_gateway():
     """遗留企微桥的 emit(im.message, InboundMessage) 必须能走通网关全链路。"""
     bus = EventBus()
     kernel, calls = _wire(bus, im_factory=lambda msg: f"im:{msg.chat}:{msg.msgid}")
-    rec = _Recorder(bus, TOPIC_TASK_COMPLETED, TOPIC_OUTBOUND_NOTIFY, TOPIC_AGENT_PROGRESS)
+    rec = _Recorder(bus, TOPIC_TASK_COMPLETED, TOPIC_AGENT_RESULT, TOPIC_OUTBOUND_NOTIFY, TOPIC_AGENT_PROGRESS)
     await kernel.start()
     await asyncio.sleep(0)
 
@@ -84,13 +84,27 @@ async def test_legacy_emit_inbound_message_flows_through_gateway():
     assert calls[0]["text"] == "查一下天气"
     assert calls[0]["scope"] == "bot-A:vex1023"
     assert calls[0]["im"] == "im:vex1023:m1"  # 会话通道注入（问答/发文件可用）
-    # 结果落 task.completed 并经 outbound.notify 回到原会话
+    # 结果落 task.completed；会话内结果走遗留 agent.result 收口气泡，不再重复发一条 proactive
     assert rec.got[TOPIC_TASK_COMPLETED][0].payload["result"] == "结果文本"
-    notify = rec.got[TOPIC_OUTBOUND_NOTIFY][0]
-    assert notify.payload["text"] == "结果文本"
-    assert notify.payload["target"] == "vex1023"
+    result = rec.got[TOPIC_AGENT_RESULT][0]
+    assert (result.msgid, result.text) == ("m1", "结果文本")
+    assert rec.got[TOPIC_OUTBOUND_NOTIFY] == []
     # 进度气泡照常刷新（遗留桥听 agent.progress，靠 msgid 关联）
     assert rec.got[TOPIC_AGENT_PROGRESS][0].msgid == "m1"
+    await kernel.stop()
+
+
+@asyncio_case
+async def test_notify_egress_when_no_session_context():
+    """无会话上下文（无 msgid / 非 im.message 来源）时，出站仍走 outbound.notify 白名单出口。"""
+    bus = EventBus()
+    kernel, calls = _wire(bus, im_factory=lambda msg: "im")
+    await kernel.start()
+    await asyncio.sleep(0)
+
+    bus.emit(TOPIC_IM_MESSAGE, _inbound("无 msgid 的消息", msgid=""))
+    await asyncio.sleep(0.1)
+    assert len(calls) == 1
     await kernel.stop()
 
 

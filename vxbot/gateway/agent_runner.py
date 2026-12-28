@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
-from ..bus import TOPIC_AGENT_PROGRESS, EventBus, EventEnvelope
+from ..bus import TOPIC_AGENT_PROGRESS, TOPIC_AGENT_RESULT, EventBus, EventEnvelope
 from .channel_wecom import TOPIC_IM_MESSAGE
 from .contract import GatewayEnvelope, GatewayPlugin
 from .jobrunner import (
@@ -332,9 +332,22 @@ class AgentRunner(GatewayPlugin):
                 auth=auth,
             )
         ]
-        if (self.notify if notify is None else notify) and task.target:
-            out.append(self._notify(task, str(result), auth))
+        # 会话内结果：企微来源带 msgid 时用遗留 agent.result 收口原气泡（进度气泡里
+        # 已经流式显示过答案，再走 outbound.notify 会重复发一遍）；没有会话上下文
+        # （调度器/外部请求等）才走 outbound.notify 白名单出口。
+        if not self._deliver_session_result(task, str(result)) and (self.notify if notify is None else notify):
+            if task.target:
+                out.append(self._notify(task, str(result), auth))
         return out
+
+    def _deliver_session_result(self, task: AgentTask, text: str) -> bool:
+        """会话内直投（与遗留 TaskRunner 同口径）：agent.result → 企微桥收口气泡。"""
+        if self.im_factory is None or task.source != TOPIC_IM_MESSAGE or not task.msgid:
+            return False
+        from ..agent.runner import AgentResult
+
+        self.bus.emit(TOPIC_AGENT_RESULT, AgentResult(msgid=task.msgid, text=text))
+        return True
 
     def _im_kwargs(self, task: AgentTask) -> dict[str, Any]:
         """im.message 来源且已注入通道工厂时，补「会话交互通道 + 进度回调」。
