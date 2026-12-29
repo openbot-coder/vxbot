@@ -274,3 +274,56 @@ async def test_same_scope_messages_run_serially_but_other_scopes_parallel():
     # 三条都跑完
     assert ("end", "第二条") in timeline and ("end", "别的会话") in timeline
     await kernel.stop()
+
+
+@asyncio_case
+async def test_enforced_token_end_to_end_legacy_inbound_still_answered():
+    """生产口径（enforce_token=True + runtime token）下遗留企微入站必须被正常答复。
+
+    回归 UAT 2026-12-29 09:07 故障：内核入站鉴权把遗留桥 emit 的无 token im.message
+    一律 fail-closed 拒收，网关接管后每条用户消息都石沉大海（表现为「回答问题时卡住」）。
+    """
+    from vxbot.gateway import TokenSpec
+
+    bus = EventBus()
+    kernel = GatewayKernel(
+        bus,
+        tokens={
+            "rt": TokenSpec(
+                token="rt",
+                allowed_targets=("vex1023",),
+                allowed_ops=("im.message", "outbound.notify"),
+            )
+        },
+        enforce_token=True,
+    )
+    rec = _Recorder(bus, TOPIC_AGENT_RESULT, "gateway.audit")
+    sends: list[tuple[str, str]] = []
+
+    async def sender(text, target):
+        sends.append((text, target))
+        return True
+
+    kernel.register(WeComChannel(bus, sender=sender, token="rt", allowed_targets=("vex1023",), scope_prefix="bot-A"))
+    calls: list[tuple[str, str]] = []
+
+    async def fake_runner(text, cfg, *, scope, im=None, on_progress=None, attachments=None):
+        calls.append((text, scope))
+        return "结果文本"
+
+    agent = AgentRunner(bus, kernel=kernel, runner=fake_runner, cfg=None, notify=True)
+    agent.bind_kernel(kernel)
+    agent.bind_im_factory(lambda msg: f"im:{msg.chat}:{msg.msgid}")  # 生产：wecom.bridge.channel_for
+    kernel.register(agent)
+    await kernel.start()
+    await asyncio.sleep(0)
+
+    bus.emit(TOPIC_IM_MESSAGE, _inbound("在吗"))  # 遗留形态（无 token）
+    await asyncio.sleep(0.1)
+
+    # 入站没被拒收：任务真的跑了、气泡也收口了、没有 auth_denied 审计
+    assert calls == [("在吗", "bot-A:vex1023")]
+    assert rec.got[TOPIC_AGENT_RESULT][0].text == "结果文本"
+    assert not [a for a in rec.got["gateway.audit"] if a.payload.get("kind") == "auth_denied"]
+    assert sends == []  # 会话内结果走气泡收口，不再重复发 proactive
+    await kernel.stop()

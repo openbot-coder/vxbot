@@ -221,8 +221,13 @@ class GatewayKernel:
             # 入站兼容：总线有 publish(envelope) 与 emit(topic, payload) 两种形态，
             # 遗留渠道（企微/邮件/Telegram/Webhook）走后者，统一适配成网关信封再进 handle。
             envelope = self._coerce_envelope(topic, event)
-            # 发送/处理前 fail-closed：无 token / 越权直接拒，绝不让渠道真正发出
-            if self.enforce_token and envelope.topic in ENFORCED_TOPICS:
+            # 入站鉴权只对「网关信封」生效（真·网关 provenance）。
+            # 遗留总线事件（bus.emit(topic, payload)，如企微桥发的 im.message）是进程内可信来源：
+            # 外部信任边界在渠道认证处（企微长连接鉴权），映射渠道（WeComChannel 等）会把
+            # runtime token 盖进信封，随后在 dispatch() 出口与下游插件 authorize() 处强校验。
+            # 若在此就对遗留入站做 token 校验，无 token 的遗留入站会被一律拒 ⇒
+            # 网关接管 im.message 后每条用户消息都被 fail-closed 丢掉（UAT 实测故障）。
+            if self.enforce_token and envelope.topic in ENFORCED_TOPICS and isinstance(event, GatewayEnvelope):
                 payload = envelope.payload if isinstance(envelope.payload, dict) else {}
                 target = str(payload.get("target") or payload.get("chatid") or "")
                 try:
