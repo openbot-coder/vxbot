@@ -2,6 +2,13 @@
 
 > 对应需求：issue #53（Gateway v1.1）。代码基线：`develop`（P0–P3 全部合入，UAT 已发布 `v0.8.0-rc2` / `24df5be`）。
 > 本文只描述**当前实现现状**，不含未落地规划。
+>
+> **issue #67 起：gateway 是唯一运行形态**。`build_gateway_runtime()` 恒定装配并返回运行时，
+> 内核插件固定为 `gateway.wecom` + `gateway.session_ops` + `gateway.agent_runner`（外加心跳与
+> token 登记），不再读取 `config.gateway` 段、不再有 `enabled=false` 关闭分支，也没有遗留
+> `WeComPlugin + TaskRunnerPlugin` 让位互锁。下文中凡涉及「config.gateway.plugins 动态装配渠道」
+> 「gateway.enabled 开关」「遗留插件互锁」的描述均属历史实现，仅第 4/6/9 节的内核契约、
+> 心跳/JobRunner 与 WeComChannel 出站仍为现状。
 
 ## 1. 定位与三条硬约束
 
@@ -9,7 +16,7 @@ Gateway 是 vxbot 之上的一层**插件化消息网关**：把来自企微、�
 
 | 约束 | 实现方式 |
 |---|---|
-| **默认关闭、零侵入** | `config.json` 未写 `gateway.enabled: true` 时 `build_gateway_runtime()` 直接返回 `None`；存量 `MessageBus + WeComPlugin + TaskRunnerPlugin` 路径一行不变 |
+| **唯一形态** | gateway 是唯一消息执行路径：`build_gateway_runtime()` 恒定装配 `gateway.wecom` + `gateway.session_ops` + `gateway.agent_runner`；配置里的 `gateway` / `plugins` / `tool_mode` 段一律忽略 |
 | **fail-closed** | 插件加载、契约校验、出站鉴权、工具重名任何一项不确定即拒绝启动/拒绝出站，并把拒绝原因写成 `gateway.audit` 事件 |
 | **凭据不落库** | token 明文只在签发时返回一次；磁盘仅存 SHA-256 摘要（文件 mode 600）；审计与状态视图不含明文/摘要 |
 
@@ -18,9 +25,8 @@ Gateway 是 vxbot 之上的一层**插件化消息网关**：把来自企微、�
 ```mermaid
 flowchart TB
   subgraph ACC["接入层"]
-    A1["WeComPlugin 企微长连接"]
+    A1["WeComBridge 企微长连接（im/wecom）"]
     A2["WeComChannel gateway.wecom"]
-    A3["BaseChannel 数据驱动: email / telegram / webhook"]
     A4["GatewayHeartbeat 周期发 gateway.tick"]
     A5["NATSBackend + GatewayWorker 独立进程插件"]
     A6["AcpClientDelegate gateway.acp_client"]
@@ -28,7 +34,7 @@ flowchart TB
 
   subgraph BUS["总线层 EventBus"]
     B1["EventEnvelope 统一信封"]
-    B2["BusPlugin 遗留插件: TaskRunnerPlugin / SchedulerPlugin / OutboundDispatcher"]
+    B2["BusPlugin: SchedulerPlugin / OutboundDispatcher"]
   end
 
   subgraph GW["网关内核 GatewayKernel"]
@@ -133,9 +139,9 @@ flowchart TB
 ```
 
 - `runtime.plugin_names` 暴露内核已加载插件名，供旧加载器跳过重复挂载。
-- **遗留 `TaskRunnerPlugin` 让位互锁**（`cli._gateway_im_ready`）：网关要接管 `im.message` 必须同时满足三要素——`gateway.agent_runner` 已加载、存在入站渠道插件（`allowed_publish` 含 `im.message`，即 `gateway.wecom` 或 `gateway.<channel>`）、`enforce_token` 开启时 runtime token 与 token 登记表都非空。齐备则不再挂载遗留 `TaskRunnerPlugin`（否则同一条消息会被两条链路各跑一次 agent → 重复回复）；缺任一要素则保留遗留链路并打 warning（避免入站/出站被 fail-closed 拒发导致消息静默丢失）。
-- 遗留 `SchedulerPlugin` **始终保留**：其定时任务来源（`events.db` 的 `schedules` 表 + 工具层 `get_current_scheduler`）与网关登记制任务互不重叠。
-- 网关插件配在 `config.gateway.plugins`；`config.plugins` 仍是存量总线插件配置段，两者互不影响。
+- **无互锁、无双链路**（issue #67）：`im.message` 只有 `gateway.agent_runner` 一条消费者，`TaskRunnerPlugin` 与 `WeComPlugin` 已物理删除；启动日志直接打印「启动形态：gateway + codemode（唯一运行形态）」。
+- `SchedulerPlugin` 保留（定时任务来源为 `events.db` 的 `schedules` 表 + 工具层 `get_current_scheduler`），与 JobRunner 的执行/出站链路共用总线和 `OutboundDispatcher`。
+- 内核插件由 `bootstrap.PLUGIN_SPECS` 固定装配，`config.gateway` / `config.plugins` 段不再被读取（带着也不报错）。
 
 ## 6. 心跳、定时任务与 JobRunner（`heartbeat.py` / `tasks.py` / `jobrunner.py`）
 
@@ -172,11 +178,10 @@ flowchart TB
 
 - **`WeComChannel`**（`gateway.wecom`，eventsource，priority 10，listen `outbound.notify` + `im.message`）：
   - 入站：遗留 `im.message` 信封 → `GatewayEnvelope`（payload 透传、meta 标记网关视角、trace 贯穿、凭证脱敏）；
-  - 出站：`outbound.notify` → 复用 `WeComPlugin.send_text`，结果归一（`bool` 直接用；`str` 按「失败/错误」判负）；
+  - 出站：`outbound.notify` → 复用 `WeComBridge.send_text`（bootstrap 注入的 sender），结果归一（`bool` 直接用；`str` 按「失败/错误」判负）；
   - 审计出口 `gateway.audit` 是渠道巡检唯一额外出口。
 - **`BaseChannel`** 数据驱动：子类只声明 `channel` / `target_prefix` / `send()`；`listen` 自动为 `channel.<name>.inbound` + `outbound.notify`；`allowed_targets` 走前缀白名单；`sanitize()` 递归剔除 `token/secret/password/authorization/api_key` 字段与文本值。
-  - 现有子类：`email`（`email:`）、`telegram`（`tg:`）、`webhook`（`webhook:`）。
-  - **新渠道纯增行配置**（`plugins` 里加 `{"spec": "module:Class", "options": {...}}`）即可启用，不改 kernel/bootstrap。
+  - `BaseChannel` 子类（`email` / `telegram` / `webhook`）保留为渠道适配实现，但 issue #67 后内核只固定装配 `gateway.wecom`，它们不再由配置装配启用。
 
 ## 10. 跨进程与 ACP 委托
 
