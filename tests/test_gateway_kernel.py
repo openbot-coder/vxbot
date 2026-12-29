@@ -368,3 +368,97 @@ class TestStatus:
         assert st["role"] == "eventsource" and st["priority"] == 10
         assert st["health"] == "loaded" and st["listen"] == ["im.message"]
         assert st["allowed_publish"] == ["outbound"]
+
+
+class StubRecorder(GatewayPlugin):
+    """transducer 桩：记录收到的信封（用于入站链路回归）。"""
+
+    name = "stub_recorder"
+    role = "transducer"
+    listen = ("im.message",)
+    allowed_publish = ()
+
+    def __init__(self, bus: EventBus):
+        super().__init__(bus)
+        self.received: list[GatewayEnvelope] = []
+
+    async def handle(self, envelope: GatewayEnvelope):
+        self.received.append(envelope)
+        return []
+
+
+class _MappingStub(StubSource):
+    """模拟映射渠道：只产出一次带 token 的网关信封（否则 im.message 会环回自激）。"""
+
+    def handle(self, envelope):
+        self.received.append(envelope)
+        out, self.outbox = self.outbox, []
+        return out
+
+
+class TestLegacyRawInboundUnderEnforce:
+    """enforce_token 下遗留总线入站不得被内核丢弃（UAT 09:07 故障回归）。
+
+    故障：内核对入站一律做 token 校验，遗留企微桥 emit 的 im.message（无 token）
+    被 fail-closed 拒收 ⇒ 网关接管后每条用户消息都石沉大海。
+    修复口径：入站鉴权只作用于网关信封（真·网关 provenance）；遗留总线事件是
+    进程内可信来源，由映射渠道盖 runtime token，在出口 dispatch() 处强校验。
+    """
+
+    async def _wire(self):
+        bus = EventBus()
+        kernel = GatewayKernel(
+            bus,
+            tokens={"k": TokenSpec(token="k", allowed_targets=("u1",), allowed_ops=("im.message", "outbound.notify"))},
+            enforce_token=True,
+        )
+        source = _MappingStub(bus)
+        source.allowed_publish = ("im.message",)
+        recorder = StubRecorder(bus)
+        kernel.register(source)
+        kernel.register(recorder)
+        await kernel.start()
+        return bus, kernel, source, recorder
+
+    def test_raw_legacy_inbound_is_mapped_not_dropped(self):
+        async def run():
+            bus, kernel, source, recorder = await self._wire()
+            # 映射渠道口径：收到遗留事件后盖 token 转成网关信封（WeComChannel 行为）
+            source.outbox = [
+                GatewayEnvelope(
+                    topic="im.message",
+                    payload={"target": "u1", "text": "hi"},
+                    source="gateway.wecom",
+                    event_kind="im.message",
+                    auth={"token": "k"},
+                    meta={"gateway": "wecom"},
+                )
+            ]
+            bus.emit("im.message", {"chat": "u1", "text": "hi"})
+            await asyncio.sleep(0.05)
+            await kernel.stop()
+            return source, recorder
+
+        source, recorder = asyncio.run(run())
+        # 遗留原始事件到了映射渠道（未被内核拒收）：首条即遗留原样 payload
+        assert source.received and source.received[0].payload == {"chat": "u1", "text": "hi"}
+        # 映射后的网关信封过了出口鉴权，到达下游；下游（AgentRunner）按 meta.gateway
+        # 只消费映射信封、忽略遗留原样事件——这里对齐断言这两类都到、只消费一类
+        mapped = [e for e in recorder.received if e.auth.get("token") == "k"]
+        raw = [e for e in recorder.received if not e.auth.get("token")]
+        assert len(mapped) == 1 and len(raw) == 1
+        assert raw[0].payload == {"chat": "u1", "text": "hi"}
+
+    def test_gateway_envelope_without_token_still_denied(self):
+        async def run():
+            bus, kernel, source, recorder = await self._wire()
+            audits = collect(bus, TOPIC_GATEWAY_AUDIT)
+            await bus.publish(make_env(topic="im.message", auth={}))
+            await asyncio.sleep(0.05)
+            await kernel.stop()
+            return source, recorder, audits
+
+        source, recorder, audits = asyncio.run(run())
+        # 真·网关信封缺 token 仍 fail-closed：下游收不到，且落审计
+        assert len(source.received) == 0 and len(recorder.received) == 0
+        assert audits and audits[0].payload["kind"] == "auth_denied"
