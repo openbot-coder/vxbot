@@ -106,11 +106,8 @@ class AgentDeps(BaseModel):
     allow_subagent: bool = True  # 子代理置 False，防止无限递归
 
 
-# 压缩层已迁移到 pydantic-ai-harness 官方实现（见 build_agent）。
+# 压缩层走 pydantic-ai-harness 官方实现（见 build_agent）；
 # 仅 memory 索引注入为 vxbot 自研（官方无此能力），实现见本文件 make_index_injector。
-# legacy：truncate_by_rounds 仅保留给历史测试/调用方再导出，生产路径已由官方
-# SlidingWindowCompaction 取代；context/ 目录整体为下线后的兼容层。
-from .context import truncate_by_rounds  # noqa: E402,F401
 
 INDEX_MARKER = "[memory-index]"
 
@@ -209,13 +206,6 @@ def notify_progress(callback, **event: Any) -> None:
         callback(event)
     except Exception as exc:  # pragma: no cover - 回调异常隔离
         logger.warning(f"进度回调异常：{type(exc).__name__}: {exc}")
-
-
-def _context_fraction(ctx: RunContext[AgentDeps], deps: AgentDeps) -> float | None:
-    """上下文占用率（向后兼容再导出）：实现已迁至 ProgressReporter.context_fraction。"""
-    from ..capabilities.progress._capability import context_fraction
-
-    return context_fraction(ctx, deps)
 
 
 # VxHarness 已删除：其职责拆分为 vxbot.capabilities 下的 4 个独立 capability。
@@ -360,16 +350,16 @@ _CODE_MODE_FUNCTION_CATALOG = """\
 - 定时任务：schedule_job(...) / cancel_schedule(id, name) / list_schedules()"""
 
 
-def build_instructions(shell: str, workdir: Path | None = None, tool_mode: str = "native") -> str:
+def build_instructions(shell: str, workdir: Path | None = None) -> str:
+    """构建 instructions：唯一工具体系 = CodeMode（issue #67 固化）。"""
     shell_hint = SHELL_HINTS.get(shell, "")
     workspace_clause = load_workspace_instructions(workdir)
-    # 公共尾部（memory 索引 + 回复长度规则 + 工作区指令）：两种模式共用，工作区指令放最后以保 cache 命中。
+    # 尾部（memory 索引 + 回复长度规则 + 工作区指令）：工作区指令放最后以保 cache 命中。
     tail = f"""长期记忆库（memory）：index.md 前 500 行每轮自动注入上下文；需要完整步骤或领域指引时用 use_skill(id) 加载技能全文（例如定时任务用法：use_skill("schedule-jobs")）；记住/回忆/反思用 remember/recall/reflex（见工具定义）。不要把密钥或 token 写进 memory。
 任务完成时不要调用工具（这是结束信号）。最终回复客户时遵守回复长度规则：
 - 500 字以内：直接用纯文本回复，说明产出了什么、放在哪里。
 - 超过 500 字：不要把 HTML 源码贴在消息里。先用 write_file 把完整内容写成 UTF-8 的 .html 文件（保存到工作目录，如 report.html），再用 send_user_file(path="report.html") 把文件发给用户；最终文本回复只写一句简短说明（例如「详细报告已生成为 report.html 并发送给您」）。若当前环境无 IM 通道（send_user_file 返回错误），则在回复里给出文件路径让用户自行取用，不要把 HTML 内容贴进消息。{workspace_clause}"""
-    if str(tool_mode or "native").strip().lower() == "code":
-        return f"""你是一个编码 Agent（CodeMode 工具体系）。
+    return f"""你是一个编码 Agent（CodeMode 工具体系）。
 框架自动注入长期记忆索引（memory/index.md）与工作区指令（如存在 AGENTS.md），上下文接近上限时自动裁剪。你负责拆解任务、用 Python 编排工具、判断何时完成。
 
 你只有 4 个可见工具：run_code（主工具）、subagent、compact、use_skill。
@@ -404,12 +394,6 @@ run_code 编写规则（务必遵守）：
 
 bash 提示：{shell_hint}
 {tail}"""
-    return f"""你是一个编码 Agent。
-框架负责调度模型与工具：执行你调用的工具并把输出作为工具结果回传，自动注入长期记忆索引（memory/index.md）与工作区指令（如存在 AGENTS.md），上下文接近上限时自动裁剪。你负责拆解任务、选择工具、判断何时完成。
-
-工具的参数、用途与限制见各工具定义；命令和输出都要精简（例如用 head、grep、tail 截取）：每条工具结果都会留在上下文中并持续占用空间。收到结果后继续下一步。
-bash 提示：{shell_hint}
-{tail}"""
 
 
 def _wiki_bundle(cfg: Config) -> Path:
@@ -435,7 +419,6 @@ def build_agent(
     trigger_fraction = float(getattr(cfg, "compaction_fraction", 0) or 0.85)
     target_fraction = float(getattr(cfg, "compaction_target_fraction", 0) or 0.35)
     want_summary = bool(getattr(cfg, "compaction_summary", True))
-    tool_mode = str(getattr(cfg, "tool_mode", "native") or "native").strip().lower()
 
     # 摘要 tier（唯一「写」tier，focus 通过它的 with_focus 生效）。
     # /compact 命令复用同一实例做手动压缩，故提到作用域变量。
@@ -512,26 +495,25 @@ def build_agent(
         ),
     ]
 
-    # 工具体系模式：code 模式把 20 个工具折入 run_code 沙箱，原生面只留 subagent + compact + use_skill。
-    # 默认 native（安全回滚）；CodeMode 作为 outermost capability，框架 get_ordering() 自动排序。
-    if tool_mode == "code":
-        capabilities.append(
-            CodeMode(
-                tools=_sandboxed_in_code_mode,
-                max_retries=3,
-                max_tool_calls=100,
-                resource_limits={
-                    "max_duration_seconds": 30,  # 灰度先 30s，按实测再调
-                    "max_memory": 256 * 1024 * 1024,
-                    "max_suspensions": 1000,
-                },
-                # mount / os_access / os_policy / external_modules 暂不开；allow_final_output 默认 False。
-            )
+    # 唯一工具体系（issue #67）：20 个工具折入 run_code 沙箱，原生面只留 subagent + compact + use_skill。
+    # CodeMode 作为 outermost capability，框架 get_ordering() 自动排序。
+    capabilities.append(
+        CodeMode(
+            tools=_sandboxed_in_code_mode,
+            max_retries=3,
+            max_tool_calls=100,
+            resource_limits={
+                "max_duration_seconds": 30,  # 灰度先 30s，按实测再调
+                "max_memory": 256 * 1024 * 1024,
+                "max_suspensions": 1000,
+            },
+            # mount / os_access / os_policy / external_modules 暂不开；allow_final_output 默认 False。
         )
+    )
 
     agent: Agent[AgentDeps, str] = Agent(
         model or build_model(cfg, model_override),
-        instructions=build_instructions(shell, getattr(cfg, "workdir", None), tool_mode),
+        instructions=build_instructions(shell, getattr(cfg, "workdir", None)),
         deps_type=AgentDeps,
         capabilities=capabilities,
         retries={"output": max(EMPTY_LIMIT, int(cfg.max_steps or 1))},

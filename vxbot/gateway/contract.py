@@ -124,3 +124,19 @@ class GatewayPlugin(BusPlugin):
     def handle(self, envelope: EventEnvelope) -> list[GatewayEnvelope]:
         """处理入站信封并产出出站信封列表；子类按 topic 分发覆盖。"""
         return []
+
+
+@dataclass
+class AgentEvent:
+    """企微桥 agent.progress 事件载荷（msgid 关联气泡，event 为进度字典）。"""
+
+    msgid: str
+    event: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class AgentResult:
+    """企微桥 agent.result 事件载荷（msgid 关联气泡，text 为最终答案）。"""
+
+    msgid: str
+    text: str = ""
