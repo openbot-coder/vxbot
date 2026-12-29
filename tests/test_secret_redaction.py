@@ -62,7 +62,8 @@ def test_bash_tool_result_is_redacted(tmp_path, monkeypatch):
 
 def test_wecom_final_reply_is_redacted(tmp_path):
     """企微最终结果 sent 的文本含密钥时被脱敏。"""
-    from vxbot.agent.runner import AgentResult
+    from types import SimpleNamespace
+
     from vxbot.im.wecom.bridge import WeComBridge
 
     sent: list[str] = []
@@ -86,5 +87,5 @@ def test_wecom_final_reply_is_redacted(tmp_path):
         return True
 
     bridge._reply = fake_reply
-    asyncio.run(bridge._on_agent_result(AgentResult(msgid="m1", text="key sk-abcdefgh12345678")))
+    asyncio.run(bridge._on_agent_result(SimpleNamespace(msgid="m1", text="key sk-abcdefgh12345678")))
     assert sent and "sk-abcdefgh12345678" not in sent[0] and "***" in sent[0]

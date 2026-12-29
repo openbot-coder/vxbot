@@ -46,81 +46,39 @@ async def supervise(name: str, factory) -> None:  # pragma: no cover - 常驻重
         delay = min(delay * 2, 60)
 
 
-def _gateway_im_ready(runtime) -> bool:
-    """网关是否已具备安全接管 im.message 的三要素：执行者 + 入站渠道 + 出站凭据。
-
-    三者缺一都不接管（保留遗留 TaskRunnerPlugin）：网关缺执行者时无人处理入站，
-    缺入站渠道时 im.message 不会被映射成 meta.gateway=wecom 的标准信封（AgentRunner
-    直接忽略），缺 runtime token 时强校验会把入站/出站全拒（fail-closed）。
-    这三种情况若仍跳过遗留 TaskRunner，用户消息就会被静默丢弃。
-    """
-    if runtime is None or "gateway.agent_runner" not in set(runtime.plugin_names):
-        return False
-    kernel = runtime.kernel
-    records = getattr(kernel, "plugins", {}) or {}
-    inbound = [
-        record.plugin
-        for record in records.values()
-        if "im.message" in tuple(getattr(record.plugin, "allowed_publish", ()) or ())
-    ]
-    if not inbound:
-        logger.warning(
-            "gateway.agent_runner 缺少入站渠道插件（wecom_channel 或 gateway.<channel>）：保留遗留 TaskRunnerPlugin"
-        )
-        return False
-    if getattr(kernel, "enforce_token", False):
-        has_runtime_token = any(str(getattr(plugin, "token", "") or "") for plugin in inbound)
-        token_count = int(kernel.status().get("token_count", 0) or 0)
-        if not has_runtime_token or token_count <= 0:
-            logger.warning(
-                "gateway 强校验已开启但缺 runtime token 或 token 登记表为空：保留遗留 TaskRunnerPlugin，"
-                "避免入站/出站被 fail-closed 拒发导致消息丢失"
-            )
-            return False
-    return True
-
-
 def build_plugins(cfg, bus) -> None:
-    """按配置动态加载插件：core 插件强制，可选插件失败只记日志。
+    """唯一装配路径（issue #67）：gateway 总线 + codemode，无模式开关、无遗留分叉。
 
-    默认仍加载 WeComPlugin/TaskRunnerPlugin（向后兼容），配置里 `plugins` 可追加
-    其它渠道插件（spec='module:Class'）。`gateway` 段启用并由网关插件接管时，
-    已加载 gateway.agent_runner 则不再挂载遗留 TaskRunnerPlugin（避免 im.message 双消费）。
+    - `OutboundDispatcher` 必须先于企微桥注册：企微 sender 注册到它上面，注册晚了
+      定时任务/一次性任务的 outbound 结果会被静默丢弃（issue #30 根因）；
+    - `WeComBridge` 承担 SDK 长连接（serve 里 supervise）并作为 gateway 的
+      sender / im_factory；
+    - `SchedulerPlugin` 承担 `schedule_job` 工具落地的定时任务（events.db）；
+    - `GatewayRuntime` 是唯一消息入口：AgentRunner 消费 `im.message`。
     """
-    from .im.wecom.plugin import WeComPlugin
-    from .plugins import OutboundDispatcher, TaskRunnerPlugin
+    from .bus.events import EventStore
+    from .gateway.bootstrap import build_gateway_runtime
+    from .im.wecom.bridge import WeComBridge
+    from .plugins import OutboundDispatcher
     from .plugins.scheduler import SchedulerPlugin
 
-    # OutboundDispatcher 必须先于 WeComPlugin 注册：WeComPlugin.__init__ 会立即
-    # 向它注册渠道 sender；若 dispatcher 尚未挂到 bus._plugins，注册静默失败，
-    # 之后所有 outbound（scheduler notify/steer/prompt 的结果）都会被静默丢弃
-    # （2026-12-20「1 分钟后提醒」未送达根因）。
     dispatcher = OutboundDispatcher(bus)
     bus.register(dispatcher)
 
-    has_wecom = bool(getattr(cfg, "wecom_bot_id", "") and getattr(cfg, "wecom_secret", ""))
-    wecom = None
-    if has_wecom:
-        wecom = WeComPlugin(bus, cfg)
-        bus.register(wecom)
-
     from .agent.core import run_agent
     from .bus import EventEnvelope as _Envelope
-    from .bus.events import EventStore
+    from .plugins.scheduler import resolve_target
 
     workdir = Path(getattr(cfg, "workdir", ".") or ".")
     state_dir = Path(getattr(cfg, "state_dir", ".") or ".")
     event_store = EventStore(state_dir / "events.db")
-    bus.register_store(event_store)  # 让 scheduled_job.executed 等审计事件真正落盘（此前 events.db 一直是空的）
+    bus.register_store(event_store)  # 让 scheduled_job.executed 等审计事件真正落盘
 
     async def _scheduled_prompt(prompt: str, job) -> None:
-        # steer 模式：注入 target 指定的既有会话（就是创建任务时的聊天 scope），
-        # agent 带该会话上下文处理、历史写回同一会话；prompt 模式：每任务独立
-        # scheduler:<job.id> 会话，互不污染。两者结果都仍走 outbound 发给用户。
+        # steer 模式注入 target 指定的既有会话（就是创建任务时的聊天 scope），
+        # prompt 模式每任务独立 scheduler:<job.id> 会话，互不污染。
         scope = job.target if job.mode == "steer" and job.target else f"scheduler:{job.id}"
         result = await run_agent(prompt, cfg, scope=scope)
-        from .plugins.scheduler import resolve_target
-
         await bus.publish(
             _Envelope(
                 topic="outbound",
@@ -133,59 +91,40 @@ def build_plugins(cfg, bus) -> None:
 
     bus.register(SchedulerPlugin(bus, workdir=workdir, store=event_store, on_prompt=_scheduled_prompt))
 
-    # Gateway（issue #53）：默认关闭；启用时复用 WeComPlugin.send_text 作为出口 sender。
-    # 必须早于遗留 TaskRunnerPlugin 装配：网关 AgentRunner（listen im.message）接管时
-    # 遗留 TaskRunner 不再挂载，否则同一条消息会被两条链路各跑一次 agent（重复回复）。
-    # 遗留 SchedulerPlugin 始终保留：定时任务来源（events.db 里的 schedules + 工具层
-    # get_current_scheduler）与网关登记制任务互不重叠，去掉会打断 schedule_job 工具。
-    from .gateway.bootstrap import build_gateway_runtime
+    bridge = None
+    if getattr(cfg, "wecom_bot_id", "") and getattr(cfg, "wecom_secret", ""):
+        bridge = WeComBridge(cfg, bus)
+        dispatcher.register_channel("wecom", bridge.send_text)
+        dispatcher.register_channel("wecom:chat", bridge.send_text)
+        bus.wecom_bridge = bridge
 
-    runtime = build_gateway_runtime(
+    bus.gateway = build_gateway_runtime(
         cfg,
         bus,
-        sender=wecom.send_text if wecom is not None else None,
-        im_factory=wecom.bridge.channel_for if wecom is not None else None,
+        sender=bridge.send_text if bridge is not None else None,
+        im_factory=bridge.channel_for if bridge is not None else None,
     )
-    if runtime is not None:
-        bus.gateway = runtime
-
-    if _gateway_im_ready(runtime):
-        logger.info("gateway.agent_runner 已接管 im.message：跳过遗留 TaskRunnerPlugin（避免双消费/重复回复）")
-    else:
-        im_factory = wecom.bridge.channel_for if wecom is not None else None
-        bus.register(TaskRunnerPlugin(bus, cfg, im_factory=im_factory))
-    logger.info(f"出站渠道注册：{sorted(getattr(dispatcher, '_channels', {}).keys())}")
-
-    for spec_item in getattr(cfg, "plugins", None) or []:
-        spec = str(spec_item.get("spec") or "").strip()
-        if not spec or not spec_item.get("enabled", True):
-            continue
-        options = dict(spec_item.get("options") or {})
-        try:
-            bus.load_plugin(spec, **options)
-            logger.info(f"插件已加载：{spec}")
-        except Exception as exc:
-            logger.error(f"可选插件加载失败（{spec}）：{type(exc).__name__}: {exc}")
+    logger.info(
+        f"启动形态：gateway + codemode（唯一运行形态）；出站渠道={sorted(getattr(dispatcher, '_channels', {}).keys())}"
+    )
 
 
 async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
-    """运行常驻服务：有企微则长连接，否则由其它插件驱动，任一渠道收到消息即处理。"""
+    """运行常驻服务：gateway 内核接管全部消息，企微桥提供长连接。"""
     bus = MessageBus()
     build_plugins(cfg, bus)
-    runtime = getattr(bus, "gateway", None)
-    wecom = bus._plugins.get("wecom")
+    runtime = bus.gateway
+    bridge = getattr(bus, "wecom_bridge", None)
     await bus.start_plugins()
-    if runtime is not None:
-        await runtime.start()
+    await runtime.start()
     try:
-        if wecom is not None:
-            await supervise("WeCom 长连接", wecom.bridge.run)
+        if bridge is not None:
+            await supervise("企微长连接", bridge.run)
         else:
-            # 无企微：由其它渠道插件驱动，保持事件循环运行
+            # 未配置企微：由 gateway 内核与其它渠道插件驱动，保持事件循环运行
             await asyncio.Event().wait()
     finally:
-        if runtime is not None:
-            await runtime.stop()
+        await runtime.stop()
         await bus.stop_plugins()
         await bus.drain()
 

@@ -458,48 +458,6 @@ async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxb
         client.disconnect()
 
 
-PLUGIN_SPECS = {
-    "Telegram": "vxbot.im.telegram:TelegramPlugin",
-    "Email": "vxbot.im.email:EmailPlugin",
-    "Webhook": "vxbot.im.webhook:WebhookPlugin",
-}
-PLUGIN_OPTION_KEYS = {
-    "Telegram": ("token", "allowed_users"),
-    "Email": ("imap_host", "smtp_host", "username", "password"),
-    "Webhook": ("port", "path", "token", "host"),
-}
-
-
-def build_plugin_spec(kind: str, options: dict) -> dict:
-    """把渠道名 + 参数转成 config.json 的插件条目；未知渠道返回空 spec（不写入）。"""
-    spec = PLUGIN_SPECS.get(str(kind).strip())
-    if not spec:
-        return {}
-    keys = PLUGIN_OPTION_KEYS.get(kind, ())
-    clean = {k: options[k] for k in keys if str(options.get(k) or "").strip()}
-    if kind == "Webhook" and "port" in clean:
-        clean["port"] = int(clean["port"])
-    return {"spec": spec, "enabled": True, "options": clean}
-
-
-def prompt_plugins() -> list[dict]:  # pragma: no cover - TTY 交互
-    """交互式选择要启用的渠道插件（None/留空 = 不添加）。"""
-    CONSOLE.print("可添加额外消息渠道（当前已默认启用企业微信；可稍后在 config.json 手动编辑）。")
-    selected = _ask_text("要添加的渠道（逗号分隔：Telegram / Email / Webhook，留空跳过）：")
-    result = []
-    for raw in str(selected or "").split(","):
-        kind = raw.strip()
-        if kind not in PLUGIN_SPECS:
-            continue
-        options = {}
-        for key in PLUGIN_OPTION_KEYS[kind]:
-            options[key] = _ask_text(f"  {kind} {key}：", secret=(key == "password" or key == "token"))
-        spec = build_plugin_spec(kind, options)
-        if spec:
-            result.append(spec)
-    return result
-
-
 def prompt_event_backend() -> tuple[str, str]:  # pragma: no cover - TTY 交互
     """交互式选择事件后端，返回 (backend, nats_url)。"""
     backend = _ask_select("事件后端：", ["inprocess", "nats"])
@@ -512,7 +470,7 @@ def prompt_event_backend() -> tuple[str, str]:  # pragma: no cover - TTY 交互
 # ── 菜单式配置：每个模块可独立进入、配置后立即落盘，再返回主菜单 ──────────
 
 MENU_PROVIDER = "① Provider（多提供商 / 多模型 / 工作模型）"
-MENU_CHANNEL = "② Channel（消息渠道：企业微信 / 插件 / 事件后端）"
+MENU_CHANNEL = "② Channel（消息渠道：企业微信 / 事件后端）"
 MENU_WORKSPACE = "③ Workspace（工作区 / Agent 通用设置）"
 MENU_VIEW = "④ 查看当前配置"
 MENU_DONE = "⑤ 完成并退出"
@@ -726,20 +684,6 @@ def configure_wecom(config: dict, config_path: Path, force: bool = False) -> Non
     CONSOLE.print("[green]✓[/] 管理员验证通过，企业微信配置完成")
 
 
-def configure_plugins(config: dict, config_path: Path, force: bool = False) -> None:  # pragma: no cover - TTY 交互向导
-    """配置额外渠道插件（Telegram/Email/Webhook）。"""
-    agent = as_dict(config.get("agent"))
-    existing = agent.get("plugins") or []
-    if existing and not force:
-        CONSOLE.print(f"[green]✓[/] 当前已配置 {len(existing)} 个渠道插件")
-        if _ask_select("是否重新配置渠道插件？", ["否", "是"]) != "是":
-            return
-    agent["plugins"] = prompt_plugins()
-    config["agent"] = agent
-    _save(config, config_path)
-    CONSOLE.print(f"[green]✓[/] 渠道插件已保存（{len(agent['plugins'])} 个）")
-
-
 def configure_event_backend(
     config: dict, config_path: Path, force: bool = False
 ) -> None:  # pragma: no cover - TTY 交互向导
@@ -760,17 +704,15 @@ def configure_event_backend(
 
 
 def configure_channel(config: dict, config_path: Path, force: bool = False) -> None:  # pragma: no cover - TTY 交互向导
-    """Channel 菜单：子菜单选择企微 / 插件 / 事件后端。"""
+    """Channel 菜单：子菜单选择企微 / 事件后端。"""
     while True:
         CONSOLE.print("\n[bold]消息渠道配置[/]")
         sub = _ask_select(
             "选择要配置的渠道项：",
-            ["企业微信", "渠道插件（Telegram/Email/Webhook）", "事件后端（inprocess/nats）", "返回上级菜单"],
+            ["企业微信", "事件后端（inprocess/nats）", "返回上级菜单"],
         )
         if sub.startswith("企业微信"):
             configure_wecom(config, config_path, force)
-        elif sub.startswith("渠道插件"):
-            configure_plugins(config, config_path, force)
         elif sub.startswith("事件后端"):
             configure_event_backend(config, config_path, force)
         else:
@@ -830,7 +772,6 @@ def show_config(config: dict, config_path: Path) -> None:
         ("wecom", "secret", mask(wecom.get("secret"))),
         ("wecom", "allow_from", wecom.get("allow_from") or "（拒绝所有人）"),
         ("agent", "event_backend", agent.get("event_backend") or "inprocess"),
-        ("agent", "plugins", len(agent.get("plugins") or [])),
         ("agent", "context_window", agent.get("context_window") or "128000"),
     ]
     for section, key, value in rows:
@@ -848,8 +789,8 @@ def _completion_summary(config: dict, config_path: Path) -> str:
     missing = []
     if not ready:
         missing.append("provider（大模型必填）")
-    if not (wecom.get("bot_id") and wecom.get("secret")) and not (agent.get("plugins") or []):
-        missing.append("channel（企微或渠道插件至少其一，否则服务无消息来源）")
+    if not (wecom.get("bot_id") and wecom.get("secret")):
+        missing.append("channel（企微，唯一消息来源）")
     active = f"{prov['active_provider']} / {prov['active_model']}" if ready else "✗ 未配置"
     lines = [
         f"配置文件：{config_path}",

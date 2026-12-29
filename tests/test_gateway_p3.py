@@ -101,22 +101,17 @@ def _gateway_cfg(tmp_path: Path, plugins: list[dict]) -> Config:
     )
 
 
-def test_channels_enabled_by_config_line_only(tmp_path: Path) -> None:
-    """仅向 config.gateway.plugins 增三行，不改 bootstrap/kernel 即启用 email/webhook/telegram。"""
+def test_gateway_plugins_are_fixed_not_config_driven(tmp_path: Path) -> None:
+    """issue #67：config.json 的 gateway 段不再被读取，内核插件固定为 session_ops + agent_runner。"""
     cfg = _gateway_cfg(
         tmp_path,
         [
             {"spec": "vxbot.gateway.channel_email:EmailChannel", "options": {"sender_addr": "bot@vxquant.com"}},
             {"spec": "vxbot.gateway.channel_webhook:WebhookChannel", "options": {"endpoint": "https://hook.local/in"}},
-            {"spec": "vxbot.gateway.channel_telegram:TelegramChannel", "options": {"bot_token": "bot-secret"}},
         ],
     )
     rt = build_gateway_runtime(cfg, MessageBus())
-    names = set(rt.kernel.plugins)
-    assert {"gateway.email", "gateway.webhook", "gateway.telegram"} <= names
-    assert isinstance(rt.kernel.plugins["gateway.email"].plugin, EmailChannel)
-    assert isinstance(rt.kernel.plugins["gateway.webhook"].plugin, WebhookChannel)
-    assert isinstance(rt.kernel.plugins["gateway.telegram"].plugin, TelegramChannel)
+    assert set(rt.kernel.plugins) == {"gateway.session_ops", "gateway.agent_runner"}
 
 
 def test_channel_base_sanitize_and_inbound() -> None:

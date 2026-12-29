@@ -1,9 +1,8 @@
-"""阶段1 补充覆盖：backend/store 分支、cron 触发、WeComPlugin 包装、events 超时 flush。"""
+"""阶段1 补充覆盖：backend/store 分支、cron 触发、events 超时 flush。"""
 
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 
 import pytest
 
@@ -55,25 +54,6 @@ def test_backend_subscribe_unsubscribe():
     asyncio.run(backend.publish(EventEnvelope(topic="x", payload=1)))
     backend.unsubscribe("x", lambda e: seen.append(e))  # 不同引用，无操作
     asyncio.run(backend.drain())
-
-
-def test_wecom_plugin_wraps_bridge(tmp_path):
-    from vxbot.im.wecom.plugin import WeComPlugin
-
-    cfg = SimpleNamespace(
-        wecom_bot_id="bot",
-        wecom_secret="sec",
-        wecom_ws_url="wss://x",
-        wecom_heartbeat=30,
-        wecom_reconnect_delay=5,
-        state_dir=tmp_path,
-        wecom_bot_name="vxbot",
-        wecom_allow_from="*",
-    )
-    bus = EventBus()
-    plugin = WeComPlugin(bus, cfg)
-    assert plugin.name == "wecom" and plugin.bridge is not None
-    assert plugin.topics == ()
 
 
 def test_cron_fires_outbound(tmp_path):

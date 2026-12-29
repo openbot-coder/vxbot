@@ -356,7 +356,7 @@ class AgentRunner(GatewayPlugin):
         """会话内直投（与遗留 TaskRunner 同口径）：agent.result → 企微桥收口气泡。"""
         if self.im_factory is None or task.source != TOPIC_IM_MESSAGE or not task.msgid:
             return False
-        from ..agent.runner import AgentResult
+        from .contract import AgentResult
 
         self.bus.emit(TOPIC_AGENT_RESULT, AgentResult(msgid=task.msgid, text=text))
         return True
@@ -398,7 +398,7 @@ class AgentRunner(GatewayPlugin):
         loop = asyncio.get_running_loop()
 
         def on_progress(event: dict[str, Any]) -> None:
-            from ..agent.runner import AgentEvent
+            from .contract import AgentEvent
 
             loop.call_soon_threadsafe(self.bus.emit, TOPIC_AGENT_PROGRESS, AgentEvent(msgid=task.msgid, event=event))
 

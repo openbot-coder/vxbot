@@ -79,9 +79,6 @@ class Config(BaseModel):
     wecom_allow_from: str = ""  # 空 = 拒绝所有人；显式 "*" 才开放，userid 列表为白名单
     wecom_task_timeout: int = Field(default=0, ge=0)
     agent_shell: str = "auto"
-    # 工具体系模式：native=全部 23 个工具原生暴露（默认，安全回滚）；
-    # code=收敛为 run_code + subagent + compact + use_skill 四个可见工具，其余 20 个折入 Monty 沙箱。
-    tool_mode: str = "native"
     compaction_fraction: float = Field(default=0.85, gt=0, le=1)
     # CompactionThreshold 按此窗口估算真实上下文；默认 128000（常见模型窗口）
     context_window: int = Field(default=128000, ge=1)
@@ -105,12 +102,9 @@ class Config(BaseModel):
     web_max_chars: int = Field(default=20000, ge=1)
     web_allow_local: bool = False
     subagent_max_steps: int = Field(default=20, ge=1)
-    # 消息总线：插件列表（spec='module:Class', enabled, options）与 backend
-    plugins: list[dict[str, Any]] = Field(default_factory=list)
-    event_backend: str = "inprocess"  # inprocess | nats（nats 需可选依赖）
+    # 消息总线 backend（inprocess | nats，nats 需可选依赖）
+    event_backend: str = "inprocess"
     nats_url: str = "nats://127.0.0.1:4222"
-    # Gateway（issue #53）：默认关闭，零侵入；config.json 的 gateway 段透传至此
-    gateway: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("provider_name")
     @classmethod
@@ -162,7 +156,7 @@ def env_int(name: str, default: int) -> int:
 def _parse_json_list_env(raw: str) -> list[dict[str, Any]]:
     """从环境变量解析 dict 列表（JSON 数组）；空/非法/非 dict 元素一律过滤掉。
 
-    plugins 与 providers 走同一套解析逻辑（原先两个函数逐字相同），统一收敛到此。
+    providers 走这套解析逻辑（空/非法/非 dict 元素一律过滤）。
     """
     if not raw.strip():
         return []
@@ -173,11 +167,6 @@ def _parse_json_list_env(raw: str) -> list[dict[str, Any]]:
     if not isinstance(data, list):  # pragma: no cover - 配置错误防御
         return []
     return [item for item in data if isinstance(item, dict)]
-
-
-def _parse_plugins_env(raw: str) -> list[dict[str, Any]]:
-    """从环境变量解析插件列表（JSON 数组）；薄包装，兼容既有导入与测试。"""
-    return _parse_json_list_env(raw)
 
 
 def _parse_providers_env(raw: str) -> list[dict[str, Any]]:
@@ -329,7 +318,6 @@ def load_config() -> Config:
         wecom_allow_from=(os.environ.get("WECOM_ALLOW_FROM") or "").strip(),
         wecom_task_timeout=env_int("WECOM_TASK_TIMEOUT", 0),
         agent_shell=os.environ.get("AGENT_SHELL") or "auto",
-        tool_mode=(os.environ.get("AGENT_TOOL_MODE") or "native").strip().lower(),
         compaction_fraction=compaction_fraction,
         context_window=context_window,
         compaction_target_fraction=compaction_target_fraction,
@@ -348,7 +336,6 @@ def load_config() -> Config:
         web_max_chars=env_int("AGENT_WEB_MAX_CHARS", 20000),
         web_allow_local=(os.environ.get("AGENT_WEB_ALLOW_LOCAL") or "").strip().lower() in ("1", "true", "yes", "on"),
         subagent_max_steps=env_int("AGENT_SUBAGENT_MAX_STEPS", 20),
-        plugins=_parse_plugins_env(os.environ.get("AGENT_PLUGINS") or ""),
         event_backend=(os.environ.get("AGENT_EVENT_BACKEND") or "inprocess").strip().lower(),
         nats_url=(os.environ.get("AGENT_NATS_URL") or "nats://127.0.0.1:4222").strip(),
         providers=[ProviderSpec(**p) for p in provider_specs],
@@ -460,7 +447,6 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         wecom_allow_from=str(wecom.get("allow_from") or os.environ.get("WECOM_ALLOW_FROM") or "").strip(),
         wecom_task_timeout=section_int(wecom, "task_timeout", "WECOM_TASK_TIMEOUT", 0),
         agent_shell=str(agent.get("shell") or os.environ.get("AGENT_SHELL") or "auto"),
-        tool_mode=str(agent.get("tool_mode") or os.environ.get("AGENT_TOOL_MODE") or "native").strip().lower(),
         compaction_fraction=compaction_fraction,
         context_window=context_window,
         compaction_target_fraction=float(
@@ -486,10 +472,8 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         web_allow_local=agent.get("web_allow_local") is True
         or str(agent.get("web_allow_local") or "").strip().lower() in ("1", "true", "yes", "on"),
         subagent_max_steps=section_int(agent, "subagent_max_steps", "AGENT_SUBAGENT_MAX_STEPS", 20),
-        plugins=[p for p in (agent.get("plugins") or []) if isinstance(p, dict)],
         event_backend=str(agent.get("event_backend") or os.environ.get("AGENT_EVENT_BACKEND") or "inprocess")
         .strip()
         .lower(),
         nats_url=str(agent.get("nats_url") or os.environ.get("AGENT_NATS_URL") or "nats://127.0.0.1:4222").strip(),
-        gateway=as_dict(data.get("gateway")),
     )

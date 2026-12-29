@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from tests._cm import tool_script_message
 from vxbot.agent.model_prefs import (
     clear_override,
     get_override,
@@ -213,7 +214,7 @@ def test_switch_model_end_to_end(tmp_path):
     """通过 FunctionModel 脚本触发 switch_model 工具，验证覆盖落盘且不影响当前 run 模型。"""
     import asyncio
 
-    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.messages import ModelResponse, TextPart
 
     from tests._stream_helper import streamable_model
     from vxbot.agent.core import run_agent
@@ -225,15 +226,7 @@ def test_switch_model_end_to_end(tmp_path):
         calls.append(list(messages))
         # 第一轮发工具调用，后续收尾
         if len(calls) == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="switch_model",
-                        args={"provider": "ds", "model": "deepseek-chat", "scope": "chat-1"},
-                        tool_call_id="c1",
-                    )
-                ]
-            )
+            return tool_script_message("switch_model", {"provider": "ds", "model": "deepseek-chat", "scope": "chat-1"})
         return ModelResponse(parts=[TextPart(content="已切换")])
 
     result = asyncio.run(run_agent("切换到 deepseek", cfg, model=streamable_model(scripted), scope="chat-1"))
@@ -245,7 +238,7 @@ def test_switch_model_invalid_provider(tmp_path):
     """非法 provider 应拒绝且不写覆盖。"""
     import asyncio
 
-    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.messages import ModelResponse, TextPart
 
     from tests._stream_helper import streamable_model
     from vxbot.agent.core import run_agent
@@ -256,15 +249,7 @@ def test_switch_model_invalid_provider(tmp_path):
     def scripted(messages, info):
         n[0] += 1
         if n[0] == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="switch_model",
-                        args={"provider": "nope", "model": "x", "scope": "chat-2"},
-                        tool_call_id="c1",
-                    )
-                ]
-            )
+            return tool_script_message("switch_model", {"provider": "nope", "model": "x", "scope": "chat-2"})
         return ModelResponse(parts=[TextPart(content="done")])
 
     asyncio.run(run_agent("切到不存在的", cfg, model=streamable_model(scripted), scope="chat-2"))
@@ -278,14 +263,15 @@ def _run_switch_tool(cfg, args, scope="chat-x"):
     """脚本回放：首轮调用 switch_model，次轮收尾；返回工具结果文本。"""
     import asyncio
 
-    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolReturnPart
     from pydantic_ai.models.function import FunctionModel
 
+    from tests._cm import tool_script_message
     from vxbot.agent.core import AgentDeps
     from vxbot.agent.pai import build_agent
 
     script = [
-        ModelResponse(parts=[ToolCallPart(tool_name="switch_model", args=args, tool_call_id="c1")]),
+        tool_script_message("switch_model", args),
         ModelResponse(parts=[TextPart(content="done")]),
     ]
     seen = [0]
@@ -298,7 +284,7 @@ def _run_switch_tool(cfg, args, scope="chat-x"):
     result = asyncio.run(agent.run("任务", deps=AgentDeps(cfg=cfg, scope=scope)))
     for m in result.all_messages():
         for p in getattr(m, "parts", []):
-            if isinstance(p, ToolReturnPart) and p.tool_name == "switch_model":
+            if isinstance(p, ToolReturnPart):  # 唯一形态：工具经 run_code 沙箱调用
                 return str(p.content)
     return ""
 

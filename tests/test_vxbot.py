@@ -18,7 +18,6 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
     TextPart,
-    ToolCallPart,
     UserPromptPart,
 )
 from pydantic_ai.usage import RequestUsage
@@ -28,8 +27,6 @@ from vxbot import cli as cli_mod
 from vxbot import init_wizard as wizard
 from vxbot.agent import core as agent_core
 from vxbot.agent import pai as pai_mod
-from vxbot.agent import runner as runner_mod
-from vxbot.agent.runner import TaskRunner
 from vxbot.agent.tools import shell as tools_mod
 from vxbot.bus import MessageBus
 from vxbot.cli import _run_service
@@ -114,7 +111,11 @@ def model_reply(content="", tool_calls=None, finish_reason="stop", prompt=0, out
 
 
 def tool_part(call_id, command, description):
-    return ToolCallPart(tool_name="bash", args={"command": command, "description": description}, tool_call_id=call_id)
+    """CodeMode 下 bash 是 run_code 沙箱函数（issue #67）。"""
+    from tests._cm import tool_script_message
+
+    msg = tool_script_message("bash", {"command": command, "description": description}, tool_call_id=call_id)
+    return msg.parts[0]
 
 
 # ---------------------------------------------------------------------------
@@ -235,60 +236,6 @@ def test_run_agent_cancel_saves_partial(tmp_path):
 
     entries_text = session_entries_text(tmp_path)
     assert "取消任务" in entries_text
-
-
-def test_task_timeout_awaits_cancel_cleanup(tmp_path, monkeypatch):
-    """超时取消后要 await 收尾完成（保底落盘/清理），不能撒手不管 cancelled task。"""
-    cleaned = []
-
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        try:
-            await asyncio.sleep(1)
-        finally:
-            cleaned.append(task)
-        return "x"
-
-    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
-
-    async def scenario():
-        cfg = make_cfg(tmp_path, wecom_task_timeout=0.05)
-        bus = MessageBus()
-        TaskRunner(cfg, bus)
-        results = []
-        bus.on("agent.result", lambda payload: results.append(payload.text))
-        bus.emit("im.message", InboundMessage(chat="c", user="u", text="t", task="t", msgid="m"))
-        await bus.drain()
-        return results
-
-    assert asyncio.run(scenario()) == ["任务超过最长执行时间，已终止。"]
-    assert cleaned == ["t"]  # finally 跑完了才算收尾完成
-
-
-def test_progress_callback_survives_worker_thread(tmp_path, monkeypatch):
-    """工具进度回调从 AnyIO 工作线程发起：必须经 call_soon_threadsafe 回到事件循环上总线。"""
-
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        def emit_from_worker_thread():
-            on_progress({"phase": "running_tool", "turn": 1, "description": "跑一下", "command": "echo hi"})
-            return "ok"
-
-        await asyncio.to_thread(emit_from_worker_thread)  # 模拟同步工具的工作线程环境
-        return "done"
-
-    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
-
-    async def scenario():
-        cfg = make_cfg(tmp_path)
-        bus = MessageBus()
-        TaskRunner(cfg, bus)
-        events = []
-        bus.on("agent.progress", lambda payload: events.append(payload.event))
-        bus.emit("im.message", InboundMessage(chat="c", user="u", text="t", task="t", msgid="m"))
-        await bus.drain()
-        return events
-
-    events = asyncio.run(scenario())
-    assert events and events[0]["phase"] == "running_tool"  # 不是被"进度回调异常"吞掉
 
 
 def test_run_agent_hits_step_limit_without_fresh_session(tmp_path):
@@ -760,90 +707,6 @@ def test_stream_rotation_closes_old_id_and_renews(tmp_path):
     assert "任务仍在继续" in sent[0][1]
 
 
-def test_long_task_rotates_stream_and_delivers_result(tmp_path, monkeypatch):
-    cfg = make_cfg(tmp_path)
-    bus = MessageBus()
-    bridge = WeComBridge(cfg, bus=bus)
-    TaskRunner(cfg, bus)
-    bridge.STREAM_REFRESH_INTERVAL = 0.02
-    bridge.STREAM_TTL = 0.02
-    bridge.PROGRESS_MIN_INTERVAL = 0.0
-    sent = []
-
-    async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
-        sent.append((stream_id, content, finish))
-
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        if on_progress:
-            on_progress({"phase": "running_tool", "turn": 1, "description": "跑长任务", "command": "sleep 100"})
-        await asyncio.sleep(0.15)
-        return "任务完成"
-
-    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
-    bridge.sdk.reply_stream = fake_reply_stream
-    frame = {
-        "body": {"msgid": "m1", "chattype": "single", "msgtype": "text", "text": {"content": "做个长任务"}},
-        "headers": {"req_id": "r"},
-    }
-
-    async def scenario():
-        await bridge._on_message(frame)
-        await bus.drain()
-
-    asyncio.run(scenario())
-
-    closes = [item for item in sent if item[2]]
-    assert len(closes) >= 2, "长任务应至少切换一次 stream"
-    assert closes[-1][1] == "任务完成"
-    assert sent[-1][2] is True, "最终结果之后不应再有进度帧"
-    progress_frames = [item for item in sent if not item[2]]
-    assert any("执行命令" in item[1] and "sleep 100" in item[1] for item in progress_frames)
-    assert any("仍在执行中（第 1 步" in item[1] for item in progress_frames)
-
-
-def test_task_timeout_is_optional(tmp_path, monkeypatch):
-    async def slow_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        await asyncio.sleep(0.2)
-        return "跑完了"
-
-    monkeypatch.setattr(runner_mod, "run_agent", slow_agent)
-
-    def run_once(timeout):
-        async def scenario():
-            cfg = make_cfg(tmp_path, wecom_task_timeout=timeout)
-            bus = MessageBus()
-            TaskRunner(cfg, bus)
-            results = []
-            bus.on("agent.result", lambda payload: results.append(payload.text))
-            bus.emit("im.message", InboundMessage(chat="c", user="u", text="t", task="t", msgid="m"))
-            await bus.drain()
-            return results
-
-        return asyncio.run(scenario())
-
-    assert run_once(0) == ["跑完了"]  # 0 = 不限时
-    assert run_once(0.05) == ["任务超过最长执行时间，已终止。"]
-
-
-def test_runner_wraps_agent_exception(tmp_path, monkeypatch):
-    async def boom_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(runner_mod, "run_agent", boom_agent)
-
-    async def scenario():
-        cfg = make_cfg(tmp_path)
-        bus = MessageBus()
-        TaskRunner(cfg, bus)
-        results = []
-        bus.on("agent.result", lambda payload: results.append(payload.text))
-        bus.emit("im.message", InboundMessage(chat="c", user="u", text="t", task="t", msgid="m"))
-        await bus.drain()
-        return results
-
-    assert asyncio.run(scenario()) == ["任务执行异常：RuntimeError: boom"]
-
-
 def test_bus_delivers_events_to_async_handlers():
     bus = MessageBus()
     seen = []
@@ -1029,54 +892,6 @@ def test_progress_timeout_schedules_connection_recovery(tmp_path):
     asyncio.run(scenario())
 
     assert calls == ["disconnect", "connect"]
-
-
-def test_final_result_falls_back_to_new_stream(tmp_path, monkeypatch):
-    """最终帧在旧 stream 上一直失败时，换新 stream id 再发一次，结果不能丢。"""
-    cfg = make_cfg(tmp_path)
-    bus = MessageBus()
-    bridge = WeComBridge(cfg, bus=bus)
-    TaskRunner(cfg, bus)
-    bridge.SEND_FAILURES_BEFORE_RECOVER = 99
-    sent = []
-    first = {}
-
-    class PickySdk:
-        is_connected = True
-
-        async def reply_stream(self, frame, stream_id, content, finish=False):
-            first.setdefault("id", stream_id)
-            if finish and stream_id == first["id"]:
-                raise RuntimeError("Reply ack error: errcode=40001, errmsg=invalid stream")
-            sent.append((stream_id, content, finish))
-
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        return "最终结果"
-
-    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
-    bridge.sdk = PickySdk()
-    frame = {
-        "body": {"msgid": "m9", "chattype": "single", "msgtype": "text", "text": {"content": "任务"}},
-        "headers": {"req_id": "r"},
-    }
-
-    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
-
-    async def scenario():
-        await bridge._on_message(frame)
-        await bus.drain()
-
-    asyncio.run(scenario())
-
-    finals = [item for item in sent if item[2]]
-    assert finals, "最终结果必须送达"
-    assert finals[-1][1] == "最终结果"
-    assert finals[-1][0] != first["id"], "旧 stream 作废后应换新 id"
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 
 
 def test_help_does_not_require_env(monkeypatch, capsys):
@@ -1508,53 +1323,6 @@ def test_sanitize_filename_strips_path_components():
     assert bridge_mod.sanitize_filename("..") == "media"
 
 
-def test_media_message_downloads_and_attaches(tmp_path, monkeypatch):
-    cfg = make_cfg(tmp_path)
-    bus = MessageBus()
-    bridge = WeComBridge(cfg, bus=bus)
-    TaskRunner(cfg, bus)
-    captured = []
-
-    async def fake_download(url, aes_key=None):
-        assert aes_key == "k1"
-        return (b"\x89PNGdata", "photo.png")
-
-    bridge.sdk.download_file = fake_download
-
-    async def fake_reply(frame, stream_id, content, finish=False, **kwargs):
-        return True
-
-    bridge.sdk.reply_stream = fake_reply
-
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        captured.append((task, list(attachments or [])))
-        return "看完"
-
-    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
-    frame = {
-        "body": {
-            "msgid": "m2",
-            "chattype": "single",
-            "msgtype": "image",
-            "image": {"url": "https://x/img", "aes_key": "k1"},
-        },
-        "headers": {"req_id": "r"},
-    }
-
-    async def scenario():
-        await bridge._on_message(frame)
-        await bus.drain()
-
-    asyncio.run(scenario())
-
-    task, attachments = captured[0]
-    assert len(attachments) == 1
-    ref = attachments[0]
-    assert ref.kind == "image" and ref.filename == "photo.png" and ref.mime == "image/png"
-    assert Path(ref.path).read_bytes() == b"\x89PNGdata"
-    assert "附件（共 1 个" in task and ref.path in task
-
-
 def test_oversized_media_is_skipped_with_text_notice(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path)
     bus = MessageBus()
@@ -1633,53 +1401,6 @@ def test_extract_media_items_handles_mixed_and_missing_url():
     assert items[1]["filename"] == "a.txt"
 
 
-def test_media_download_failure_skips_item_but_keeps_text(tmp_path, monkeypatch):
-    cfg = make_cfg(tmp_path)
-    bus = MessageBus()
-    bridge = WeComBridge(cfg, bus=bus)
-    TaskRunner(cfg, bus)
-    captured = []
-
-    async def fake_download(url, aes_key=None):
-        raise RuntimeError("下载挂了")
-
-    async def fake_reply(frame, stream_id, content, finish=False, **kwargs):
-        return True
-
-    bridge.sdk.download_file = fake_download
-    bridge.sdk.reply_stream = fake_reply
-
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        captured.append((task, list(attachments or [])))
-        return "ok"
-
-    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
-    frame = {
-        "body": {
-            "msgid": "m4",
-            "chattype": "single",
-            "msgtype": "mixed",
-            "mixed": {
-                "msg_item": [
-                    {"msgtype": "text", "text": {"content": "处理一下"}},
-                    {"msgtype": "image", "image": {"url": "https://x/1", "aes_key": "a"}},
-                ]
-            },
-        },
-        "headers": {"req_id": "r"},
-    }
-
-    async def scenario():
-        await bridge._on_message(frame)
-        await bus.drain()
-
-    asyncio.run(scenario())
-
-    task, attachments = captured[0]
-    assert attachments == []
-    assert "附件" not in task and "处理一下" in task
-
-
 def test_unparseable_message_receives_notice(tmp_path):
     bridge = WeComBridge(make_cfg(tmp_path))
     sent = []
@@ -1704,61 +1425,6 @@ def test_unparseable_message_receives_notice(tmp_path):
 # ---------------------------------------------------------------------------
 # 会话并发语义：同会话 steer 并入，不同会话并行
 # ---------------------------------------------------------------------------
-
-
-def test_second_message_in_same_chat_steers_running_task(tmp_path, monkeypatch):
-    cfg = make_cfg(tmp_path)
-    bus = MessageBus()
-    TaskRunner(cfg, bus)
-    results = {}
-    bus.on("agent.result", lambda payload: results.setdefault(payload.msgid, payload.text))
-
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        deadline = time.time() + 2.0
-        while time.time() < deadline:
-            extra = steer.drain()
-            if extra:
-                return f"收到补充：{extra}"
-            await asyncio.sleep(0.01)
-        return "超时没收到"
-
-    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
-
-    async def scenario():
-        bus.emit("im.message", InboundMessage(chat="c1", user="u", text="任务A", task="任务A", msgid="m1"))
-        await asyncio.sleep(0.05)
-        bus.emit("im.message", InboundMessage(chat="c1", user="u", text="补充B", task="补充B", msgid="m2"))
-        await bus.drain()
-
-    asyncio.run(scenario())
-
-    assert results["m2"] == runner_mod.STEER_NOTICE
-    assert "收到补充" in results["m1"] and "补充B" in results["m1"]
-
-
-def test_different_chats_run_in_parallel(tmp_path, monkeypatch):
-    cfg = make_cfg(tmp_path, wecom_max_concurrency=2)
-    bus = MessageBus()
-    TaskRunner(cfg, bus)
-    timeline = []
-
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        timeline.append(("start", task))
-        await asyncio.sleep(0.15)
-        timeline.append(("end", task))
-        return task
-
-    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
-
-    async def scenario():
-        bus.emit("im.message", InboundMessage(chat="a", user="u", text="A", task="A", msgid="ma"))
-        bus.emit("im.message", InboundMessage(chat="b", user="u", text="B", task="B", msgid="mb"))
-        await bus.drain()
-
-    asyncio.run(scenario())
-
-    assert [item[0] for item in timeline] == ["start", "start", "end", "end"]
-    assert {item[1] for item in timeline[:2]} == {"A", "B"}
 
 
 def test_steer_user_content_includes_media_reference(tmp_path):
@@ -1786,29 +1452,205 @@ def test_steer_drains_into_agent_conversation(tmp_path):
     assert steer.drain() == []
 
 
-def test_unconsumed_steer_promotes_to_new_task(tmp_path, monkeypatch):
-    """收尾 race 窗口里未被消费的补充消息：转成新任务执行，不丢消息。"""
+# ---------------------------------------------------------------------------
+# 企微桥：入站媒体落盘 / stream 保活 / 最终结果收口（gateway 接管后桥仍负责这些）
+# ---------------------------------------------------------------------------
+
+
+def test_media_message_downloads_and_attaches(tmp_path):
+    """带媒体的入站消息：下载落盘并作为附件进任务（issue #1）。"""
+    from pathlib import Path
+
+    from vxbot.bus import TOPIC_IM_MESSAGE
+
     cfg = make_cfg(tmp_path)
     bus = MessageBus()
-    TaskRunner(cfg, bus)
-    results = {}
-    bus.on("agent.result", lambda payload: results.setdefault(payload.msgid, payload.text))
+    bridge = WeComBridge(cfg, bus)
+    inbound = []
+    bus.on(TOPIC_IM_MESSAGE, lambda payload: inbound.append(payload))
 
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        if task == "任务A":
-            await asyncio.sleep(0.1)  # 不消费 steer，模拟 race 窗口
-            return "A完成"
-        return f"新任务：{task}"
+    async def fake_download(url, aes_key=None):
+        assert aes_key == "k1"
+        return (b"\x89PNGdata", "photo.png")
 
-    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
+    async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
+        return True
+
+    frame = {
+        "body": {
+            "msgid": "m2",
+            "chattype": "single",
+            "msgtype": "image",
+            "image": {"url": "https://x/img", "aes_key": "k1"},
+        },
+        "headers": {"req_id": "r"},
+    }
 
     async def scenario():
-        bus.emit("im.message", InboundMessage(chat="c1", user="u", text="任务A", task="任务A", msgid="m1"))
-        await asyncio.sleep(0.02)
-        bus.emit("im.message", InboundMessage(chat="c1", user="u", text="补充B", task="补充B", msgid="m2"))
+        bridge.sdk.download_file = fake_download
+        bridge.sdk.reply_stream = fake_reply_stream
+        await bridge._on_message(frame)
         await bus.drain()
 
     asyncio.run(scenario())
 
-    assert results["m1"] == "A完成"
-    assert results["m2"] == "新任务：补充B"
+    msg = inbound[0]
+    assert len(msg.attachments) == 1
+    ref = msg.attachments[0]
+    assert ref.kind == "image" and ref.filename == "photo.png" and ref.mime == "image/png"
+    assert Path(ref.path).read_bytes() == b"\x89PNGdata"
+    assert "附件（共 1 个" in msg.task and ref.path in msg.task
+
+
+def test_media_download_failure_skips_item_but_keeps_text(tmp_path):
+    """媒体下载失败只丢附件，文字任务照常下发。"""
+    from vxbot.bus import TOPIC_IM_MESSAGE
+
+    cfg = make_cfg(tmp_path)
+    bus = MessageBus()
+    bridge = WeComBridge(cfg, bus)
+    inbound = []
+    bus.on(TOPIC_IM_MESSAGE, lambda payload: inbound.append(payload))
+
+    async def fake_download(url, aes_key=None):
+        raise RuntimeError("下载挂了")
+
+    async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
+        return True
+
+    frame = {
+        "body": {
+            "msgid": "m4",
+            "chattype": "single",
+            "msgtype": "mixed",
+            "mixed": {
+                "msg_item": [
+                    {"msgtype": "text", "text": {"content": "处理一下"}},
+                    {"msgtype": "image", "image": {"url": "https://x/1", "aes_key": "a"}},
+                ]
+            },
+        },
+        "headers": {"req_id": "r"},
+    }
+
+    async def scenario():
+        bridge.sdk.download_file = fake_download
+        bridge.sdk.reply_stream = fake_reply_stream
+        await bridge._on_message(frame)
+        await bus.drain()
+
+    asyncio.run(scenario())
+
+    msg = inbound[0]
+    assert msg.attachments == []
+    assert "附件" not in msg.task and "处理一下" in msg.task
+
+
+def test_guess_mime_falls_back_by_kind():
+    assert bridge_mod.guess_mime("photo.png", "file") == "image/png"
+    assert bridge_mod.guess_mime("noext", "image") == "image/png"
+    assert bridge_mod.guess_mime("noext", "file") == "application/octet-stream"
+
+
+def test_bridge_watcher_keeps_stream_alive_then_result_cancels_it(tmp_path):
+    """任务在跑：watcher 周期保活换 stream；结果到达后 watcher 取消并收起气泡。"""
+    from types import SimpleNamespace
+
+    bridge = WeComBridge(make_cfg(tmp_path))
+    bridge.STREAM_REFRESH_INTERVAL = 0.01
+    bridge.STREAM_TTL = 0.01
+    session = StreamSession({"headers": {"req_id": "r"}}, "stream_1", 0.0)
+    sent = []
+
+    async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
+        sent.append((stream_id, content, finish))
+        return True
+
+    async def scenario():
+        bridge.sdk.reply_stream = fake_reply_stream
+        bridge.sessions["m1"] = session
+        session.watcher = asyncio.create_task(bridge._watch_session(session))
+        await asyncio.sleep(0.05)  # 至少跑过一轮 sleep + rotate
+        assert session.switches >= 1
+        await bridge._on_agent_result(SimpleNamespace(msgid="m1", text="答案"))
+        await asyncio.gather(session.watcher, return_exceptions=True)  # watcher 已被取消
+        return session.watcher.cancelled()
+
+    assert asyncio.run(scenario()) is True
+    assert sent[-1][2] is True and "答案" in sent[-1][1]
+
+
+def test_bridge_result_falls_back_to_new_stream(tmp_path):
+    """旧 stream 已被服务端作废时，换新 stream 再发一次最终结果。"""
+    from types import SimpleNamespace
+
+    bridge = WeComBridge(make_cfg(tmp_path))
+    session = StreamSession({"headers": {"req_id": "r"}}, "stream_1", 0.0)
+    sent = []
+
+    async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
+        sent.append((stream_id, content, finish))
+        return len(sent) > 1  # 第一次失败
+
+    async def scenario():
+        bridge.sdk.reply_stream = fake_reply_stream
+        bridge.sessions["m1"] = session
+        await bridge._on_agent_result(SimpleNamespace(msgid="m1", text="答案"))
+
+    asyncio.run(scenario())
+
+    assert len(sent) == 2 and sent[1][0] != "stream_1" and sent[1][2] is True
+
+    # 换 stream 后仍失败：不抛异常、会话已收口（只记录错误日志）
+    session2 = StreamSession({"headers": {"req_id": "r"}}, "stream_9", 0.0)
+
+    async def always_fail(frame, stream_id, content, finish=False, **kwargs):
+        raise RuntimeError("发送失败")
+
+    async def noop(*args, **kwargs):
+        return False
+
+    async def scenario2():
+        bridge.sdk.reply_stream = always_fail
+        bridge._recover_connection = noop
+        bridge._wait_connected = noop
+        bridge.sessions["m9"] = session2
+        await bridge._on_agent_result(SimpleNamespace(msgid="m9", text="答案"))
+
+    asyncio.run(scenario2())
+
+    assert "m9" not in bridge.sessions
+
+
+def test_bridge_progress_event_goes_through_bus(tmp_path):
+    """非 delta 的阶段进度也走 _progress 刷新气泡（管线化后不再由 TaskRunner 直连）。"""
+    from types import SimpleNamespace
+
+    bridge = WeComBridge(make_cfg(tmp_path))
+    bridge.PROGRESS_MIN_INTERVAL = 0.0
+    session = StreamSession({"headers": {"req_id": "r"}}, "stream_1", 0.0)
+    sent = []
+
+    async def fake_reply_stream(frame, stream_id, content, finish=False, **kwargs):
+        sent.append(content)
+        return True
+
+    async def scenario():
+        bridge.sdk.reply_stream = fake_reply_stream
+        bridge.sessions["m1"] = session
+        await bridge._on_agent_progress(
+            SimpleNamespace(msgid="m1", event={"phase": "thinking", "description": "想一下"})
+        )
+        await asyncio.sleep(0.02)
+
+    asyncio.run(scenario())
+
+    assert sent and "想一下" in sent[0]
+
+
+def test_steer_take_pending_returns_unconsumed_items():
+    """收尾取未消费的补充消息，取走即清空（race 窗口不丢消息、不重复投喂）。"""
+    steer = agent_core.Steer()
+    steer.add("补充一")
+    assert steer.take_pending() == ["补充一"]
+    assert steer.take_pending() == []

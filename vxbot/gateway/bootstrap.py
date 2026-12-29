@@ -1,10 +1,14 @@
-"""Gateway P0 运行时装配（issue #53 验收④⑦）：bus + 内核 + 心跳 + token + 渠道。
+"""Gateway 运行时装配（issue #53 / #67）：bus + 内核 + 心跳 + token + 渠道。
 
-- config.gateway.enabled=false（默认）→ 返回 None，零侵入；
-- 心跳由 GatewayHeartbeat 周期发布 gateway.tick（tick_interval 默认 1.0s）；
+issue #67 起 gateway 是**唯一运行形态**（与 CodeMode 工具层绑定），不再有
+`gateway.enabled` 开关、不再从 `config.json` 读 `gateway` 段（存量字段一律忽略）：
+
+- 内核固定加载 `session_ops` + `agent_runner` 两个插件（IM/AgentRunner 唯一入口）；
+- 企微渠道（`gateway.wecom`）在注入 sender 时注册，负责入站映射与出站发送；
+- 心跳由 GatewayHeartbeat 周期发布 gateway.tick（默认 1.0s）；
 - token 登记表落 state_dir/gateway_tokens.json（mode 600，仅存摘要）；
 - 运行时出口 token 取自 VXBOT_GATEWAY_TOKEN 环境变量（不落 config.json），
-  allowed_targets 白名单限制出站目标；sender 由 CLI 注入（生产为 WeComPlugin.send_text）。
+  入站/出站 fail-closed 强校验。
 """
 
 from __future__ import annotations
@@ -22,6 +26,14 @@ from .kernel import GatewayKernel
 from .tokens import TokenRegistry
 
 ENV_GATEWAY_TOKEN = "VXBOT_GATEWAY_TOKEN"
+TOKEN_FILE = "gateway_tokens.json"
+TICK_INTERVAL = 1.0
+
+# 唯一形态固定的内核插件清单（spec 顺序：session_ops 先于 agent_runner）。
+PLUGIN_SPECS: tuple[tuple[str, str], ...] = (
+    ("vxbot.gateway.session_ops", "SessionOps"),
+    ("vxbot.gateway.agent_runner", "AgentRunner"),
+)
 
 
 class GatewayRuntime:
@@ -42,7 +54,7 @@ class GatewayRuntime:
 
     @property
     def plugin_names(self) -> tuple[str, ...]:
-        """内核已加载插件名（CLI 旧加载器据此跳过，避免重复挂载）。"""
+        """内核已加载插件名。"""
         return tuple(self.kernel.plugins)
 
     async def start(self) -> None:
@@ -74,21 +86,17 @@ def build_gateway_runtime(
     bus: EventBus,
     *,
     sender: Sender | None = None,
-    runtime_token: str | None = None,
     im_factory: Any = None,
-) -> GatewayRuntime | None:
-    """按 cfg.gateway 装配运行时；未启用返回 None（默认零侵入）。"""
-    options = getattr(cfg, "gateway", None) or {}
-    if not options.get("enabled"):
-        return None
-    registry = TokenRegistry(Path(cfg.state_dir) / str(options.get("token_file", "gateway_tokens.json")))
+) -> GatewayRuntime:
+    """装配唯一形态的 gateway 运行时（无开关分支，调用即启用）。"""
+    registry = TokenRegistry(Path(cfg.state_dir) / TOKEN_FILE)
     kernel = GatewayKernel(
         bus,
         tokens={spec.token: spec for spec in registry.specs()},
-        enforce_token=bool(options.get("enforce_token", True)),
+        enforce_token=True,
     )
-    kernel.load_from_config(list(options.get("plugins") or []))
-    # P1 装配：向插件注入内核与会话状态（插件未配置时零影响）
+    kernel.load_from_config([{"spec": f"{mod}:{cls}"} for mod, cls in PLUGIN_SPECS])
+    # 向插件注入内核与会话状态
     plugin_map = {name: rec.plugin for name, rec in kernel.plugins.items()}
     for plugin in plugin_map.values():
         if hasattr(plugin, "bind_kernel"):
@@ -101,16 +109,12 @@ def build_gateway_runtime(
         if im_factory is not None and hasattr(agent, "bind_im_factory"):
             agent.bind_im_factory(im_factory)  # ask_user_question / send_user_file 的会话通道
         if not getattr(agent, "runtime_token", ""):
-            agent.runtime_token = runtime_token
+            agent.runtime_token = os.environ.get(ENV_GATEWAY_TOKEN, "")
         if sessions is not None and hasattr(agent, "bind_session_ops"):
             agent.bind_session_ops(sessions)
-    token = runtime_token if runtime_token is not None else os.environ.get(ENV_GATEWAY_TOKEN, "")
-    targets = tuple(str(t) for t in (options.get("allowed_targets") or ()))
-    if options.get("wecom_channel"):
-        # scope 前缀与遗留链路口径一致（f"{wecom_bot_id}:{chat}"），保证切网关后同一会话历史不断
+    if sender is not None:
+        # scope 前缀与企微桥一致（f"{wecom_bot_id}:{chat}"），保证同一会话历史不断
         scope_prefix = str(getattr(cfg, "wecom_bot_id", "") or "wecom")
-        kernel.register(
-            WeComChannel(bus, sender=sender, token=token, allowed_targets=targets, scope_prefix=scope_prefix)
-        )
-    heartbeat = GatewayHeartbeat(bus, interval=float(options.get("tick_interval", 1.0)))
+        kernel.register(WeComChannel(bus, sender=sender, token="", allowed_targets=(), scope_prefix=scope_prefix))
+    heartbeat = GatewayHeartbeat(bus, interval=TICK_INTERVAL)
     return GatewayRuntime(kernel, heartbeat, registry)

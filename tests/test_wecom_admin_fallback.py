@@ -52,14 +52,15 @@ class _FakeBridge:
         return self.ok
 
 
-def _make_plugin(cfg, monkeypatch=None):
-    from vxbot.im.wecom.plugin import WeComPlugin
+def _make_bridge(cfg, ok: bool = True):
+    """出站 sender 现在住在 WeComBridge（遗留 WeComPlugin 已删除）：用假发送替换 _send_proactive。"""
+    from vxbot.im.wecom.bridge import WeComBridge
 
-    bus = EventBus()
-    bridge = _FakeBridge(cfg)
-    plugin = WeComPlugin(bus, cfg)
-    plugin.bridge = bridge  # 替换为假 bridge，避免真实 SDK 通道
-    return plugin
+    bridge = object.__new__(WeComBridge)
+    bridge.cfg = cfg
+    fake = _FakeBridge(cfg, ok)
+    bridge._send_proactive = fake._send_proactive
+    return bridge, fake
 
 
 def _wecom_cfg(tmp_path, **overrides):
@@ -82,46 +83,45 @@ def _wecom_cfg(tmp_path, **overrides):
 def test_send_text_falls_back_to_admin_userid(tmp_path):
     """无显式 chatid：优先用 Config.wecom_admin_userid（兜底投递目标）。"""
     cfg = _wecom_cfg(tmp_path, wecom_admin_userid="boss01")
-    plugin = _make_plugin(cfg)
-    out = asyncio.run(plugin.send_text("定时提醒"))
+    bridge, fake = _make_bridge(cfg)
+    out = asyncio.run(bridge.send_text("定时提醒"))
     assert out == "已发送到企微"
-    assert plugin.bridge.sent == [("boss01", {"msgtype": "markdown", "markdown": {"content": "定时提醒"}})]
+    assert fake.sent == [("boss01", {"msgtype": "markdown", "markdown": {"content": "定时提醒"}})]
 
 
 def test_send_text_falls_back_to_single_allow_from(tmp_path):
     """admin_userid 为空：allow_from 白名单唯一项作为兜底目标。"""
     cfg = _wecom_cfg(tmp_path, wecom_allow_from="only-user")
-    plugin = _make_plugin(cfg)
-    out = asyncio.run(plugin.send_text("hi"))
+    bridge, fake = _make_bridge(cfg)
+    out = asyncio.run(bridge.send_text("hi"))
     assert out == "已发送到企微"
-    assert plugin.bridge.sent[0][0] == "only-user"
+    assert fake.sent[0][0] == "only-user"
     # 多项 / 含 * / 空白项都不构成「唯一项」
     for allow in ("a,b", "*", "a, *", ""):
         cfg2 = _wecom_cfg(tmp_path, wecom_allow_from=allow)
-        plugin2 = _make_plugin(cfg2)
-        out2 = asyncio.run(plugin2.send_text("hi"))
+        bridge2, fake2 = _make_bridge(cfg2)
+        out2 = asyncio.run(bridge2.send_text("hi"))
         assert "错误：缺少企微发送目标" in out2 and "admin_userid" in out2
-        assert plugin2.bridge.sent == []
+        assert fake2.sent == []
 
 
 def test_send_text_explicit_chatid_wins(tmp_path):
     """显式 chatid 优先于任何兜底目标。"""
     cfg = _wecom_cfg(tmp_path, wecom_admin_userid="boss01", wecom_allow_from="other")
-    plugin = _make_plugin(cfg)
-    asyncio.run(plugin.send_text("hi", "chat-9"))
-    assert plugin.bridge.sent[0][0] == "chat-9"
+    bridge, fake = _make_bridge(cfg)
+    asyncio.run(bridge.send_text("hi", "chat-9"))
+    assert fake.sent[0][0] == "chat-9"
 
 
 def test_send_send_failure_and_no_target_error(tmp_path):
     """发送失败返回失败文案；完全无目标时显式报错（不再静默不发）。"""
     cfg = _wecom_cfg(tmp_path, wecom_admin_userid="boss01")
-    plugin = _make_plugin(cfg)
-    plugin.bridge.ok = False
-    assert asyncio.run(plugin.send_text("hi")) == "企微发送失败"
+    bridge, fake = _make_bridge(cfg, ok=False)
+    assert asyncio.run(bridge.send_text("hi")) == "企微发送失败"
 
     empty_cfg = _wecom_cfg(tmp_path)
-    plugin2 = _make_plugin(empty_cfg)
-    out = asyncio.run(plugin2.send_text("hi"))
+    bridge2, _ = _make_bridge(empty_cfg)
+    out = asyncio.run(bridge2.send_text("hi"))
     assert "错误：缺少企微发送目标" in out and "allow_from" in out
 
 

@@ -12,13 +12,12 @@ from pathlib import Path
 
 from ..bus import MessageBus
 from ..config import Config
-from .bootstrap import build_gateway_runtime
+from .bootstrap import TOKEN_FILE, build_gateway_runtime
 from .tokens import TokenRegistry
 
 
 def _token_path(cfg: Config) -> Path:
-    options = getattr(cfg, "gateway", None) or {}
-    return Path(cfg.state_dir) / str(options.get("token_file", "gateway_tokens.json"))
+    return Path(cfg.state_dir) / TOKEN_FILE
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -43,9 +42,6 @@ def cmd_gateway(argv: list[str], *, cfg: Config) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "status":
         runtime = build_gateway_runtime(cfg, MessageBus())
-        if runtime is None:
-            print(json.dumps({"enabled": False}, ensure_ascii=False))
-            return 0
         print(json.dumps({"enabled": True, **runtime.status()}, ensure_ascii=False, default=str))
         return 0
     registry = TokenRegistry(_token_path(cfg))

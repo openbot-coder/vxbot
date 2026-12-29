@@ -1,7 +1,7 @@
-"""CodeMode 工具体系重构测试（v1.0 方案 Step 1/2）。
+"""CodeMode 工具体系测试（issue #67 起为唯一工具体系，无 tool_mode 开关）。
 
-原生面 = subagent + compact + use_skill，其余 20 个工具折入 run_code 沙箱。
-默认 native 模式保持原有 23 工具可见；code 模式收敛为 4 个可见工具。
+原生面 = subagent + compact + use_skill，其余 20 个工具折入 run_code 沙箱；
+模型可见面恒为 4 个工具，旧的 tool_mode 字段不再被读取。
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ def make_cfg(state_dir, **overrides):
         "workdir": str(state_dir),
         "state_dir": state_dir,
         "agent_shell": "auto",
-        "tool_mode": "native",
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -83,20 +82,17 @@ def test_selector_keeps_subagent_compact_and_use_skill_native():
         assert _sandboxed_in_code_mode(None, tool(name)) is True, name
 
 
-def test_native_mode_default_has_no_codemode_and_all_tools(tmp_path):
-    """默认 native：不挂 CodeMode，模型可见全部 23 个工具（原有行为不变）。"""
+def test_codemode_is_always_on(tmp_path):
+    """issue #67：CodeMode 无条件装配，没有 native/code 开关。"""
     cfg = make_cfg(tmp_path)
     agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))
-    assert _has_codemode(agent) is False
-    tools = _offered_tools(cfg)
-    assert len(tools) == 23
-    assert "subagent" in tools and "compact" in tools and "bash" in tools
-    assert "run_code" not in tools
+    assert _has_codemode(agent) is True
+    assert _offered_tools(cfg) == ["compact", "run_code", "subagent", "use_skill"]
 
 
 def test_code_mode_model_facing_is_exactly_four_tools(tmp_path):
     """code 模式：模型可见面恰为 run_code + subagent + compact + use_skill。"""
-    cfg = make_cfg(tmp_path, tool_mode="code")
+    cfg = make_cfg(tmp_path)
     agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))
     assert _has_codemode(agent) is True
     assert _offered_tools(cfg) == ["compact", "run_code", "subagent", "use_skill"]
@@ -104,7 +100,7 @@ def test_code_mode_model_facing_is_exactly_four_tools(tmp_path):
 
 def test_code_mode_capability_params(tmp_path):
     """CodeMode 参数：max_retries=3 / max_tool_calls=100 / resource_limits 灰度值。"""
-    cfg = make_cfg(tmp_path, tool_mode="code")
+    cfg = make_cfg(tmp_path)
     agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))
 
     def find(agent):
@@ -126,43 +122,29 @@ def test_code_mode_capability_params(tmp_path):
     assert cm.allow_final_output is False
 
 
-def test_config_tool_mode_both_load_paths(tmp_path, monkeypatch):
-    """tool_mode 两条装载路径：env（load_config）与 config.json（config_from_config_json）。"""
+def test_legacy_tool_mode_field_is_ignored(tmp_path, monkeypatch):
+    """旧的 tool_mode（env AGENT_TOOL_MODE / config.json agent.tool_mode）一律忽略：不读、不报错。"""
     from vxbot.config import load_config
 
-    # env 路径
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setenv("AGENT_TOOL_MODE", "code")
-    env_cfg = load_config()
-    assert env_cfg.tool_mode == "code"
     monkeypatch.setenv("AGENT_TOOL_MODE", "native")
-    assert load_config().tool_mode == "native"
+    env_cfg = load_config()
+    assert not hasattr(env_cfg, "tool_mode")
     monkeypatch.delenv("AGENT_TOOL_MODE")
-    assert load_config().tool_mode == "native"  # 默认
 
-    # config.json 路径
     data = {
         "provider": {"api_key": "sk-test", "model": "fast"},
-        "wecom": {"bot_id": "bot-x", "secret": "sec-x"},
-        "agent": {"tool_mode": "code"},
+        "wecom": {"bot_id": "bot-x", "secret": "s"},
+        "agent": {"tool_mode": "native"},
     }
     json_cfg = config_from_config_json(data, tmp_path)
-    assert json_cfg.tool_mode == "code"
-    data["agent"]["tool_mode"] = "native"
-    assert config_from_config_json(data, tmp_path).tool_mode == "native"
-    data["agent"].pop("tool_mode")
-    assert config_from_config_json(data, tmp_path).tool_mode == "native"  # 默认
-
-
-def test_config_tool_mode_field_default(tmp_path):
-    """Config 字段默认值：tool_mode=native（安全回滚）。"""
-    cfg = Config(api_key="sk", model="fast", workdir="/tmp", state_dir=tmp_path)
-    assert cfg.tool_mode == "native"
+    assert not hasattr(json_cfg, "tool_mode")
+    assert not hasattr(Config(api_key="sk-test", model="fast", workdir="/tmp", state_dir=tmp_path), "tool_mode")
 
 
 def test_code_instructions_are_orchestration_style(tmp_path):
-    """code 模式 instructions：单一 run_code + Python 编排，含函数目录/坑1/示例；native 保持原样。"""
-    code = build_instructions("bash", tmp_path, tool_mode="code")
+    """instructions：单一 run_code + Python 编排，含函数目录/坑1/示例（唯一形态，无 native 分支）。"""
+    code = build_instructions("bash", tmp_path)
     assert "run_code" in code and "subagent" in code and "compact" in code
     assert "asyncio.gather" in code and "for" in code  # 并发 + 分页示例
     assert "表达式" in code and "不要写赋值" in code  # 坑 1：返回值规则
@@ -178,10 +160,8 @@ def test_code_instructions_are_orchestration_style(tmp_path):
     assert "index.md" in code and "500" in code
     assert "不要把 HTML 源码贴在消息里" in code
 
-    native = build_instructions("bash", tmp_path, tool_mode="native")
-    assert "你是一个编码 Agent。" in native
-    assert "run_code" not in native  # native 不含编排提示
-    assert build_instructions("bash", tmp_path) == native  # 默认 = native
+    assert "你是一个编码 Agent（CodeMode 工具体系）。" in code  # 公共头部仍在
+    assert build_instructions("bash", str(tmp_path)) == code  # 确定性输出
 
 
 def test_code_mode_tool_allowlist_still_effective(tmp_path):
@@ -189,7 +169,7 @@ def test_code_mode_tool_allowlist_still_effective(tmp_path):
 
     白名单只留 subagent 时，模型可见面 = run_code + subagent，被裁掉的工具不进入沙箱函数目录。
     """
-    cfg = make_cfg(tmp_path, tool_mode="code")
+    cfg = make_cfg(tmp_path)
 
     def offered(allowlist):
         seen: dict[str, list[str]] = {}
@@ -217,7 +197,7 @@ def test_code_mode_run_code_concurrent_calls_sandboxed_tool(tmp_path):
     这是重构核心收益的直接验证：一次模型往返编排多个工具、中间结果不进上下文。
     """
     (tmp_path / "probe.txt").write_text("hello", encoding="utf-8")
-    cfg = make_cfg(tmp_path, tool_mode="code")
+    cfg = make_cfg(tmp_path)
     code = "import asyncio\na, b = await asyncio.gather(ls(), ls(path='.'))\nprint('listed')\nlen(a) + len(b)"
     state: dict = {}
 

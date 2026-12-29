@@ -1,11 +1,11 @@
 """企微渠道 Gateway 桥（P0 第 4 块）：eventsource 契约化接入。
 
 定位（决策 1/2/5）：外部世界 ↔ 总线的桥，不承载 SDK 长连接（仍由
-WeComBridge/WeComPlugin 负责），Gateway 侧只做两件事：
+WeComBridge 负责），Gateway 侧只做两件事：
 - 入站映射：遗留 BusPlugin 信封（topic=im.message，payload=InboundMessage）
   转为 GatewayEnvelope 继续在网关侧流转（trace_id 沿用 correlation_id）；
 - 出站发送：listen outbound.notify（JobRunner/AgentRunner 的告警与回复出口），
-  经注入的 sender（生产环境为 WeComPlugin.send_text）发送，结果落 gateway.audit。
+  经注入的 sender（生产环境为 WeComBridge.send_text）发送，结果落 gateway.audit。
 
 fail-closed 边界：
 - 未注入 sender（测试/未配置渠道）→ 拒发并审计，绝不静默吞掉；
@@ -48,7 +48,7 @@ def _send_ok(result: Any) -> bool:
 
 
 class WeComChannel(GatewayPlugin):
-    """企微渠道 eventsource：入站映射 + 出站发送（复用 WeComPlugin.send_text）。"""
+    """企微渠道 eventsource：入站映射 + 出站发送（复用 WeComBridge.send_text）。"""
 
     name = "gateway.wecom"
     role = "eventsource"

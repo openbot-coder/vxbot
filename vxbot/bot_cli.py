@@ -7,7 +7,6 @@
   wiki-ingest     从文件沉淀一条知识到 wiki
   wiki-lint       体检 wiki（孤儿页/断链/过期）
   wiki-graph      重建 wiki 关系图 graph.json
-  compaction-stats 查看压缩治理统计（自检跳过/强制裁剪/摘要成败计数）
   events-fix-ts   清理 events.db 中时间语义损坏的行（ts < 1e9，issue #31）
 """
 
@@ -38,8 +37,6 @@ USAGE = """bot-cli：vxbot 管理命令行
                                      体检 wiki，输出 ERROR/WARN
   bot-cli wiki-graph [--workspace DIR] [--state-dir DIR]
                                      重建 graph.json 并打印统计
-  bot-cli compaction-stats [--workspace DIR] [--state-dir DIR]
-                                     查看压缩治理统计（issue #13）
   bot-cli events-fix-ts [--apply] [--workspace DIR] [--state-dir DIR]
                                      清理 events.db 中 ts < 1e9 的异常行（issue #31；
                                      默认 dry-run，--apply 先备份再删除）
@@ -190,28 +187,6 @@ def cmd_wiki_graph(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_compaction_stats(args: argparse.Namespace) -> int:
-    """读取旧版（自研压缩层）遗留的 compaction_stats.json。
-
-    压缩层已迁至 pydantic-ai-harness，官方通过 Pydantic Logfire 事件与
-    compact_messages span 上报（compaction.strategy / compaction.reclaim 等）。
-    本命令仅用于兼容读取历史统计文件；新统计请查 Logfire。
-    """
-    import json
-
-    path = _state_dir(args) / "compaction_stats.json"
-    try:
-        stats = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except (OSError, ValueError):
-        stats = {}
-    if not stats:
-        print("暂无旧版压缩统计（官方压缩统计请查 Logfire 的 compact_messages span）")
-        return 0
-    for key in sorted(stats):
-        print(f"{key}: {stats[key]}")
-    return 0
-
-
 def cmd_events_fix_ts(args: argparse.Namespace) -> int:
     """issue #31：清理 events.db 中时间语义损坏的异常行。
 
@@ -293,10 +268,6 @@ def main(argv: list[str] | None = None) -> None:
         args = common.parse_args(rest)
         setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
         raise SystemExit(cmd_wiki_graph(args))
-    if command == "compaction-stats":
-        args = common.parse_args(rest)
-        setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
-        raise SystemExit(cmd_compaction_stats(args))
     if command == "events-fix-ts":
         common.add_argument("--apply", action="store_true", help="执行清理（默认 dry-run；先备份再删除）")
         args = common.parse_args(rest)

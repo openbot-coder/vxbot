@@ -12,7 +12,6 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
 from vxbot.agent import core, pai
-from vxbot.bot_cli import cmd_compaction_stats
 from vxbot.bus import EventBus
 from vxbot.capabilities.reply_guard._capability import ReplyGuard
 from vxbot.im.wecom.bridge import StreamSession, WeComBridge
@@ -99,12 +98,6 @@ class TestPai:
 
 
 class TestMiscEdges:
-    def test_bot_cli_bad_stats_file(self, tmp_path: Path, capsys):
-        (tmp_path / "compaction_stats.json").write_text("{bad", encoding="utf-8")
-        args = SimpleNamespace(workspace=str(tmp_path), state_dir=str(tmp_path))
-        assert cmd_compaction_stats(args) == 0
-        assert "暂无旧版压缩统计" in capsys.readouterr().out
-
     def test_reply_guard_notify_callback(self):
         seen: list[dict] = []
         ReplyGuard._notify(lambda ev: seen.append(ev), k=1)
