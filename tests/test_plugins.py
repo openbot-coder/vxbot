@@ -1,51 +1,11 @@
-"""插件实现验收：TaskRunnerPlugin(core) 委托、OutboundDispatcher 路由、WeComPlugin 包装。"""
+"""总线插件验收（唯一形态 = gateway + codemode）：OutboundDispatcher 路由与 WeComBridge 出站 sender。"""
 
 from __future__ import annotations
 
 import asyncio
-import types
 
 from vxbot.bus import EventBus
-from vxbot.plugins import OutboundDispatcher, TaskRunnerPlugin
-
-
-def make_cfg():
-    return types.SimpleNamespace(
-        api_key="sk-test",
-        base_url=None,
-        model="fast",
-        provider_name="openai",
-        temperature=0,
-        max_steps=3,
-        bash_timeout=10,
-        output_limit=8000,
-        workdir=".",
-        state_dir=".",
-        agent_shell="auto",
-        wecom_max_concurrency=2,
-        wecom_task_timeout=0,
-        compaction_fraction=0.85,
-        context_window=128000,
-        max_import_rounds=100,
-        min_keep_rounds=50,
-        wiki_stale_days=90,
-        wiki_min_trust="unverified",
-        web_proxy="",
-        web_timeout=30,
-        web_search_engine="bing",
-        web_max_bytes=1000,
-        web_max_chars=1000,
-        web_allow_local=False,
-        subagent_max_steps=10,
-    )
-
-
-def test_task_runner_plugin_is_core_and_delegates():
-    bus = EventBus()
-    plugin = TaskRunnerPlugin(bus, make_cfg())
-    assert plugin.core and plugin.name == "task_runner"
-    assert plugin.runner is not None
-    assert plugin.topics == ()
+from vxbot.plugins import OutboundDispatcher
 
 
 def test_outbound_dispatcher_routes_by_target(tmp_path):

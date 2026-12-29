@@ -6,7 +6,7 @@ import asyncio
 from types import SimpleNamespace
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
 from vxbot.agent.core import _is_compaction_assertion, run_agent
@@ -169,20 +169,15 @@ def test_remember_build_graph_failure_degrades(tmp_path, monkeypatch):
         subagent_max_steps=20,
     )
 
+    from tests._cm import tool_script_message
+
     calls = {"n": 0}
 
     def scripted(messages, info):
         calls["n"] += 1
         if calls["n"] == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="remember",
-                        args={"title": "降级测试", "content": "正文内容", "t": "lesson"},
-                        tool_call_id="c1",
-                    )
-                ]
-            )
+            # CodeMode（唯一工具体系）：remember 是 run_code 沙箱函数
+            return tool_script_message("remember", {"title": "降级测试", "content": "正文内容", "t": "lesson"})
         return ModelResponse(parts=[TextPart(content="完成")])
 
     agent = pai_mod.build_agent(cfg, model=FunctionModel(function=scripted))

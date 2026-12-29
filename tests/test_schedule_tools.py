@@ -6,9 +6,10 @@ import asyncio
 import time
 from types import SimpleNamespace
 
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
+from tests._cm import tool_script_message
 from vxbot.bus import EventBus
 from vxbot.bus.events import EventStore
 from vxbot.plugins.scheduler import SchedulerPlugin, get_current_scheduler
@@ -67,7 +68,7 @@ def run_tool(name, args, cfg, deps=None, tmp_path=None):
     def scripted(messages, info):
         calls["n"] += 1
         if calls["n"] == 1:
-            return ModelResponse(parts=[ToolCallPart(tool_name=name, args=args, tool_call_id="c1")])
+            return tool_script_message(name, args)
         return ModelResponse(parts=[TextPart(content="完成")])
 
     agent = build_agent(cfg, model=FunctionModel(function=scripted))
@@ -145,16 +146,13 @@ def test_list_empty(tmp_path):
     assert "暂无" in texts
 
 
-def test_wecom_plugin_sender(tmp_path):
-    from vxbot.im.wecom.plugin import WeComPlugin
-    from vxbot.plugins import OutboundDispatcher
+def test_wecom_bridge_sender(tmp_path):
+    """企微出站 sender 已随遗留 WeComPlugin 删除，收敛到 WeComBridge.send_text。"""
+    from vxbot.im.wecom.bridge import WeComBridge
 
     cfg = make_cfg(tmp_path)
     bus = EventBus()
-    bus.register(OutboundDispatcher(bus))
-    plugin = WeComPlugin(bus, cfg)
-    assert "wecom" in bus._plugins["outbound_dispatcher"]._channels
-    assert "wecom:chat" in bus._plugins["outbound_dispatcher"]._channels
+    bridge = WeComBridge(cfg, bus)
 
     sent = []
 
@@ -162,13 +160,14 @@ def test_wecom_plugin_sender(tmp_path):
         sent.append((target, body))
         return True
 
-    plugin.bridge._send_proactive = fake_send
-    out = asyncio.run(plugin.send_text("hello", "chat1"))
+    bridge._send_proactive = fake_send
+    out = asyncio.run(bridge.send_text("hello", "chat1"))
     assert "已发送" in out and sent[0][0] == "chat1"
 
-    # 无目标
-    plugin.bridge.cfg.wecom_admin_userid = ""
-    out2 = asyncio.run(plugin.send_text("hello"))
+    # 无目标（无 chatid、无 admin_userid、allow_from 非唯一项）
+    cfg.wecom_admin_userid = ""
+    cfg.wecom_allow_from = ""
+    out2 = asyncio.run(bridge.send_text("hello"))
     assert "错误" in out2
 
 
@@ -201,5 +200,13 @@ def test_events_save_load_delete(tmp_path):
         store.close()
 
 
-def test_get_current_scheduler():
-    assert get_current_scheduler() is not None  # 前面测试创建过
+def test_get_current_scheduler(tmp_path):
+    """SchedulerPlugin 构造即登记为进程当前调度器（工具层经它访问），不依赖用例执行顺序。"""
+    import vxbot.plugins.scheduler as smod
+
+    orig = smod._current_scheduler
+    try:
+        plugin = SchedulerPlugin(EventBus(), workdir=tmp_path)
+        assert get_current_scheduler() is plugin
+    finally:
+        smod._current_scheduler = orig

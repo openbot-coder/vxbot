@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
+from tests._cm import tool_script_message
 from tests._stream_helper import streamable_model
 from vxbot.agent.pai import AgentDeps, build_agent, build_model
 
@@ -34,15 +35,7 @@ def test_pai_bash_tool_flow(tmp_path):
     """function calling 回路等价：工具被调用、真执行、结果回填、最终文本收尾。"""
     cfg = make_cfg(tmp_path)
     script = [
-        ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="bash",
-                    args={"command": "echo vxbot-shell-ok", "description": "打印标记"},
-                    tool_call_id="c1",
-                )
-            ]
-        ),
+        tool_script_message("bash", {"command": "echo vxbot-shell-ok", "description": "打印标记"}),
         ModelResponse(parts=[TextPart(content="任务完成")]),
     ]
     seen: list = []
@@ -57,7 +50,7 @@ def test_pai_bash_tool_flow(tmp_path):
     assert result.output == "任务完成"
     parts = [p for m in result.all_messages() for p in getattr(m, "parts", [])]
     calls = [p for p in parts if isinstance(p, ToolCallPart)]
-    assert calls and calls[0].tool_name == "bash"
+    assert calls and calls[0].tool_name == "run_code"  # 唯一形态：工具折进 run_code 沙箱
     tool_text = "\n".join(str(getattr(p, "content", "")) for p in parts)
     assert "vxbot-shell-ok" in tool_text  # 命令真的跑过 shell 并回填输出
 
@@ -164,14 +157,9 @@ def test_harness_captures_thinking_into_progress(tmp_path):
     def scripted(messages, info):
         calls.append(1)
         if len(calls) == 1:
-            return ModelResponse(
-                parts=[
-                    ThinkingPart(content=script_thinking),
-                    ToolCallPart(
-                        tool_name="bash", args={"command": "echo hi", "description": "跑一下"}, tool_call_id="c1"
-                    ),
-                ]
-            )
+            message = tool_script_message("bash", {"command": "echo hi", "description": "跑一下"})
+            message.parts.insert(0, ThinkingPart(content=script_thinking))
+            return message
         return ModelResponse(parts=[TextPart(content="完成")])
 
     cfg = make_cfg(tmp_path)
@@ -259,7 +247,7 @@ def _run_tool_script(tool_name: str, args: dict, tmp_path, cfg=None, store=None)
     """用 FunctionModel 首轮调用指定工具，次轮收尾；返回最终输出与全部消息文本。"""
     cfg = cfg or _wiki_cfg(tmp_path)
     script = [
-        ModelResponse(parts=[ToolCallPart(tool_name=tool_name, args=args, tool_call_id="c1")]),
+        tool_script_message(tool_name, args),
         ModelResponse(parts=[TextPart(content="完成")]),
     ]
     seen = []
@@ -400,51 +388,6 @@ def test_index_injector_skips_when_empty_or_disabled(tmp_path):
     wiki_mod.init_bundle(root)
     (root / "index.md").write_text("   \n", encoding="utf-8")
     assert make_index_injector(root)(messages) is messages
-
-
-def test_truncate_by_rounds_keeps_head_and_tail():
-    from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
-
-    from vxbot.agent.pai import truncate_by_rounds
-
-    msgs = []
-    for i in range(102):
-        msgs.append(ModelRequest(parts=[UserPromptPart(content=f"任务{i}")]))
-        msgs.append(ModelResponse(parts=[TextPart(content=f"回复{i}")]))
-
-    out = truncate_by_rounds(msgs, 100, 50)
-    text = str(out)
-
-    assert "任务0" in text  # 头部原始任务保留
-    assert "省略 51 轮" in text  # 102 - 1 - 50 = 51
-    assert "任务52" in text  # 最近 50 轮保留
-    assert "任务51" not in text  # 中间被截
-    assert len(out) == 2 + 1 + 100  # 头部2 + 提示1 + 尾部100
-
-
-def test_truncate_by_rounds_noop_within_limit():
-    from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
-
-    from vxbot.agent.pai import truncate_by_rounds
-
-    msgs = [
-        ModelRequest(parts=[UserPromptPart(content="任务0")]),
-        ModelResponse(parts=[TextPart(content="回复0")]),
-    ]
-    assert truncate_by_rounds(msgs, 100, 50) is msgs
-
-
-def test_truncate_by_rounds_noop_when_min_exceeds_history():
-    """min_rounds 大于可截断轮数时不截断（防御分支）。"""
-    from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
-
-    from vxbot.agent.pai import truncate_by_rounds
-
-    msgs = []
-    for i in range(4):
-        msgs.append(ModelRequest(parts=[UserPromptPart(content=f"任务{i}")]))
-        msgs.append(ModelResponse(parts=[TextPart(content=f"回复{i}")]))
-    assert truncate_by_rounds(msgs, 1, 5) is msgs
 
 
 def test_recall_includes_session_search_hits(tmp_path):

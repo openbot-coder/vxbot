@@ -227,22 +227,16 @@ async def test_progress_cb_skips_without_msgid_and_im_kwargs_noop_without_factor
 
 def test_bootstrap_injects_im_factory_and_scope_prefix(tmp_path):
     """bootstrap 负责把会话通道工厂与 scope 前缀接到网关插件上（config 里放不了 callable）。"""
-    cfg = SimpleNamespace(
-        state_dir=str(tmp_path),
-        wecom_bot_id="bot-A",
-        gateway={
-            "enabled": True,
-            "enforce_token": False,
-            "tick_interval": 1.0,
-            "wecom_channel": True,
-            "plugins": [{"spec": "vxbot.gateway.agent_runner:AgentRunner", "enabled": True}],
-        },
-    )
-    runtime = build_gateway_runtime(cfg, EventBus(), sender=None, im_factory="FACTORY")
-    assert runtime is not None
+    cfg = SimpleNamespace(state_dir=str(tmp_path), wecom_bot_id="bot-A")
+    runtime = build_gateway_runtime(cfg, EventBus(), sender="SENDER", im_factory="FACTORY")
     agent = runtime.kernel.plugins["gateway.agent_runner"].plugin
     assert agent.im_factory == "FACTORY"
+    # scope 前缀与企微桥一致（f"{wecom_bot_id}:{chat}"），保证同一会话历史不断
     assert runtime.kernel.plugins["gateway.wecom"].plugin.scope_prefix == "bot-A"
+    # 未注入 sender 时不注册企微渠道（无 SDK 长连接时不挂出站入口）
+    no_channel = build_gateway_runtime(cfg, EventBus())
+    assert "gateway.wecom" not in no_channel.plugin_names
+    assert set(runtime.plugin_names) == {"gateway.session_ops", "gateway.agent_runner", "gateway.wecom"}
 
 
 @asyncio_case

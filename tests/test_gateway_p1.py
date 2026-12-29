@@ -504,20 +504,9 @@ def test_effective_auth_fallback():
 
 
 def test_bootstrap_p1_binding():
-    cfg = SimpleNamespace(
-        state_dir="/tmp/vxbot-p1-state",
-        gateway={
-            "enabled": True,
-            "enforce_token": True,
-            "wecom_channel": True,
-            "plugins": [
-                {"spec": "vxbot.gateway.session_ops:SessionOps", "enabled": True},
-                {"spec": "vxbot.gateway.agent_runner:AgentRunner", "enabled": True},
-            ],
-        },
-    )
-    runtime = build_gateway_runtime(cfg, EventBus(), runtime_token=RT_TOKEN)
-    assert runtime is not None
+    """issue #67：内核插件固定 session_ops + agent_runner，bootstrap 负责绑内核与会话状态。"""
+    cfg = SimpleNamespace(state_dir="/tmp/vxbot-p1-state", wecom_bot_id="bot-P")
+    runtime = build_gateway_runtime(cfg, EventBus(), sender="SENDER")
     plugins = {name: rec.plugin for name, rec in runtime.kernel.plugins.items()}
     assert isinstance(plugins["gateway.session_ops"], SessionOps)
     assert isinstance(plugins["gateway.agent_runner"], AgentRunner)

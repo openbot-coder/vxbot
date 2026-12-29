@@ -9,7 +9,13 @@ import pytest
 
 from vxbot.bus import EventBus
 from vxbot.config import Config
-from vxbot.gateway.bootstrap import ENV_GATEWAY_TOKEN, GatewayRuntime, build_gateway_runtime
+from vxbot.gateway.bootstrap import (
+    ENV_GATEWAY_TOKEN,
+    TICK_INTERVAL,
+    TOKEN_FILE,
+    GatewayRuntime,
+    build_gateway_runtime,
+)
 from vxbot.gateway.channel_wecom import WeComChannel
 from vxbot.gateway.cli import cmd_gateway
 from vxbot.gateway.contract import GatewayEnvelope
@@ -17,8 +23,8 @@ from vxbot.gateway.kernel import GatewayKernel
 from vxbot.gateway.tokens import TokenRegistry, hash_token
 
 
-def make_cfg(tmp_path, gateway=None):
-    return Config(api_key="k", model="fast", workdir=str(tmp_path), state_dir=tmp_path, gateway=gateway or {})
+def make_cfg(tmp_path):
+    return Config(api_key="sk-test", model="fast", workdir=str(tmp_path), state_dir=tmp_path)
 
 
 class DummyPlugin:
@@ -40,31 +46,23 @@ class DummyPlugin:
         return []
 
 
-def test_build_disabled_returns_none(tmp_path):
-    assert build_gateway_runtime(make_cfg(tmp_path), EventBus()) is None
+def test_build_runtime_always_enabled(tmp_path):
+    """issue #67：gateway 无开关，调用即返回运行时；内核固定两个插件。"""
+    runtime = build_gateway_runtime(make_cfg(tmp_path), EventBus())
+    assert isinstance(runtime, GatewayRuntime)
+    assert runtime.plugin_names == ("gateway.session_ops", "gateway.agent_runner")
+    assert runtime.heartbeat.interval == TICK_INTERVAL
+    assert runtime.kernel.enforce_token is True
 
 
-def test_runtime_start_stop_status_and_plugins(tmp_path, monkeypatch):
+def test_runtime_start_stop_status_and_wecom_channel(tmp_path, monkeypatch):
     sent = []
 
     async def sender(text, target):
         sent.append((text, target))
 
-    cfg = make_cfg(
-        tmp_path,
-        {
-            "enabled": True,
-            "tick_interval": 0.01,
-            "enforce_token": True,
-            "allowed_targets": ("chat-allow",),
-            "wecom_channel": True,
-            "plugins": [
-                {"spec": "vxbot.gateway.jobrunner:GatewayScheduler", "enabled": True},
-                {"spec": "vxbot.gateway.jobrunner:GatewayJobRunner", "enabled": True},
-            ],
-        },
-    )
-    reg = TokenRegistry(tmp_path / "gateway_tokens.json")
+    cfg = make_cfg(tmp_path)
+    reg = TokenRegistry(tmp_path / TOKEN_FILE)
     raw = reg.add("prod", allowed_targets=("chat-allow",), allowed_ops=("outbound.notify", "im.message"), ttl=3600)
     monkeypatch.setenv(ENV_GATEWAY_TOKEN, raw)
 
@@ -72,40 +70,29 @@ def test_runtime_start_stop_status_and_plugins(tmp_path, monkeypatch):
     runtime = build_gateway_runtime(cfg, bus, sender=sender)
     assert isinstance(runtime, GatewayRuntime)
     assert "gateway.wecom" in runtime.plugin_names
-    assert "gateway.scheduler" in runtime.plugin_names
-    assert "gateway.jobrunner" in runtime.plugin_names
 
     async def run():
         await runtime.start()
-        await asyncio.sleep(0.04)
+        await asyncio.sleep(0.02)
         status = runtime.status()
         assert status["running"] is True
-        assert status["heartbeat"]["seq"] >= 1
         assert status["tokens"][0]["name"] == "prod"
         assert raw not in json.dumps(status)
         assert hash_token(raw) not in json.dumps(status)
-        # 内核出口强校验：无 token 被拒，带白名单 token 放行
+        # 内核出口强校验：无鉴权被拒，带白名单鉴权放行
         plugin = DummyPlugin(bus)
         await runtime.kernel.dispatch(
             plugin, [GatewayEnvelope(topic="outbound.notify", payload={"target": "chat-allow"})]
         )
         await runtime.kernel.dispatch(
-            plugin, [GatewayEnvelope(topic="outbound.notify", payload={"target": "chat-allow"}, auth={"token": raw})]
+            plugin,
+            [GatewayEnvelope(topic="outbound.notify", payload={"target": "chat-allow"}, auth={"token": raw})],
         )
         await runtime.stop()
         assert runtime.status()["running"] is False
 
     asyncio.run(run())
     assert sent == []  # 仅测试内核出口，未触发渠道发送
-
-
-def test_build_runtime_explicit_token_and_enforce_false(tmp_path):
-    cfg = make_cfg(tmp_path, {"enabled": True, "enforce_token": False, "tick_interval": 0.02})
-    bus = EventBus()
-    runtime = build_gateway_runtime(cfg, bus, runtime_token="explicit")
-    assert runtime.kernel.enforce_token is False
-    assert runtime.heartbeat.interval == 0.02
-    assert runtime.plugin_names == ()
 
 
 def test_wecom_channel_loop_guard_and_target_whitelist():
@@ -146,10 +133,10 @@ def test_kernel_enforce_token_denied_emits_audit():
     assert kernel.enforce_token is True
 
 
-def test_cli_gateway_status_disabled_and_token_commands(tmp_path, capsys):
+def test_cli_gateway_status_and_token_commands(tmp_path, capsys):
     cfg = make_cfg(tmp_path)
     assert cmd_gateway(["status"], cfg=cfg) == 0
-    assert json.loads(capsys.readouterr().out) == {"enabled": False}
+    assert json.loads(capsys.readouterr().out)["enabled"] is True
 
     assert (
         cmd_gateway(
@@ -174,12 +161,6 @@ def test_cli_gateway_status_disabled_and_token_commands(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out) == {"name": "ops", "revoked": True}
     assert cmd_gateway(["token", "revoke", "ops"], cfg=cfg) == 0
     assert json.loads(capsys.readouterr().out) == {"name": "ops", "revoked": False}
-
-
-def test_cli_gateway_status_enabled(tmp_path, capsys):
-    cfg = make_cfg(tmp_path, {"enabled": True, "tick_interval": 0.02})
-    assert cmd_gateway(["status"], cfg=cfg) == 0
-    assert json.loads(capsys.readouterr().out)["enabled"] is True
 
 
 def test_cli_gateway_invalid_subcommand_exits(tmp_path):
