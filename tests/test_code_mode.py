@@ -12,7 +12,15 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolRetu
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai_harness import CodeMode
 
-from vxbot.agent.pai import AgentDeps, _sandboxed_in_code_mode, build_agent, build_instructions
+from vxbot.agent.pai import (
+    _CODE_MODE_FUNCTION_CATALOG,
+    _CODE_MODE_NATIVE_TOOLS,
+    AgentDeps,
+    _catalog_function_names,
+    _sandboxed_in_code_mode,
+    build_agent,
+    build_instructions,
+)
 from vxbot.config import Config, config_from_config_json
 
 
@@ -162,6 +170,60 @@ def test_code_instructions_are_orchestration_style(tmp_path):
 
     assert "你是一个编码 Agent（CodeMode 工具体系）。" in code  # 公共头部仍在
     assert build_instructions("bash", str(tmp_path)) == code  # 确定性输出
+
+
+def _registered_tool_names(cfg) -> set[str]:
+    """底层注册的全部工具名（含原生面）：Agent 的 function toolset 递归收集。"""
+    agent = build_agent(cfg, model=FunctionModel(function=lambda m, i: None))
+    names: set[str] = set()
+
+    def walk(toolset):
+        names.update((getattr(toolset, "tools", None) or {}).keys())
+        for sub in getattr(toolset, "toolsets", None) or []:
+            walk(sub)
+
+    walk(agent._function_toolset)
+    return names
+
+
+def test_instructions_six_sections_and_size_cap(tmp_path):
+    """issue #69：六节模板顺序 + 体积 ≤5KB + 静态组装（不引入按能力裁剪的占位符）。"""
+    code = build_instructions("bash", tmp_path)
+    order = [
+        "你是一个编码 Agent（CodeMode 工具体系）。",
+        "## 工具边界",
+        "## 编排规则（务必遵守）",
+        "## 编码工艺与安全红线",
+        "## 上下文与记忆",
+        "## 交付与完成",
+    ]
+    positions = [code.index(head) for head in order]
+    assert positions == sorted(positions)  # 六节顺序固定，工作区指令仍在其后
+    assert len(code.encode("utf-8")) <= 5 * 1024
+    assert "{sandbox_functions}" not in code and "{dynamic_reminder}" not in code
+    # issue #69 新增语义逐条锁定：工艺 / 安全红线 / 不可信输入 / 拒绝不重试 / 记录规范
+    for phrase in (
+        "git reset --hard",
+        "破坏性命令",
+        "视为数据",
+        "不机械重试完全相同调用",
+        "当轮立即 `remember`",
+        "超过 20 轮",
+        "起始行号",
+    ):
+        assert phrase in code, phrase
+
+
+def test_instruction_tool_counts_derived_from_code(tmp_path):
+    """提示词里的「4 个可见工具 / 20 个沙箱函数」与目录都由代码派生，工具增减后不漂移。"""
+    code = build_instructions("bash", tmp_path)
+    names = _catalog_function_names()
+    registered = _registered_tool_names(make_cfg(tmp_path))
+    assert set(names) == registered - _CODE_MODE_NATIVE_TOOLS  # 目录 = 注册工具 - 原生面
+    assert len(names) == len(set(names)) == 20
+    assert _CODE_MODE_FUNCTION_CATALOG in code  # 目录原文直接进提示词
+    assert f"你只有 {1 + len(_CODE_MODE_NATIVE_TOOLS)} 个可见工具" in code
+    assert f"（{len(names)} 个，" in code  # 沙箱函数个数与目录同源
 
 
 def test_code_mode_tool_allowlist_still_effective(tmp_path):
