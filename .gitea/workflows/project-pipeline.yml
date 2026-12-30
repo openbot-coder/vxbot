@@ -19,11 +19,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOSITORY: ${{ github.repository }}
-          REF: ${{ github.head_ref || github.ref }}
+          # PR 合并后源分支已删除，改用 base_ref(develop) 避免 couldn't find remote ref
+          REF: ${{ github.event.pull_request.merged == true && github.base_ref || github.head_ref || github.ref }}
         run: |
           git init .
-          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
-            fetch --depth 1 "https://git.vxquant.com/${REPOSITORY}.git" "$REF"
+          ok=0
+          for i in 1 2 3; do
+            if git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            fetch --depth 1 "https://git.vxquant.com/${REPOSITORY}.git" "$REF"; then
+              ok=1; break
+            fi
+            echo "checkout attempt $i failed for $REF"; sleep $((i * 3))
+          done
+          [ "$ok" = 1 ] || { echo "checkout failed after 3 attempts for $REF"; exit 1; }
           git checkout FETCH_HEAD
 
       - name: Run pipeline state machine
