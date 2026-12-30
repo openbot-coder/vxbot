@@ -8,7 +8,8 @@ issue #67 起 gateway 是**唯一运行形态**（与 CodeMode 工具层绑定�
 - 心跳由 GatewayHeartbeat 周期发布 gateway.tick（默认 1.0s）；
 - token 登记表落 state_dir/gateway_tokens.json（mode 600，仅存摘要）；
 - 运行时出口 token 取自 VXBOT_GATEWAY_TOKEN 环境变量（不落 config.json），
-  入站/出站 fail-closed 强校验。
+  入站/出站 fail-closed 强校验；企微渠道的入站信封与 agent.runtime_token 同源取
+  该 token（issue #72：硬编码空串会让每条企微消息被出口 fail-closed 拒掉）。
 """
 
 from __future__ import annotations
@@ -90,6 +91,9 @@ def build_gateway_runtime(
 ) -> GatewayRuntime:
     """装配唯一形态的 gateway 运行时（无开关分支，调用即启用）。"""
     registry = TokenRegistry(Path(cfg.state_dir) / TOKEN_FILE)
+    # 运行时 token 单一来源：插件出站（agent_runner）与渠道入站（WeComChannel）同源，
+    # 保持 fail-closed 不放宽（issue #72）。
+    runtime_token = os.environ.get(ENV_GATEWAY_TOKEN, "")
     kernel = GatewayKernel(
         bus,
         tokens={spec.token: spec for spec in registry.specs()},
@@ -109,12 +113,14 @@ def build_gateway_runtime(
         if im_factory is not None and hasattr(agent, "bind_im_factory"):
             agent.bind_im_factory(im_factory)  # ask_user_question / send_user_file 的会话通道
         if not getattr(agent, "runtime_token", ""):
-            agent.runtime_token = os.environ.get(ENV_GATEWAY_TOKEN, "")
+            agent.runtime_token = runtime_token
         if sessions is not None and hasattr(agent, "bind_session_ops"):
             agent.bind_session_ops(sessions)
     if sender is not None:
         # scope 前缀与企微桥一致（f"{wecom_bot_id}:{chat}"），保证同一会话历史不断
         scope_prefix = str(getattr(cfg, "wecom_bot_id", "") or "wecom")
-        kernel.register(WeComChannel(bus, sender=sender, token="", allowed_targets=(), scope_prefix=scope_prefix))
+        kernel.register(
+            WeComChannel(bus, sender=sender, token=runtime_token, allowed_targets=(), scope_prefix=scope_prefix)
+        )
     heartbeat = GatewayHeartbeat(bus, interval=TICK_INTERVAL)
     return GatewayRuntime(kernel, heartbeat, registry)

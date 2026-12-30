@@ -166,3 +166,96 @@ def test_cli_gateway_status_and_token_commands(tmp_path, capsys):
 def test_cli_gateway_invalid_subcommand_exits(tmp_path):
     with pytest.raises(SystemExit):
         cmd_gateway(["token", "unknown"], cfg=make_cfg(tmp_path))
+
+
+def _wecom_inbound(text: str = "在吗"):
+    from vxbot.im.base import InboundMessage
+
+    return InboundMessage(chat="vex1023", user="vex1023", text=text, task=text, msgid="m1")
+
+
+def test_wecom_channel_inbound_token_follows_runtime_token(tmp_path, monkeypatch):
+    """issue #72：企微渠道入站信封带运行时 token，能过出口鉴权并触发 agent_runner。
+
+    rc5（issue #67 精简重构）曾把 WeComChannel 的 token 硬编码成 ""，导致每条企微入站
+    `im.message` 信封缺 token，被 kernel.dispatch 出口 fail-closed 拒掉（agent_runner
+    只收到 auth_denied / event_ignored 审计，用户消息无响应）。
+    """
+    from vxbot.gateway.channel_wecom import TOPIC_IM_MESSAGE
+    from vxbot.gateway.jobrunner import TOPIC_GATEWAY_AUDIT
+
+    raw = TokenRegistry(tmp_path / TOKEN_FILE).add(
+        "runtime", allowed_targets=("vex1023",), allowed_ops=("im.message", "outbound.notify"), ttl=3600
+    )
+    monkeypatch.setenv(ENV_GATEWAY_TOKEN, raw)
+    sent: list[tuple[str, str]] = []
+
+    async def sender(text, target):
+        sent.append((text, target))
+        return True
+
+    bus = EventBus()
+    runtime = build_gateway_runtime(make_cfg(tmp_path), bus, sender=sender)
+    channel = runtime.kernel.plugins["gateway.wecom"].plugin
+    agent = runtime.kernel.plugins["gateway.agent_runner"].plugin
+    assert channel.token == raw  # 渠道 token 与 agent.runtime_token 同源（VXBOT_GATEWAY_TOKEN）
+    assert agent.runtime_token == raw
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_runner(text, cfg, *, scope, im=None, on_progress=None, attachments=None):
+        calls.append((text, scope))
+        return "完整回答"
+
+    agent.runner = fake_runner
+    audits: list[dict] = []
+    bus.on(TOPIC_GATEWAY_AUDIT, lambda env: audits.append(env.payload))
+
+    async def run():
+        await runtime.start()
+        await asyncio.sleep(0)
+        bus.emit(TOPIC_IM_MESSAGE, _wecom_inbound("在吗"))  # 遗留形态（总线 payload 无 token）
+        await asyncio.sleep(0.1)
+        await runtime.stop()
+
+    asyncio.run(run())
+    assert calls == [("在吗", calls[0][1])] and calls[0][1].endswith(":vex1023")  # 任务真的跑了
+    assert not [a for a in audits if a.get("kind") == "auth_denied"]  # 出口没有再拒收
+    assert sent == [("完整回答", "vex1023")]  # 结果经 outbound.notify 回到会话
+
+
+def test_wecom_channel_without_runtime_token_still_fail_closed(tmp_path, monkeypatch):
+    """issue #72 反向用例：未配置 VXBOT_GATEWAY_TOKEN 时维持 fail-closed，inbound 仍被拒。"""
+    from vxbot.gateway.channel_wecom import TOPIC_IM_MESSAGE
+    from vxbot.gateway.jobrunner import TOPIC_GATEWAY_AUDIT
+
+    TokenRegistry(tmp_path / TOKEN_FILE).add(
+        "runtime", allowed_targets=("vex1023",), allowed_ops=("im.message", "outbound.notify"), ttl=3600
+    )
+    monkeypatch.delenv(ENV_GATEWAY_TOKEN, raising=False)
+    bus = EventBus()
+    runtime = build_gateway_runtime(make_cfg(tmp_path), bus, sender=lambda text, target: True)
+    agent = runtime.kernel.plugins["gateway.agent_runner"].plugin
+    assert runtime.kernel.plugins["gateway.wecom"].plugin.token == ""
+    assert agent.runtime_token == ""
+
+    calls: list[str] = []
+
+    async def fake_runner(text, cfg, **kw):
+        calls.append(text)
+        return "不应被调用"
+
+    agent.runner = fake_runner
+    audits: list[dict] = []
+    bus.on(TOPIC_GATEWAY_AUDIT, lambda env: audits.append(env.payload))
+
+    async def run():
+        await runtime.start()
+        await asyncio.sleep(0)
+        bus.emit(TOPIC_IM_MESSAGE, _wecom_inbound("在吗"))
+        await asyncio.sleep(0.1)
+        await runtime.stop()
+
+    asyncio.run(run())
+    assert calls == []  # 没 token 就不许进 agent_runner
+    assert any(a.get("kind") == "auth_denied" and "缺少 token" in str(a.get("reason")) for a in audits)
