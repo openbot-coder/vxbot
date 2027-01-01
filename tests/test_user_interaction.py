@@ -16,10 +16,9 @@ from types import SimpleNamespace
 import pytest
 
 from vxbot.agent.core import run_agent
-from vxbot.agent.runner import TaskRunner
 from vxbot.agent.tools import interact
 from vxbot.bus import TOPIC_IM_MESSAGE, MessageBus
-from vxbot.im.base import InboundMessage, MediaRef, QuestionBoard, format_answer
+from vxbot.im.base import MediaRef, QuestionBoard, format_answer
 from vxbot.im.wecom import outbound as outbound_mod
 from vxbot.im.wecom.bridge import WeComBridge
 from vxbot.im.wecom.outbound import (
@@ -546,99 +545,16 @@ def test_bridge_consumes_answer_for_pending_question(tmp_path):
     assert any("已收到回答" in content for _, content, _ in bridge.sdk.reply_streams)
 
 
-def test_runner_injects_im_channel(tmp_path, monkeypatch):
-    from vxbot.agent import runner as runner_mod
-
-    captured = {}
-
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        captured["im"] = im
-        return "ok"
-
-    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
-    marker = object()
-
-    async def scenario():
-        cfg = make_cfg(tmp_path)
-        bus = MessageBus()
-        TaskRunner(cfg, bus, im_factory=lambda msg: marker)
-        bus.emit(
-            TOPIC_IM_MESSAGE,
-            InboundMessage(chat="c", user="u", text="t", task="t", msgid="m"),
-        )
-        await bus.drain()
-
-    asyncio.run(scenario())
-    assert captured["im"] is marker
-
-
-def test_runner_without_factory_passes_none(tmp_path, monkeypatch):
-    from vxbot.agent import runner as runner_mod
-
-    captured = {"im": "unset"}
-
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        captured["im"] = im
-        return "ok"
-
-    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
-
-    async def scenario():
-        cfg = make_cfg(tmp_path)
-        bus = MessageBus()
-        TaskRunner(cfg, bus)
-        bus.emit(
-            TOPIC_IM_MESSAGE,
-            InboundMessage(chat="c", user="u", text="t", task="t", msgid="m"),
-        )
-        await bus.drain()
-
-    asyncio.run(scenario())
-    assert captured["im"] is None
-
-
-def test_runner_passes_chat_scope(tmp_path, monkeypatch):
-    """run_agent 的 scope 应是 channel+chat：同会话追问续接同一份历史（短期记忆）。"""
-    from vxbot.agent import runner as runner_mod
-
-    captured = {"scopes": []}
-
-    async def fake_agent(task, cfg, on_progress=None, attachments=None, steer=None, im=None, scope=None):
-        captured["scopes"].append(scope)
-        return "ok"
-
-    monkeypatch.setattr(runner_mod, "run_agent", fake_agent)
-
-    async def scenario():
-        cfg = make_cfg(tmp_path, wecom_bot_id="wwTEST")
-        bus = MessageBus()
-        TaskRunner(cfg, bus)
-        bus.emit(
-            TOPIC_IM_MESSAGE,
-            InboundMessage(chat="single:u1", user="u1", text="追问", task="t", msgid="m"),
-        )
-        bus.emit(
-            TOPIC_IM_MESSAGE,
-            InboundMessage(chat="wrGROUP123", user="u2", text="群里问", task="t2", msgid="m2", chattype="group"),
-        )
-        await bus.drain()
-
-    asyncio.run(scenario())
-    # 单聊 = channel+用户，群聊 = channel+chatid；两个会话各自独立
-    assert set(captured["scopes"]) == {"wwTEST:single:u1", "wwTEST:wrGROUP123"}
-
-
 def test_run_agent_threads_im_into_deps(tmp_path):
     """run_agent(im=...) 应把通道放进 AgentDeps 并被工具使用（经 ask_user_question 观测）。"""
-    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.messages import ModelResponse, TextPart
 
+    from tests._cm import tool_script_message
     from tests._stream_helper import streamable_model
 
     channel = RecordingChannel(answer="A")
     script = [
-        ModelResponse(
-            parts=[ToolCallPart(tool_name="ask_user_question", args={"question": "选哪个？"}, tool_call_id="c1")]
-        ),
+        tool_script_message("ask_user_question", {"question": "选哪个？"}),
         ModelResponse(parts=[TextPart(content="完成")]),
     ]
     seen = []

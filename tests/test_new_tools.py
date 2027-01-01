@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
+from tests._cm import tool_script_message
 from vxbot.agent.pai import AgentDeps, build_agent
 
 BASE = {
@@ -43,7 +44,7 @@ def make_cfg(tmp_path, **overrides):
 def run_tool(tool_name, args, tmp_path, cfg=None, deps=None, monkeypatch=None):
     cfg = cfg or make_cfg(tmp_path)
     script = [
-        ModelResponse(parts=[ToolCallPart(tool_name=tool_name, args=args, tool_call_id="c1")]),
+        tool_script_message(tool_name, args),
         ModelResponse(parts=[TextPart(content="完成")]),
     ]
     seen = []

@@ -63,7 +63,8 @@ class TestPureLogic:
         text = iw._completion_summary({}, tmp_path / "config.json")
         assert "未配置" in text and "provider（大模型必填）" in text and "channel" in text
 
-    def test_completion_summary_channel_via_plugin(self, tmp_path: Path):
+    def test_completion_summary_ignores_legacy_plugin_field(self, tmp_path: Path):
+        """issue #67：agent.plugins 遗留字段被忽略，企微仍是唯一消息来源（缺失即提示）。"""
         cfg = {"agent": {"plugins": [{"type": "email"}]}}
         text = iw._completion_summary(cfg, tmp_path / "config.json")
-        assert "channel（企微" not in text and "provider（大模型必填）" in text
+        assert "channel（企微，唯一消息来源）" in text and "provider（大模型必填）" in text

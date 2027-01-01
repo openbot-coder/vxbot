@@ -47,48 +47,38 @@ async def supervise(name: str, factory) -> None:  # pragma: no cover - 常驻重
 
 
 def build_plugins(cfg, bus) -> None:
-    """按配置动态加载插件：core 插件强制，可选插件失败只记日志。
+    """唯一装配路径（issue #67）：gateway 总线 + codemode，无模式开关、无遗留分叉。
 
-    默认仍加载 WeComPlugin/TaskRunnerPlugin（向后兼容），配置里 `plugins` 可追加
-    其它渠道插件（spec='module:Class'）。
+    - `OutboundDispatcher` 必须先于企微桥注册：企微 sender 注册到它上面，注册晚了
+      定时任务/一次性任务的 outbound 结果会被静默丢弃（issue #30 根因）；
+    - `WeComBridge` 承担 SDK 长连接（serve 里 supervise）并作为 gateway 的
+      sender / im_factory；
+    - `SchedulerPlugin` 承担 `schedule_job` 工具落地的定时任务（events.db）；
+    - `GatewayRuntime` 是唯一消息入口：AgentRunner 消费 `im.message`。
     """
-    from .im.wecom.plugin import WeComPlugin
-    from .plugins import OutboundDispatcher, TaskRunnerPlugin
+    from .bus.events import EventStore
+    from .gateway.bootstrap import build_gateway_runtime
+    from .im.wecom.bridge import WeComBridge
+    from .plugins import OutboundDispatcher
     from .plugins.scheduler import SchedulerPlugin
 
-    # OutboundDispatcher 必须先于 WeComPlugin 注册：WeComPlugin.__init__ 会立即
-    # 向它注册渠道 sender；若 dispatcher 尚未挂到 bus._plugins，注册静默失败，
-    # 之后所有 outbound（scheduler notify/steer/prompt 的结果）都会被静默丢弃
-    # （2026-12-20「1 分钟后提醒」未送达根因）。
     dispatcher = OutboundDispatcher(bus)
     bus.register(dispatcher)
 
-    has_wecom = bool(getattr(cfg, "wecom_bot_id", "") and getattr(cfg, "wecom_secret", ""))
-    if has_wecom:
-        wecom = WeComPlugin(bus, cfg)
-        bus.register(wecom)
-        bus.register(TaskRunnerPlugin(bus, cfg, im_factory=wecom.bridge.channel_for))
-    else:
-        bus.register(TaskRunnerPlugin(bus, cfg, im_factory=None))
-    logger.info(f"出站渠道注册：{sorted(getattr(dispatcher, '_channels', {}).keys())}")
-
     from .agent.core import run_agent
     from .bus import EventEnvelope as _Envelope
-    from .bus.events import EventStore
+    from .plugins.scheduler import resolve_target
 
     workdir = Path(getattr(cfg, "workdir", ".") or ".")
     state_dir = Path(getattr(cfg, "state_dir", ".") or ".")
     event_store = EventStore(state_dir / "events.db")
-    bus.register_store(event_store)  # 让 scheduled_job.executed 等审计事件真正落盘（此前 events.db 一直是空的）
+    bus.register_store(event_store)  # 让 scheduled_job.executed 等审计事件真正落盘
 
     async def _scheduled_prompt(prompt: str, job) -> None:
-        # steer 模式：注入 target 指定的既有会话（就是创建任务时的聊天 scope），
-        # agent 带该会话上下文处理、历史写回同一会话；prompt 模式：每任务独立
-        # scheduler:<job.id> 会话，互不污染。两者结果都仍走 outbound 发给用户。
+        # steer 模式注入 target 指定的既有会话（就是创建任务时的聊天 scope），
+        # prompt 模式每任务独立 scheduler:<job.id> 会话，互不污染。
         scope = job.target if job.mode == "steer" and job.target else f"scheduler:{job.id}"
         result = await run_agent(prompt, cfg, scope=scope)
-        from .plugins.scheduler import resolve_target
-
         await bus.publish(
             _Envelope(
                 topic="outbound",
@@ -101,31 +91,40 @@ def build_plugins(cfg, bus) -> None:
 
     bus.register(SchedulerPlugin(bus, workdir=workdir, store=event_store, on_prompt=_scheduled_prompt))
 
-    for spec_item in getattr(cfg, "plugins", None) or []:
-        spec = str(spec_item.get("spec") or "").strip()
-        if not spec or not spec_item.get("enabled", True):
-            continue
-        options = dict(spec_item.get("options") or {})
-        try:
-            bus.load_plugin(spec, **options)
-            logger.info(f"插件已加载：{spec}")
-        except Exception as exc:
-            logger.error(f"可选插件加载失败（{spec}）：{type(exc).__name__}: {exc}")
+    bridge = None
+    if getattr(cfg, "wecom_bot_id", "") and getattr(cfg, "wecom_secret", ""):
+        bridge = WeComBridge(cfg, bus)
+        dispatcher.register_channel("wecom", bridge.send_text)
+        dispatcher.register_channel("wecom:chat", bridge.send_text)
+        bus.wecom_bridge = bridge
+
+    bus.gateway = build_gateway_runtime(
+        cfg,
+        bus,
+        sender=bridge.send_text if bridge is not None else None,
+        im_factory=bridge.channel_for if bridge is not None else None,
+    )
+    logger.info(
+        f"启动形态：gateway + codemode（唯一运行形态）；出站渠道={sorted(getattr(dispatcher, '_channels', {}).keys())}"
+    )
 
 
 async def serve(cfg) -> None:  # pragma: no cover - 常驻服务入口
-    """运行常驻服务：有企微则长连接，否则由其它插件驱动，任一渠道收到消息即处理。"""
+    """运行常驻服务：gateway 内核接管全部消息，企微桥提供长连接。"""
     bus = MessageBus()
     build_plugins(cfg, bus)
-    wecom = bus._plugins.get("wecom")
+    runtime = bus.gateway
+    bridge = getattr(bus, "wecom_bridge", None)
     await bus.start_plugins()
+    await runtime.start()
     try:
-        if wecom is not None:
-            await supervise("WeCom 长连接", wecom.bridge.run)
+        if bridge is not None:
+            await supervise("企微长连接", bridge.run)
         else:
-            # 无企微：由其它渠道插件驱动，保持事件循环运行
+            # 未配置企微：由 gateway 内核与其它渠道插件驱动，保持事件循环运行
             await asyncio.Event().wait()
     finally:
+        await runtime.stop()
         await bus.stop_plugins()
         await bus.drain()
 
@@ -182,9 +181,35 @@ USAGE = """vxbot：OpenAI 兼容接口 + bash 工具 + 企业微信智能机器�
   vxbot [--workspace DIR] [--config PATH] [--log-level LEVEL]   常驻服务（config.json 优先，否则环境变量）
   vxbot [--workspace DIR] --once "任务" [--log-level LEVEL]      一次性执行任务
   vxbot serve                           常驻服务的兼容别名（等价于不带子命令的 vxbot）
+  vxbot gateway status                    查看 gateway 内核/心跳/token 状态
+  vxbot gateway token add NAME [--targets A,B] [--ops A,B] [--ttl S]
+                                          签发 token（明文仅显示一次，文件仅存 SHA-256 摘要）
+  vxbot gateway token list|revoke NAME     列出元数据 / 吊销 token
   vxbot --help                              显示本帮助
 
 config.json 结构见 README；未提供 config.json 时从环境变量读取（OPENAI_API_KEY 等）。"""
+
+
+def _dispatch_gateway(argv: list[str]) -> int | None:
+    """提前拦截 `vxbot [全局选项] gateway ...`，避免顶层 argparse 吞掉子命令选项。"""
+    if "gateway" not in argv:
+        return None
+    idx = argv.index("gateway")
+    from .gateway.cli import cmd_gateway
+
+    prefix_parser = argparse.ArgumentParser(prog="vxbot", add_help=False)
+    prefix_parser.add_argument("--workspace", default=".")
+    prefix_parser.add_argument("--config", default=None)
+    prefix = prefix_parser.parse_known_args(argv[:idx])[0]
+    workspace = Path(prefix.workspace).expanduser().resolve()
+    config_path = Path(prefix.config).expanduser().resolve() if prefix.config else workspace / CONFIG_NAME
+    data = read_config_json(config_path)
+    cfg = config_from_config_json(data, workspace) if data else load_config()
+    setup_logging(
+        normalize_log_level(getattr(cfg, "log_level", "INFO")),
+        log_dir=Path(cfg.state_dir) / "logs",
+    )
+    return cmd_gateway(argv[idx + 1 :], cfg=cfg)
 
 
 def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令测试与 code review 承担
@@ -204,6 +229,9 @@ def main() -> None:  # pragma: no cover - CLI 入口分发，覆盖由子命令�
         argv = argv[1:]  # serve 是常驻服务的兼容别名，0.3.0 起可省略
     once = "--once" in argv
     argv = [arg for arg in argv if arg != "--once"]
+    gateway_code = _dispatch_gateway(argv)
+    if gateway_code is not None:
+        raise SystemExit(gateway_code)
     parser = argparse.ArgumentParser(prog="vxbot", add_help=False)
     parser.add_argument("--workspace", default=".", help="workspace 目录（默认当前目录）")
     parser.add_argument("--config", default=None, help="配置文件路径（默认 <workspace>/config.json）")

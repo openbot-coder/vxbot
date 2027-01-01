@@ -1,7 +1,7 @@
 [project]
 name = "vxbot"
-version = "0.8.0"
-description = "IM 接入 + 消息总线 + Agent 的模块化机器人：pydantic-ai 驱动、多模型提供商、bash 工具 + 企业微信长连接"
+version = "0.9.0"
+description = "IM 接入 + 消息总线 + Agent 的模块化机器人：pydantic-ai 驱动、多模型提供商、CodeMode + 企业微信长连接"
 readme = "README.md"
 authors = [
     { name = "openbot-coder", email = "openbot@vxquant.com" }
@@ -17,9 +17,15 @@ dependencies = [
     "pyyaml>=6.0.2",
     "qrcode>=7.4",
     "questionary>=2.1.1",
+    "requests>=2.31.0",
     "rich>=15.0.0",
     "wecom-aibot-python-sdk>=1.0.2",
 ]
+
+[project.optional-dependencies]
+# P3 可选后端/委托能力，按需安装，不影响默认零侵入启动
+acp = ["acpclient @ git+https://git.vxquant.com/vxquant/acpclient.git"]
+nats = ["nats-py>=2.10.0"]
 
 [project.scripts]
 vxbot = "vxbot.cli:main"
@@ -28,6 +34,11 @@ bot-cli = "vxbot.bot_cli:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+# P3 可选依赖 acp 用 git direct reference（内部包 acpclient 未上 PyPI），
+# hatchling 默认拒绝该写法，需显式允许
+[tool.hatch.metadata]
+allow-direct-references = true
 
 # CI 虚拟环境不能进 sdist：里面有跨目录的符号链接，构建归档时会被拒绝
 [tool.hatch.build]

@@ -11,6 +11,11 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "acpclient"
+version = "0.1.0"
+source = { git = "https://git.vxquant.com/vxquant/acpclient.git#cf3f61a46b50d6063683430617f3de4525e7c1da" }
+
+[[package]]
 name = "aiofile"
 version = "3.12.3"
 source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
@@ -1372,6 +1377,15 @@ wheels = [
 ]
 
 [[package]]
+name = "nats-py"
+version = "2.17.0"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/ad/81/bb848a2b1a78e65be0a1127c6b3554fb3dffd9106111a21f7a466ef032a6/nats_py-2.17.0.tar.gz", hash = "sha256:d231b0915567777e283b3553dbe6b35df450c9ffaba65c8a6ca11e6a622bcc07", size = 83960, upload-time = "2026-11-17T14:09:21.97Z" }
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/b4/5a/dbc821dce27cf8f322f36fc99ad2b5c61d37f0b6a96604077aae892ccffb/nats_py-2.17.0-py3-none-any.whl", hash = "sha256:fc7d01f68957462220d6bdce310cad1707eeb5fbd369903d84217b18ea341c0e", size = 97786, upload-time = "2026-11-17T14:09:20.486Z" },
+]
+
+[[package]]
 name = "openai"
 version = "3.66.0"
 source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
@@ -2711,8 +2725,17 @@ dependencies = [
     { name = "pyyaml" },
     { name = "qrcode" },
     { name = "questionary" },
+    { name = "requests" },
     { name = "rich" },
     { name = "wecom-aibot-python-sdk" },
+]
+
+[package.optional-dependencies]
+acp = [
+    { name = "acpclient" },
+]
+nats = [
+    { name = "nats-py" },
 ]
 
 [package.dev-dependencies]
@@ -2725,6 +2748,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "acpclient", marker = "extra == 'acp'", git = "https://git.vxquant.com/vxquant/acpclient.git" },
+    { name = "nats-py", marker = "extra == 'nats'", specifier = ">=2.10.0" },
     { name = "openai", specifier = ">=3.66.0" },
     { name = "primp", specifier = ">=2.0.2" },
     { name = "pydantic-ai", specifier = "==2.80.0" },
@@ -2732,9 +2757,11 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "qrcode", specifier = ">=7.4" },
     { name = "questionary", specifier = ">=2.1.1" },
+    { name = "requests", specifier = ">=2.31.0" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "wecom-aibot-python-sdk", specifier = ">=1.0.2" },
 ]
+provides-extras = ["acp", "nats"]
 
 [package.metadata.requires-dev]
 dev = [

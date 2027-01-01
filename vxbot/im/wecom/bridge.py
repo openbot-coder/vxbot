@@ -313,6 +313,27 @@ class WeComBridge(IMAdapter):
             timeout=self.SEND_TIMEOUT,
         )
 
+    async def send_text(self, text: str, chatid: str = "") -> str:
+        """出站 sender（gateway WeComChannel / 出站 dispatcher 的唯一发送入口）。
+
+        目标回退链（issue #30）：显式 chatid > 管理员 userid（wecom.admin_userid，
+        经 Config.wecom_admin_userid 加载）> allow_from 白名单唯一项；仍无则显式报错，
+        绝不静默不发。
+        """
+        cfg = self.cfg
+        target = chatid or str(getattr(cfg, "wecom_admin_userid", "") or "")
+        if not target:
+            allow_raw = str(getattr(cfg, "wecom_allow_from", "") or "")
+            allow_items = [u.strip() for u in allow_raw.split(",") if u.strip() and u.strip() != "*"]
+            # 含 "*"（所有人开放）时语义不明，不作唯一项兜底
+            if "*" not in {u.strip() for u in allow_raw.split(",")} and len(allow_items) == 1:
+                target = allow_items[0]
+        if not target:
+            return "错误：缺少企微发送目标（chatid/userid），且未配置 wecom.admin_userid 或唯一 allow_from"
+        body = {"msgtype": "markdown", "markdown": {"content": text}}
+        ok = await self._send_proactive(target, body)
+        return "已发送到企微" if ok else "企微发送失败"
+
     async def _send_proactive(self, chatid: str, body: dict) -> bool:
         """主动推送消息（aibot_send_msg）：提问与文件发送用，不占用回调回复窗口。"""
         try:

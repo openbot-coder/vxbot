@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from tests._cm import tool_script_message
 from vxbot.agent.model_prefs import (
     clear_override,
     get_override,
@@ -213,7 +214,7 @@ def test_switch_model_end_to_end(tmp_path):
     """通过 FunctionModel 脚本触发 switch_model 工具，验证覆盖落盘且不影响当前 run 模型。"""
     import asyncio
 
-    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.messages import ModelResponse, TextPart
 
     from tests._stream_helper import streamable_model
     from vxbot.agent.core import run_agent
@@ -225,15 +226,7 @@ def test_switch_model_end_to_end(tmp_path):
         calls.append(list(messages))
         # 第一轮发工具调用，后续收尾
         if len(calls) == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="switch_model",
-                        args={"provider": "ds", "model": "deepseek-chat", "scope": "chat-1"},
-                        tool_call_id="c1",
-                    )
-                ]
-            )
+            return tool_script_message("switch_model", {"provider": "ds", "model": "deepseek-chat", "scope": "chat-1"})
         return ModelResponse(parts=[TextPart(content="已切换")])
 
     result = asyncio.run(run_agent("切换到 deepseek", cfg, model=streamable_model(scripted), scope="chat-1"))
@@ -245,7 +238,7 @@ def test_switch_model_invalid_provider(tmp_path):
     """非法 provider 应拒绝且不写覆盖。"""
     import asyncio
 
-    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.messages import ModelResponse, TextPart
 
     from tests._stream_helper import streamable_model
     from vxbot.agent.core import run_agent
@@ -256,15 +249,7 @@ def test_switch_model_invalid_provider(tmp_path):
     def scripted(messages, info):
         n[0] += 1
         if n[0] == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="switch_model",
-                        args={"provider": "nope", "model": "x", "scope": "chat-2"},
-                        tool_call_id="c1",
-                    )
-                ]
-            )
+            return tool_script_message("switch_model", {"provider": "nope", "model": "x", "scope": "chat-2"})
         return ModelResponse(parts=[TextPart(content="done")])
 
     asyncio.run(run_agent("切到不存在的", cfg, model=streamable_model(scripted), scope="chat-2"))
@@ -278,14 +263,15 @@ def _run_switch_tool(cfg, args, scope="chat-x"):
     """脚本回放：首轮调用 switch_model，次轮收尾；返回工具结果文本。"""
     import asyncio
 
-    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolReturnPart
     from pydantic_ai.models.function import FunctionModel
 
+    from tests._cm import tool_script_message
     from vxbot.agent.core import AgentDeps
     from vxbot.agent.pai import build_agent
 
     script = [
-        ModelResponse(parts=[ToolCallPart(tool_name="switch_model", args=args, tool_call_id="c1")]),
+        tool_script_message("switch_model", args),
         ModelResponse(parts=[TextPart(content="done")]),
     ]
     seen = [0]
@@ -298,7 +284,7 @@ def _run_switch_tool(cfg, args, scope="chat-x"):
     result = asyncio.run(agent.run("任务", deps=AgentDeps(cfg=cfg, scope=scope)))
     for m in result.all_messages():
         for p in getattr(m, "parts", []):
-            if isinstance(p, ToolReturnPart) and p.tool_name == "switch_model":
+            if isinstance(p, ToolReturnPart):  # 唯一形态：工具经 run_code 沙箱调用
                 return str(p.content)
     return ""
 
@@ -347,6 +333,43 @@ def test_switch_unknown_action_and_empty_scope(tmp_path):
     assert "未知 action" in unknown
     empty = _run_switch_tool(cfg, {"provider": "oa", "model": "gpt-4o", "scope": "  "}, scope="")
     assert "非空 scope" in empty
+
+
+def test_switch_model_cross_scope_rejected(tmp_path):
+    """越权校验（纪要验收 2）：显式 scope 与当前会话不同 → 拒绝且不落盘；global 层不受限。"""
+    cfg = config_from_config_json(_multi_data(), tmp_path)
+    # 显式跨会话 scope 被 set 拒绝，两个 scope 均无覆盖
+    denied = _run_switch_tool(cfg, {"provider": "ds", "model": "deepseek-chat", "scope": "chat-b"}, scope="chat-a")
+    assert "越权" in denied and "chat-b" in denied
+    assert get_override(cfg.state_dir, "chat-a") is None
+    assert get_override(cfg.state_dir, "chat-b") is None
+    # 跨会话 reset 同样被拒（reset 分支共享归属校验）
+    set_override(cfg.state_dir, "chat-b", "ds", "deepseek-chat")
+    denied_reset = _run_switch_tool(cfg, {"action": "reset", "scope": "chat-b"}, scope="chat-a")
+    assert "越权" in denied_reset
+    assert get_override(cfg.state_dir, "chat-b") == {"provider": "ds", "model": "deepseek-chat"}
+    # 全局层不受归属校验限制：显式 scope + global_scope=True 正常落全局
+    allowed = _run_switch_tool(
+        cfg,
+        {"provider": "ds", "model": "deepseek-chat", "scope": "chat-b", "global_scope": True},
+        scope="chat-a",
+    )
+    assert "全局" in allowed
+    assert get_override(cfg.state_dir, "") == {"provider": "ds", "model": "deepseek-chat"}
+
+
+def test_switch_model_explicit_own_scope_takes_effect(tmp_path):
+    """回归（纪要验收 1）：显式传当前会话自己的 scope 时，target_scope 生效且仅影响该 scope。"""
+    cfg = config_from_config_json(_multi_data(), tmp_path)
+    ok = _run_switch_tool(cfg, {"provider": "ds", "model": "deepseek-chat", "scope": "chat-own"}, scope="chat-own")
+    assert "已将会话 chat-own" in ok
+    # 仅目标 scope 落盘，其它会话不受影响
+    assert get_override(cfg.state_dir, "chat-own") == {"provider": "ds", "model": "deepseek-chat"}
+    assert get_override(cfg.state_dir, "chat-other") is None
+    # 不传 scope → 回退 deps_scope（target_scope 计算正确，set/reset 语义一致）
+    fallback = _run_switch_tool(cfg, {"provider": "oa", "model": "gpt-4o"}, scope="chat-fb")
+    assert "已将会话 chat-fb" in fallback
+    assert get_override(cfg.state_dir, "chat-fb") == {"provider": "oa", "model": "gpt-4o"}
 
 
 def test_switch_set_defaults_and_validation(tmp_path):

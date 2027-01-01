@@ -1,45 +1,38 @@
-"""阶段2+3 补充覆盖：build_plugins 动态接线、配置解析、NATS 边界、wiki 并发写。"""
+"""阶段2+3 补充覆盖：唯一形态（gateway + codemode）接线、遗留配置字段忽略、NATS 边界。"""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import types
 
 from vxbot.bus import EventBus
 from vxbot.bus.backends.nats import NATSBackend
-from vxbot.config import _parse_plugins_env, config_from_config_json
+from vxbot.config import config_from_config_json
 
 
-def test_parse_plugins_env():
-    assert _parse_plugins_env("") == []
-    data = [{"spec": "a:B", "enabled": True}, "not-dict", 123]
-    assert _parse_plugins_env(json.dumps(data)) == [{"spec": "a:B", "enabled": True}]
-    assert _parse_plugins_env("not json") == []
-    assert _parse_plugins_env('{"a":1}') == []
-
-
-def test_config_from_json_plugins(tmp_path):
+def test_config_ignores_legacy_mode_fields(tmp_path):
+    """存量 config.json 的 gateway 段 / tool_mode / plugins 一律忽略：不报错、不映射。"""
     data = {
         "provider": {"api_key": "k", "model": "m"},
         "wecom": {"bot_id": "b", "secret": "s", "allow_from": "*"},
         "agent": {
-            "plugins": [{"spec": "vxbot.im.telegram:TelegramPlugin", "enabled": False}],
+            "tool_mode": "native",
+            "plugins": [{"spec": "vxbot.im.telegram:TelegramPlugin", "enabled": True}],
             "event_backend": "nats",
             "nats_url": "nats://x:4222",
         },
+        "gateway": {"enabled": False, "wecom_channel": True, "plugins": [{"spec": "a:B"}]},
     }
     cfg = config_from_config_json(data, tmp_path)
     assert cfg.event_backend == "nats" and cfg.nats_url == "nats://x:4222"
-    assert cfg.plugins[0]["enabled"] is False
+    for field in ("tool_mode", "plugins", "gateway"):
+        assert not hasattr(cfg, field)
 
 
-def test_build_plugins_registers_core_and_optional(tmp_path):
-    from vxbot.cli import build_plugins
-
-    cfg = types.SimpleNamespace(
-        wecom_bot_id="bot",
-        wecom_secret="sec",
+def _wecom_cfg(tmp_path, bot_id="bot", secret="sss"):
+    return types.SimpleNamespace(
+        wecom_bot_id=bot_id,
+        wecom_secret=secret,
         wecom_ws_url="wss://x",
         wecom_heartbeat=30,
         wecom_reconnect_delay=5,
@@ -49,37 +42,30 @@ def test_build_plugins_registers_core_and_optional(tmp_path):
         wecom_allow_from="*",
         wecom_max_concurrency=2,
         wecom_task_timeout=0,
-        plugins=[
-            {"spec": "", "enabled": True},  # 空 spec → continue
-            {"spec": "vxbot.im.webhook:WebhookPlugin", "enabled": False},  # 禁用 → continue
-            {
-                "spec": "vxbot.im.telegram:TelegramPlugin",
-                "enabled": True,
-                "options": {"token": "t", "client": object()},
-            },
-            {"spec": "bad.module:NoClass", "enabled": True},  # 可选失败容错
-        ],
     )
+
+
+def test_build_plugins_wires_gateway_only(tmp_path):
+    from vxbot.cli import build_plugins
+
     bus = EventBus()
-    build_plugins(cfg, bus)
-    assert {"wecom", "task_runner", "outbound_dispatcher", "scheduler", "telegram"} <= set(bus._plugins)
+    build_plugins(_wecom_cfg(tmp_path), bus)
+    # 遗留总线插件（task_runner / wecom 插件）已物理删除，只剩出站 dispatcher 与 scheduler
+    assert set(bus._plugins) == {"outbound_dispatcher", "scheduler"}
+    assert bus.wecom_bridge is not None
+    runtime = bus.gateway
+    assert {"gateway.session_ops", "gateway.agent_runner", "gateway.wecom"} <= set(runtime.plugin_names)
 
 
 def test_build_plugins_without_wecom_credentials(tmp_path):
     from vxbot.cli import build_plugins
 
-    cfg = types.SimpleNamespace(
-        wecom_bot_id="",
-        wecom_secret="",
-        state_dir=tmp_path,
-        workdir=str(tmp_path),
-        plugins=[],
-        wecom_max_concurrency=2,
-        wecom_task_timeout=0,
-    )
     bus = EventBus()
-    build_plugins(cfg, bus)
-    assert "wecom" not in bus._plugins and "task_runner" in bus._plugins
+    build_plugins(_wecom_cfg(tmp_path, bot_id="", secret=""), bus)
+    assert getattr(bus, "wecom_bridge", None) is None
+    # 无企微凭据：仍装配 gateway 内核，只是不注册企微渠道（sender 为空）
+    assert "gateway.wecom" not in set(bus.gateway.plugin_names)
+    assert "gateway.agent_runner" in set(bus.gateway.plugin_names)
 
 
 def test_nats_connect_with_injected_client():

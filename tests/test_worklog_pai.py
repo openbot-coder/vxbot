@@ -1,4 +1,4 @@
-"""#6/#8 补充验收：worklog 工具回路、context 精确分支与 bash handle。"""
+"""#6/#8 补充验收：worklog 工具回路、context 占用率与 bash handle。"""
 
 from __future__ import annotations
 
@@ -6,11 +6,13 @@ import asyncio
 import os
 from types import SimpleNamespace
 
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
+from tests._cm import tool_script_message
 from vxbot.agent.memory import worklog
-from vxbot.agent.pai import AgentDeps, _context_fraction, build_agent
+from vxbot.agent.pai import AgentDeps, build_agent
+from vxbot.capabilities.progress._capability import context_fraction
 
 
 def make_cfg(tmp_path):
@@ -44,7 +46,7 @@ def make_cfg(tmp_path):
 
 def run_tool(tool, args, cfg, deps=None):
     script = [
-        ModelResponse(parts=[ToolCallPart(tool_name=tool, args=args, tool_call_id="c1")]),
+        tool_script_message(tool, args),
         ModelResponse(parts=[TextPart(content="完成")]),
     ]
     seen = []
@@ -91,7 +93,7 @@ def test_context_fraction_exact(tmp_path):
         context_window_used = 0.66
         messages = []
 
-    assert _context_fraction(FakeCtx(), AgentDeps(cfg=cfg)) == 0.66
+    assert context_fraction(FakeCtx(), AgentDeps(cfg=cfg)) == 0.66
 
 
 def test_worklog_search_top_k_break(tmp_path):
@@ -99,14 +101,3 @@ def test_worklog_search_top_k_break(tmp_path):
         worklog.append_result(tmp_path, "s", "bash", f"hit {i}")
     hits = worklog.search_work_log(tmp_path, "s", "hit", top_k=3)
     assert len(hits) == 3
-
-
-def test_summarize_empty_parts():
-    """主模型摘要：无内容时回退（覆盖 compaction.py 的空分支）。"""
-    from vxbot.agent.context import compact as compaction
-
-    class Agent:
-        async def run(self, prompt):
-            raise AssertionError("不应调用")
-
-    assert asyncio.run(compaction.summarize_omitted(Agent(), [SimpleNamespace(parts=[])])) is None

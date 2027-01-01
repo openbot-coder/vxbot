@@ -365,10 +365,10 @@ def test_mounted_with_judge_and_lessons():
 
     from vxbot.agent.pai import make_index_injector
     from vxbot.rsi.judge import make_judge_fn
-    from vxbot.rsi.reflexion import DEFAULT_LESSONS
+    from vxbot.rsi.reflexion import default_lessons_path
 
     _os.environ.pop("VXQUANT_API_KEY", None)
     j, _ = make_judge_fn()
     assert j is None  # 无 key → 只跑 L0，不阻塞
-    inj = make_index_injector(None, lessons_path=DEFAULT_LESSONS)
+    inj = make_index_injector(None, lessons_path=default_lessons_path())
     assert callable(inj)

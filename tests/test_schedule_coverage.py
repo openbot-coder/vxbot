@@ -6,9 +6,10 @@ import asyncio
 import time
 from types import SimpleNamespace
 
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
+from tests._cm import tool_script_message
 from vxbot.agent.pai import AgentDeps, build_agent
 from vxbot.bus import EventBus
 from vxbot.bus.events import EventStore
@@ -50,7 +51,8 @@ def run_tool(name, args, cfg, deps):
     def scripted(messages, info):
         calls["n"] += 1
         if calls["n"] == 1:
-            return ModelResponse(parts=[ToolCallPart(tool_name=name, args=args, tool_call_id="c1")])
+            # CodeMode 下工具都在 run_code 沙箱里（issue #67）
+            return tool_script_message(name, args)
         return ModelResponse(parts=[TextPart(content="完成")])
 
     agent = build_agent(cfg, model=FunctionModel(function=scripted))

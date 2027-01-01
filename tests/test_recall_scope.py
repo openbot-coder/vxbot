@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
+from tests._cm import tool_script_message
 from vxbot.agent.pai import AgentDeps, build_agent
 
 
@@ -48,7 +49,7 @@ class FakeStore:
 def run_recall(tmp_path, args, store, scope="bot:chat1"):
     cfg = make_cfg(tmp_path)
     script = [
-        ModelResponse(parts=[ToolCallPart(tool_name="recall", args=args, tool_call_id="c1")]),
+        tool_script_message("recall", args),
         ModelResponse(parts=[TextPart(content="完成")]),
     ]
     seen = []

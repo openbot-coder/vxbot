@@ -44,4 +44,8 @@ class OutboundDispatcher(BusPlugin):
         # 第二参数：地址（剥离渠道前缀），sender 用它定位具体会话/收件人
         result = sender(content, address) if address else sender(content)
         if hasattr(result, "__await__"):
-            await result
+            result = await result
+        # 渠道 sender 的错误文案必须留痕：dispatcher 曾静默丢弃返回值，
+        # 「定时提醒没收到」类问题在这里断线（issue #30）
+        if isinstance(result, str) and result.startswith("错误"):
+            logger.warning(f"outbound 渠道返回错误（target={target!r}）：{result}")

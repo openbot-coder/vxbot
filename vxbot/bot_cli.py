@@ -7,7 +7,7 @@
   wiki-ingest     从文件沉淀一条知识到 wiki
   wiki-lint       体检 wiki（孤儿页/断链/过期）
   wiki-graph      重建 wiki 关系图 graph.json
-  compaction-stats 查看压缩治理统计（自检跳过/强制裁剪/摘要成败计数）
+  events-fix-ts   清理 events.db 中时间语义损坏的行（ts < 1e9，issue #31）
 """
 
 from __future__ import annotations
@@ -37,8 +37,9 @@ USAGE = """bot-cli：vxbot 管理命令行
                                      体检 wiki，输出 ERROR/WARN
   bot-cli wiki-graph [--workspace DIR] [--state-dir DIR]
                                      重建 graph.json 并打印统计
-  bot-cli compaction-stats [--workspace DIR] [--state-dir DIR]
-                                     查看压缩治理统计（issue #13）
+  bot-cli events-fix-ts [--apply] [--workspace DIR] [--state-dir DIR]
+                                     清理 events.db 中 ts < 1e9 的异常行（issue #31；
+                                     默认 dry-run，--apply 先备份再删除）
   bot-cli --help
 
 默认状态目录：<workspace>/.vxbot；库文件 <state_dir>/sessions.db。
@@ -186,26 +187,43 @@ def cmd_wiki_graph(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_compaction_stats(args: argparse.Namespace) -> int:
-    """读取旧版（自研压缩层）遗留的 compaction_stats.json。
+def cmd_events_fix_ts(args: argparse.Namespace) -> int:
+    """issue #31：清理 events.db 中时间语义损坏的异常行。
 
-    压缩层已迁至 pydantic-ai-harness，官方通过 Pydantic Logfire 事件与
-    compact_messages span 上报（compaction.strategy / compaction.reclaim 等）。
-    本命令仅用于兼容读取历史统计文件；新统计请查 Logfire。
+    历史 EventEnvelope 用 loop.time()/0.0 填 ts，落库后这些值（< 1e9，即 2001-09
+    之前）既不是 epoch 也无法按真实时间查询。该命令先备份库文件，再删除异常行
+    （时间信息已不可恢复，保留只会污染按 ts 排序/查询）。默认 dry-run 只报告。
     """
-    import json
+    import shutil
+    import sqlite3
+    import time as _time
 
-    path = _state_dir(args) / "compaction_stats.json"
-    try:
-        stats = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except (OSError, ValueError):
-        stats = {}
-    if not stats:
-        print("暂无旧版压缩统计（官方压缩统计请查 Logfire 的 compact_messages span）")
+    db = _state_dir(args) / "events.db"
+    if not db.exists():
+        print(f"库文件不存在：{db}")
         return 0
-    for key in sorted(stats):
-        print(f"{key}: {stats[key]}")
-    return 0
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        bad = conn.execute("SELECT COUNT(*) FROM events WHERE ts < 1e9").fetchone()[0]
+        if bad == 0:
+            print("无异常行（所有 ts >= 1e9），无需处理")
+            return 0
+        if not args.apply:
+            print(f"dry-run：发现 {bad} 行异常 ts（< 1e9），示例：")
+            for event_id, ts, topic in conn.execute("SELECT event_id, ts, topic FROM events WHERE ts < 1e9 LIMIT 5"):
+                print(f"  event_id={event_id} ts={ts!r} topic={topic}")
+            print("执行清理请加 --apply（会先自动备份库文件）")
+            return 0
+        backup = db.with_name(f"{db.name}.bak-{int(_time.time())}")
+        shutil.copy2(db, backup)
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute("DELETE FROM events WHERE ts < 1e9")
+        conn.commit()
+        print(f"已备份到 {backup}；删除 {cur.rowcount} 行异常数据（ts < 1e9）")
+        return 0
+    finally:
+        conn.close()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -250,10 +268,11 @@ def main(argv: list[str] | None = None) -> None:
         args = common.parse_args(rest)
         setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
         raise SystemExit(cmd_wiki_graph(args))
-    if command == "compaction-stats":
+    if command == "events-fix-ts":
+        common.add_argument("--apply", action="store_true", help="执行清理（默认 dry-run；先备份再删除）")
         args = common.parse_args(rest)
         setup_logging(normalize_log_level(args.log_level), log_dir=_state_dir(args) / "logs")
-        raise SystemExit(cmd_compaction_stats(args))
+        raise SystemExit(cmd_events_fix_ts(args))
 
     print(USAGE)
     raise SystemExit(2)
