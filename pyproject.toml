@@ -24,7 +24,6 @@ dependencies = [
 
 [project.optional-dependencies]
 # P3 可选后端/委托能力，按需安装，不影响默认零侵入启动
-acp = ["acpclient @ git+https://git.vxquant.com/vxquant/acpclient.git"]
 nats = ["nats-py>=2.10.0"]
 
 [project.scripts]
