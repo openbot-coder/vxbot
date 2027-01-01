@@ -159,6 +159,26 @@ async def _save_captured(
         logger.warning(f"会话保底落盘失败：{type(exc).__name__}: {exc}")
 
 
+def _log_last_run_code_error(conversation: Any) -> None:
+    """记录 codemode 沙箱最后一次 Runtime error 明细（工具重试耗尽时异常串只有 max retries）。"""
+    try:
+        messages = (
+            conversation
+            if isinstance(conversation, (list, tuple))
+            else getattr(conversation, "messages", ()) or ()
+        )
+        for msg in reversed(messages):
+            for part in reversed(getattr(msg, "parts", ()) or ()):
+                if getattr(part, "tool_name", None) == "run_code":
+                    content = getattr(part, "content", None)
+                    text = content if isinstance(content, str) else str(content or "")
+                    if "Runtime error" in text or "Traceback" in text:
+                        logger.error("codemode 沙箱最后一次错误：%s", text[:1200].replace("\n", " | "))
+                        return
+    except Exception:  # pragma: no cover - 日志增强不影响主流程
+        pass
+
+
 async def run_agent(
     task: str,
     cfg: Config,
@@ -247,6 +267,7 @@ async def run_agent(
                         f"上下文压缩算法错误（本地断言失败，非模型/网关问题）：{type(exc).__name__}: {exc}\n"
                         "原始历史已保留在会话库，可用 bot-cli session-search 检索；请把本条消息反馈给维护者。"
                     )
+                _log_last_run_code_error(getattr(captured, "conversation", None) or run_conversation)
                 logger.error(f"LLM 调用终止：{type(exc).__name__}: {exc}")
                 return f"LLM 调用失败，任务未完成：{type(exc).__name__}: {exc}"
             except BaseException:

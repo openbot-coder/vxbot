@@ -543,7 +543,7 @@ def build_agent(
     capabilities.append(
         CodeMode(
             tools=_sandboxed_in_code_mode,
-            max_retries=3,
+            max_retries=5,  # 3 次易被偶发沙箱代码错误耗尽（Tool 'run_code' exceeded max retries）
             max_tool_calls=100,
             resource_limits={
                 "max_duration_seconds": 30,  # 灰度先 30s，按实测再调
