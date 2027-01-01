@@ -1,7 +1,7 @@
 [project]
 name = "vxbot"
-version = "0.8.0"
-description = "IM 接入 + 消息总线 + Agent 的模块化机器人：pydantic-ai 驱动、多模型提供商、bash 工具 + 企业微信长连接"
+version = "0.9.0"
+description = "IM 接入 + 消息总线 + Agent 的模块化机器人：pydantic-ai 驱动、多模型提供商、CodeMode + 企业微信长连接"
 readme = "README.md"
 authors = [
     { name = "openbot-coder", email = "openbot@vxquant.com" }

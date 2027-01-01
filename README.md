@@ -1,8 +1,8 @@
 # vxbot
 
-在 Docker 容器内以**非 root（uid 1000）**运行的模块化 Agent 服务：**IM 接入 + 消息总线 + Agent 内核**三层架构，OpenAI 兼容接口 + 原生 function calling + 文件/联网/子代理工具集 + 企业微信智能机器人长连接。
+在 Docker 容器内以**非 root（uid 1000）**运行的模块化 Agent 服务：**IM 接入 + 消息总线 + Agent 内核**三层架构，唯一运行形态为 gateway + CodeMode（Monty 沙箱），OpenAI 兼容接口 + 企业微信智能机器人长连接。
 
-Agent 通过 `bash` 工具执行大模型给出的命令，命令输出以结构化 `tool` 消息回传；模型不再调用工具时即视为完成。容器内的一次错误操作或逃逸可能直接影响宿主机，部署前请阅读末尾的「安全须知」。
+Agent 通过 CodeMode（Monty Python 沙箱，`import vxbot as vx`）调用工具；模型不再调用工具时即视为完成。容器内的一次错误操作或逃逸可能直接影响宿主机，部署前请阅读末尾的「安全须知」。
 
 ## 架构
 
@@ -493,6 +493,13 @@ docker run -d --name vxbot --restart unless-stopped \
 10. **定时任务脚本以工作目录权限后台无人值守运行**：只创建来源可信的脚本；脚本路径被限制在工作目录内、超时 120s、输出上限并按 `output_limit` 截断。脚本 stdout 在进入 LLM 上下文或发送给用户前会脱敏，但脱敏不是唯一防线——不要在脚本里打印凭据。`mode="prompt"` / `mode="steer"` 会调用模型产生费用。
 
 ## 当前状态
+
+**2026-12-30（v0.9.0）：网关 v1.1 + 唯一运行形态（gateway + codemode）正式发布。** 相对 v0.8.0 的主要变化：
+- **Gateway v1.1（issue #53 P0–P3，PR #54–#66）**：插件化内核（GatewayEnvelope / 出口白名单 / fail-closed token 校验）、企微桥接、ScheduleTaskBase 显式登记制、GatewayScheduler/JobRunner、P1 AgentRunner + SessionOps、P2 McpGateway + tool.* 分层落库；#66 明确入站 token 鉴权只作用于 GatewayEnvelope，不放宽 fail-closed 边界。
+- **运行形态收敛到唯一一套（issue #67，PR #68）**：全平台只保留 gateway + codemode；删除 legacy 路径（TaskRunnerPlugin/WeComPlugin/_gateway_im_ready）与 native 工具路径；存量 config.json 旧字段直接忽略、不迁移不报错。
+- **CodeMode prompt v2（issue #69，PR #70）**；**最小闭环项目流水线（#58）**；**issue #24–#36 安全与测试修复（PR #38–#51）**。
+- **UAT 回归修复（issue #72，PR #73）**：WeComChannel 入站补回运行时 `VXBOT_GATEWAY_TOKEN`，修复 rc5 引入的「缺少 token（fail-closed）」拦截；UAT 经 `v0.8.0-rc6` 验证通过。
+- 版本号 `0.8.0 → 0.9.0`（破坏性架构变更，按 minor 递增）；正式 tag 在 `develop` HEAD 打出，prod 两机按既有 cron 自动部署。
 
 **v0.8.0（RSI upgrade，正式发布）**：① **RSI 自改进框架 P0 骨架**（`vxbot/rsi/` 元纪律内核）——L0 清单质检 `SelfCritique`、硬策略红线 Registry（只增不减）、五参数领域插件（`trade` 五件套 + `judge-prompt.md`）、`reflexion` 事件→质检→教训落盘（`rsi-lessons.jsonl`，质检不过即丢弃、绝不写「无教训」废话）；② **P1 接线**——`pai.py` 挂载 `SelfCritique`（ReplyGuard 后、UsageAccounting 前；`RSI_CRITIQUE_DOMAIN` 默认通用观察模式零误伤），L1 独立裁判 `vxbot/rsi/judge.py`（物理隔离 HTTP 调 vxquant fast + 域 judge-prompt，score<80 打回、调用/解析失败绝不静默通过、无 key 降级只跑 L0），`reflect_job.py` 反思事件采集（`--events`/`--scan-log`/`--stdin`），lessons→index 管线（最近 10 条教训随 memory 索引每轮注入，content 比对保 prompt cache）；③ 修复 `SelfCritique.for_run` 对齐 pydantic-ai `async for_run(ctx)` 签名；④ 版本 0.7.9 → 0.8.0。526 测试全绿、100% 语句覆盖。
 

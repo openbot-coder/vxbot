@@ -1,6 +1,6 @@
 # vxbot Gateway 架构说明
 
-> 对应需求：issue #53（Gateway v1.1）。代码基线：`develop`（P0–P3 全部合入，UAT 已发布 `v0.8.0-rc2` / `24df5be`）。
+> 对应需求：issue #53（Gateway v1.1）。代码基线：`develop`（**v0.9.0 正式发布**；P0–P3 全部合入，UAT 最终由 `v0.8.0-rc6` 验证）。
 > 本文只描述**当前实现现状**，不含未落地规划。
 >
 > **issue #67 起：gateway 是唯一运行形态**。`build_gateway_runtime()` 恒定装配并返回运行时，
@@ -319,4 +319,4 @@ sequenceDiagram
 
 - **环境变量**：`ENV_GATEWAY_TOKEN`（见 `gateway/bootstrap.py`），作为 `agent_runner` 的 runtime token 回落值。
 - **CLI**：`vxbot gateway status`、`vxbot gateway token add NAME [--targets A,B] [--ops A,B] [--ttl S]`、`vxbot gateway token list`、`vxbot gateway token revoke NAME`。
-- **部署现状**：UAT 已发布 `v0.8.0-rc2`（`24df5be`，含 P0–P3 全部）；issue #53 仍 open（相关 PR 用 `refs #53`）。
+- **部署现状（2026-12-30）**：`develop` 已打正式 tag `v0.9.0`；prod 两机（zd.vxquant.com / proxy.vxquant.com）按每 5 分钟 cron 自动探测正式 tag 并部署；UAT 机（quant-host / home-gateway）只认预发布 tag，已由 `v0.8.0-rc6` 验证唯一 gateway + codemode 形态与 #73 token 修复。
