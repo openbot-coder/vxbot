@@ -11,7 +11,7 @@ vxbot/
 ├── bus/                    # 消息总线 + 事件存储
 │   ├── core.py             #   EventBus / EventEnvelope / EventEmitter / BusPlugin 基类
 │   ├── events.py           #   EventStore：events.db（事件 + schedules 表）
-│   └── backends/           #   InProcessBackend（默认）· NATSBackend（可选）
+│   └── (进程内 EventBus，无跨进程总线后端)
 ├── cli.py                  # 入口：常驻服务 / --once / init 向导
 ├── bot_cli.py              # 管理命令行：session-search / session-list / wiki-*
 ├── config.py               # config.json 与环境变量 → 统一 Config
@@ -141,7 +141,7 @@ uv run vxbot init
 
 | 命令 | 说明 |
 | --- | --- |
-| `vxbot init [--workspace DIR] [--config PATH] [--force]` | 交互式初始化：进入**主菜单**分项配置——① Provider（多提供商/多模型：增删 provider、为其登记模型、设置工作 provider 与工作模型、旧单 provider 迁移）② Channel（企业微信扫码+管理员验证 / 事件后端 inprocess·nats）③ Workspace（Agent 通用设置：max_steps·context_window·压缩阈值·wiki·web 等）④ 查看当前配置（脱敏）⑤ 完成退出。每项配置后立即写入 config.json，可反复进入调整；`--force` 让子项默认走重新绑定，`--config` 指定配置文件（默认 `<workspace>/config.json`）。企微可跳过，改由其它渠道驱动服务 |
+| `vxbot init [--workspace DIR] [--config PATH] [--force]` | 交互式初始化：进入**主菜单**分项配置——① Provider（多提供商/多模型）② Channel（企业微信扫码+管理员验证）③ Workspace（Agent 通用设置）④ 查看当前配置（脱敏）⑤ 完成退出。每项配置后立即写入 config.json；`--config` 默认 `<workspace>/config.json`。企微可跳过 |
 | `vxbot [--workspace DIR] [--config PATH] [--log-level LEVEL]` | 常驻服务；`config.json` 优先，缺失时回落环境变量；日志级别 `DEBUG`/`INFO`/`WARNING`/`ERROR`（默认 `INFO`） |
 | `vxbot [--workspace DIR] --once "任务"` | 一次性执行任务 |
 | `vxbot serve` | 常驻服务的兼容别名（0.3.0 起可省略，等价于不带子命令的 `vxbot`） |
@@ -332,16 +332,7 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 - **插件**：`BusPlugin` 自描述 `topics`，显式 `bus.register(plugin)`。gateway 内核插件（`gateway/`）由 `bootstrap.PLUGIN_SPECS` 固定装配（`gateway.session_ops` / `gateway.agent_runner` / `gateway.script_scheduler` / `gateway.script_jobrunner`），有企微凭据时再注册 `gateway.wecom`；不从配置读取——配置里的 `plugins` 段已下线并被忽略。
 - **内置插件**：`OutboundDispatcher`（按 `target` 前缀路由遗留 `outbound`）；消息执行侧固定在 `gateway/` 内核：`gateway.wecom`（企微入站/出站）、`gateway.session_ops`（会话串并行）、`gateway.agent_runner`（im.message → run_agent）、`gateway.script_scheduler` / `gateway.script_jobrunner`（`schedule_job` 脚本任务）。
 - **定时任务**：`schedule_job` 写入 `events.db` 的 `schedules` 表；`gateway.script_scheduler` 听 `gateway.tick` 到期后发 `schedule.fired`，`gateway.script_jobrunner` 运行 Python 脚本，stdout 按 `mode` 分派（`notify` → `outbound.notify` 直发用户 / `prompt` 独立会话交模型 / `steer` 注入既有会话带上下文处理）。重启从 `schedules` 表恢复；每次执行写 `scheduled_job.executed` 审计事件。脚本可用环境变量 `VXBOT_JOB_ID` / `VXBOT_JOB_NAME` / `VXBOT_JOB_TARGET` 感知上下文。并发上限默认 2、脚本超时 120s。
-- **EventBackend**：Protocol 抽象 `publish/subscribe/drain`，默认 `InProcessBackend`；`NATSBackend`（可选依赖 `nats-py`，延迟导入）可切换，可靠性语义由 backend 自己负责。
-
-配置示例（`config.json` 的 `agent` 段）：
-
-```json
-{
-  "event_backend": "inprocess",
-  "nats_url": "nats://127.0.0.1:4222"
-}
-```
+- **总线后端**：仅进程内 `EventBus`（`on/emit/publish` + `drain` 等待在途 handler），无 NATS/跨进程扩展。存量 `config.json` 里的 `event_backend` / `nats_url` 字段忽略。
 
 > 注：`agent.progress` 是流式展示信号，不是事实记录，不落入 events.db。审计关注的事实/状态/终态都在库里。
 

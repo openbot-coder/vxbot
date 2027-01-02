@@ -23,8 +23,6 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from vxbot.bus.backends.nats import attach_nats_bridge
-
 from ..bus import EventBus, EventEnvelope
 from .contract import (
     TOPIC_GATEWAY_AUDIT,
@@ -91,7 +89,6 @@ class GatewayKernel:
         enforce_token: bool = False,
     ) -> None:
         self.bus = bus
-        attach_nats_bridge(bus)
         self.tokens: dict[str, TokenSpec] = dict(tokens or {})
         self.enforce_token = enforce_token  # True 时 dispatch/authorize 对信封强校验
         self.plugins: dict[str, PluginRecord] = {}
@@ -200,7 +197,7 @@ class GatewayKernel:
                         event_kind="gateway.plugin",
                     )
                 )
-        await self.bus.drain()  # NATS backend 建立订阅以接收远端插件帧
+        await self.bus.drain()
 
     async def stop(self) -> None:
         """逆序停止全部插件并解除订阅。"""

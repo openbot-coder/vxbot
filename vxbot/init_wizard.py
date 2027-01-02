@@ -458,19 +458,10 @@ async def wecom_setup_session(bot_id: str, secret: str, default_name: str = "vxb
         client.disconnect()
 
 
-def prompt_event_backend() -> tuple[str, str]:  # pragma: no cover - TTY 交互
-    """交互式选择事件后端，返回 (backend, nats_url)。"""
-    backend = _ask_select("事件后端：", ["inprocess", "nats"])
-    nats_url = ""
-    if backend == "nats":
-        nats_url = _ask_text("NATS 地址（默认 nats://127.0.0.1:4222）：", default="nats://127.0.0.1:4222")
-    return backend, nats_url
-
-
 # ── 菜单式配置：每个模块可独立进入、配置后立即落盘，再返回主菜单 ──────────
 
 MENU_PROVIDER = "① Provider（多提供商 / 多模型 / 工作模型）"
-MENU_CHANNEL = "② Channel（消息渠道：企业微信 / 事件后端）"
+MENU_CHANNEL = "② Channel（企业微信）"
 MENU_WORKSPACE = "③ Workspace（工作区 / Agent 通用设置）"
 MENU_VIEW = "④ 查看当前配置"
 MENU_DONE = "⑤ 完成并退出"
@@ -684,39 +675,9 @@ def configure_wecom(config: dict, config_path: Path, force: bool = False) -> Non
     CONSOLE.print("[green]✓[/] 管理员验证通过，企业微信配置完成")
 
 
-def configure_event_backend(
-    config: dict, config_path: Path, force: bool = False
-) -> None:  # pragma: no cover - TTY 交互向导
-    """配置消息总线事件后端（inprocess/nats）。"""
-    agent = as_dict(config.get("agent"))
-    current = str(agent.get("event_backend") or "inprocess")
-    if current and not force:
-        CONSOLE.print(f"[green]✓[/] 当前事件后端：{current}")
-        if _ask_select("是否更换事件后端？", ["否", "是"]) != "是":
-            return
-    backend, nats_url = prompt_event_backend()
-    agent["event_backend"] = backend
-    if backend == "nats":
-        agent["nats_url"] = nats_url
-    config["agent"] = agent
-    _save(config, config_path)
-    CONSOLE.print(f"[green]✓[/] 事件后端已保存：{backend}")
-
-
 def configure_channel(config: dict, config_path: Path, force: bool = False) -> None:  # pragma: no cover - TTY 交互向导
-    """Channel 菜单：子菜单选择企微 / 事件后端。"""
-    while True:
-        CONSOLE.print("\n[bold]消息渠道配置[/]")
-        sub = _ask_select(
-            "选择要配置的渠道项：",
-            ["企业微信", "事件后端（inprocess/nats）", "返回上级菜单"],
-        )
-        if sub.startswith("企业微信"):
-            configure_wecom(config, config_path, force)
-        elif sub.startswith("事件后端"):
-            configure_event_backend(config, config_path, force)
-        else:
-            return
+    """Channel 菜单：企业微信绑定。"""
+    configure_wecom(config, config_path, force)
 
 
 def configure_workspace(
@@ -771,7 +732,6 @@ def show_config(config: dict, config_path: Path) -> None:
         ("wecom", "bot_id", wecom.get("bot_id") or "（未绑定）"),
         ("wecom", "secret", mask(wecom.get("secret"))),
         ("wecom", "allow_from", wecom.get("allow_from") or "（拒绝所有人）"),
-        ("agent", "event_backend", agent.get("event_backend") or "inprocess"),
         ("agent", "context_window", agent.get("context_window") or "128000"),
     ]
     for section, key, value in rows:
@@ -784,7 +744,6 @@ def _completion_summary(config: dict, config_path: Path) -> str:
     """生成完成面板文案：显示已绑定项与缺口。"""
     specs, prov = resolve_provider_fields(config)
     wecom = as_dict(config.get("wecom"))
-    agent = as_dict(config.get("agent"))
     ready = bool(prov.get("api_key") and prov.get("model"))
     missing = []
     if not ready:
@@ -796,7 +755,6 @@ def _completion_summary(config: dict, config_path: Path) -> str:
         f"配置文件：{config_path}",
         f"providers：{len(specs)} 个，工作模型：{active}",
         f"企业微信：{'✓ ' + str(wecom.get('bot_id')) if wecom.get('bot_id') else '未绑定'}",
-        f"事件后端：{agent.get('event_backend', 'inprocess')}",
     ]
     if missing:
         lines.append("[yellow]待完成：[/]" + "、".join(missing))

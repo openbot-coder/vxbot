@@ -7,53 +7,23 @@ import asyncio
 import pytest
 from scheduler_harness import SchedulerHarness
 
-from vxbot.bus import EventBus, EventEnvelope, InProcessBackend
+from vxbot.bus import EventBus, EventEnvelope
 from vxbot.bus.events import EventStore
 
 
-def test_bus_with_custom_backend_and_store(tmp_path):
+def test_bus_register_store_and_publish(tmp_path):
     async def scenario():
-        class CaptureBackend:
-            def __init__(self):
-                self.published = []
-                self.subs = {}
-
-            async def publish(self, envelope):
-                self.published.append(envelope)
-                return True
-
-            def subscribe(self, topic, handler):
-                self.subs[topic] = handler
-
-            def unsubscribe(self, topic, handler):
-                self.subs.pop(topic, None)
-
-            async def drain(self):
-                pass
-
-        backend = CaptureBackend()
         store = EventStore(tmp_path / "e.db")
-        bus = EventBus(backend=backend)
+        bus = EventBus()
         bus.register_store(store)
-        await bus.start_store() if hasattr(bus, "start_store") else None
         try:
             await bus.publish(EventEnvelope(topic="im.message", payload={"msgid": "m", "text": "x"}, source="wecom"))
-            assert len(backend.published) == 1
             assert store.query(topic="im.message")
             assert bus.store is store
         finally:
             store.close()
 
     asyncio.run(scenario())
-
-
-def test_backend_subscribe_unsubscribe():
-    backend = InProcessBackend()
-    seen = []
-    backend.subscribe("x", lambda e: seen.append(e))
-    asyncio.run(backend.publish(EventEnvelope(topic="x", payload=1)))
-    backend.unsubscribe("x", lambda e: seen.append(e))  # 不同引用，无操作
-    asyncio.run(backend.drain())
 
 
 def test_cron_fires_outbound(tmp_path):

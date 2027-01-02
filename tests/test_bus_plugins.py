@@ -48,6 +48,38 @@ def test_register_and_handle():
         assert plugin.seen == ["got:hello"]
         assert "recorder" not in bus._plugins
 
+
+def test_bus_reload_plugin(monkeypatch):
+    class P1(BusPlugin):
+        name = "dynamic"
+        topics = ("dyn.topic",)
+
+        def __init__(self, bus, mark="old"):
+            super().__init__(bus)
+            self.mark = mark
+            self.stopped = False
+
+        async def handle(self, envelope):
+            pass
+
+        async def stop(self):
+            self.stopped = True
+
+    mod = types.ModuleType("dynmod")
+    mod.P1 = P1
+    monkeypatch.setitem(sys.modules, "dynmod", mod)
+
+    async def scenario():
+        bus = EventBus()
+        old = bus.load_plugin("dynmod:P1", mark="old")
+        assert old.stopped is False
+        new = await bus.reload_plugin("dynmod:P1", plugin_name="dynamic", mark="new")
+        assert isinstance(new, P1) and new.mark == "new"
+        assert old.stopped
+        assert bus._plugins["dynamic"] is new
+
+    asyncio.run(scenario())
+
     asyncio.run(scenario())
 
 

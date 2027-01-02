@@ -13,7 +13,7 @@
 
 ## 1. 定位与三条硬约束
 
-Gateway 是 vxbot 之上的一层**插件化消息网关**：把来自企微、邮件、Telegram、Webhook、定时器、跨进程 NATS 的事件统一成 `GatewayEnvelope`，由 `GatewayKernel` 按契约（`role` / `listen` / `allowed_publish` / `priority`）调度给插件；插件把产出交回内核，经**出口白名单 + token 强校验**后才发回总线。
+Gateway 是 vxbot 之上的一层**插件化消息网关**：把来自企微、邮件、Telegram、Webhook、定时器的事件统一成 `GatewayEnvelope`，由 `GatewayKernel` 按契约（`role` / `listen` / `allowed_publish` / `priority`）调度给插件；插件把产出交回内核，经**出口白名单 + token 强校验**后才发回进程内总线。
 
 | 约束 | 实现方式 |
 |---|---|
@@ -29,7 +29,6 @@ flowchart TB
     A1["WeComBridge 企微长连接（im/wecom）"]
     A2["WeComChannel gateway.wecom"]
     A4["GatewayHeartbeat 周期发 gateway.tick"]
-    A5["NATSBackend + GatewayWorker 独立进程插件"]
     A6["AcpClientDelegate gateway.acp_client"]
   end
 
@@ -189,15 +188,13 @@ flowchart TB
 - **`BaseChannel`** 数据驱动：子类只声明 `channel` / `target_prefix` / `send()`；`listen` 自动为 `channel.<name>.inbound` + `outbound.notify`；`allowed_targets` 走前缀白名单；`sanitize()` 递归剔除 `token/secret/password/authorization/api_key` 字段与文本值。
   - `BaseChannel` 子类（`email` / `telegram` / `webhook`）保留为渠道适配实现，但 issue #67 后内核只固定装配 `gateway.wecom`，它们不再由配置装配启用。
 
-## 10. 跨进程与 ACP 委托
+## 10. ACP 委托
 
-- **NATS 后端**（`bus/backends/nats.py`）：`encode_envelope` / `decode_envelope` 把 `EventEnvelope`（含 `gateway` 段扩展字段）序列化为 JSON 在 NATS topic 上收发；`attach_nats_bridge()` 把收到的信封注入总线（`>` 通配）。`nats-py` 延迟导入，未装依赖零影响。
-- **`GatewayWorker`**（`worker.py`）：单插件独立进程宿主，与主内核共享 NATS subject 和同一份 token 注册表（`config.json` + `gateway_tokens.json`），入口 `run_worker` / `main`。
 - **`AcpClientDelegate`**（`gateway.acp_client`，transducer，priority 35，listen `agent.delegate` + `agent.request`）：把委派请求转发给外部 ACP agent（默认命令 `opencode acp`）；**深度上限 `MAX_DELEGATE_DEPTH = 1`**，超限直接 deny 并写审计。
 
 ## 11. 总线与持久化
 
-- **`EventBus`**（`bus/core.py`）：保留旧 `MessageBus` API（`on/once/off/emit`），并新增 `publish(envelope)`、`register(plugin)`、`load_plugin(spec)`、`reload_plugin`、`start_plugins/stop_plugins`；后端可插拔（默认 `InProcessBackend`，可选 `NATSBackend`）。
+- **`EventBus`**（`bus/core.py`）：保留旧 `MessageBus` API（`on/once/off/emit`），并新增 `publish(envelope)`、`register(plugin)`、`load_plugin(spec)`、`reload_plugin`、`start_plugins/stop_plugins`；事件仅在进程内分发（无 NATS/跨进程总线后端）。
 - **`EventStore`**（`bus/events.py`，`events.db` 单库 WAL + 后台批量写）：
   - **事实层**（同步写 + FTS5 trigram 索引）：`im.message`、`agent.result`、`tool.result`；
   - **状态层**（异步批量写）：`task.started`、`task.completed`、`task.error`、`context.compacted`、`scheduled_job.executed`、`gateway.audit`；

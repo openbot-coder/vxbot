@@ -1,10 +1,9 @@
-"""P3 验收测试：新渠道纯增行启用 · 任一插件可拆独立进程（NATS）· ACP client 委托 1 层深度。"""
+"""P3 验收测试：新渠道纯增行启用 · ACP client 委托 1 层深度。"""
 
 from __future__ import annotations
 
 import asyncio
 import importlib.util
-import json
 import sys
 import types
 from email.message import EmailMessage
@@ -13,12 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from vxbot.bus.backends.nats import (
-    NATSBackend,
-    decode_envelope,
-    encode_envelope,
-)
-from vxbot.bus.core import EventEnvelope, MessageBus
+from vxbot.bus.core import MessageBus
 from vxbot.config import Config
 from vxbot.gateway.acp_client import (
     MAX_DELEGATE_DEPTH,
@@ -36,9 +30,6 @@ from vxbot.gateway.channel_webhook import WebhookChannel
 from vxbot.gateway.channel_webhook import _http_post as wh_http_post
 from vxbot.gateway.contract import GatewayEnvelope, TokenSpec
 from vxbot.gateway.kernel import GatewayKernel
-from vxbot.gateway.tokens import hash_token
-from vxbot.gateway.worker import GatewayWorker, run_worker
-from vxbot.gateway.worker import main as worker_main
 
 TOK = "tk-gateway-p3"
 TOPIC_OUTBOUND_NOTIFY = "outbound.notify"
@@ -50,40 +41,6 @@ def _tok_spec() -> TokenSpec:
         allowed_targets=("webhook:ok", "tg:123", "email:a@b.com"),
         allowed_ops=(TOPIC_OUTBOUND_NOTIFY,),
     )
-
-
-class FakeNATS:
-    """双连接 NATS 仿真：消息只投递给其它连接，完整走 JSON 帧编解码。"""
-
-    def __init__(self) -> None:
-        self.conns: list[FakeConn] = []
-        self.drained = 0
-
-    def connect(self) -> "FakeConn":
-        conn = FakeConn(self)
-        self.conns.append(conn)
-        return conn
-
-
-class FakeConn:
-    def __init__(self, hub: FakeNATS) -> None:
-        self.hub = hub
-        self.cbs: list = []
-        self.published: list[bytes] = []
-
-    async def subscribe(self, subject: str, cb) -> object:
-        self.cbs.append(cb)
-        return object()
-
-    async def publish(self, subject: str, data: bytes) -> None:
-        self.published.append(data)
-        for conn in list(self.hub.conns):
-            if conn is not self:
-                for cb in list(conn.cbs):
-                    await cb(types.SimpleNamespace(data=data))
-
-    async def drain(self) -> None:
-        self.hub.drained += 1
 
 
 # ---------------------------------------------------------------------------
@@ -375,194 +332,7 @@ def test_telegram_channel(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 验收 2：NATS 完整信封透传 + 任一插件可拆独立进程
-# ---------------------------------------------------------------------------
-
-
-def test_nats_envelope_roundtrip() -> None:
-    gw = GatewayEnvelope(
-        topic=TOPIC_OUTBOUND_NOTIFY,
-        payload={"text": "hi", "target": "webhook:ok"},
-        source="gateway.acp_client",
-        target="webhook:ok",
-        event_kind=TOPIC_OUTBOUND_NOTIFY,
-        auth={"token": TOK},
-        meta={"gateway": "acp_client", "delegate_depth": 1},
-        correlation_id="c1",
-    )
-    frame = encode_envelope(gw)
-    assert frame["gateway"]["event_kind"] == TOPIC_OUTBOUND_NOTIFY
-    assert frame["gateway"]["auth"] == {"token": TOK}
-    assert frame["gateway"]["meta"]["delegate_depth"] == 1
-    restored = decode_envelope(json.loads(json.dumps(frame)))
-    assert isinstance(restored, GatewayEnvelope)
-    assert restored.auth == {"token": TOK}
-    assert restored.event_kind == TOPIC_OUTBOUND_NOTIFY
-    assert restored.meta == {"gateway": "acp_client", "delegate_depth": 1}
-    assert restored.trace_id == "c1"
-
-    plain = EventEnvelope(topic="t", payload={"a": 1}, source="s", correlation_id="c2")
-    back = decode_envelope(encode_envelope(plain))
-    assert type(back) is EventEnvelope and back.payload == {"a": 1} and back.correlation_id == "c2"
-    assert isinstance(decode_envelope({"topic": "t", "gateway": {"event_kind": "k"}}), GatewayEnvelope)
-    assert decode_envelope({"topic": "t", "gateway": {"event_kind": "k"}}).meta == {}
-
-
-def test_nats_backend_subscribe_publish_drain(monkeypatch: pytest.MonkeyPatch) -> None:
-    hub = FakeNATS()
-    c1, c2 = hub.connect(), hub.connect()
-    b1 = NATSBackend("gw.test", client=c1)
-    b2 = NATSBackend("gw.test", client=c2)
-    got: list[EventEnvelope] = []
-    b2.subscribe("im.message", got.append)
-    b2.subscribe("im.message", got.append)
-    b2.unsubscribe("im.message", got.append)
-    assert len(b2._subscriptions) == 1
-    asyncio.run(b2.drain())
-    assert hub.drained == 1
-    asyncio.run(b1.publish(EventEnvelope(topic="im.message", payload={"text": "hi"})))
-    assert len(got) == 1 and got[0].payload == {"text": "hi"}
-    asyncio.run(b1.publish(EventEnvelope(topic="im.message", payload={"text": "again"})))
-    assert len(got) == 2
-
-    # 无 client 时 drain 是 no-op
-    asyncio.run(NATSBackend("gw.test").drain())
-
-    # 无 drain 方法的 client
-    class NoDrain:
-        async def subscribe(self, subject, cb):
-            return object()
-
-    asyncio.run(NATSBackend("gw.test", client=NoDrain()).drain())
-
-    # 缺少 nats-py 时 fail-closed
-    monkeypatch.setitem(sys.modules, "nats", None)
-    with pytest.raises(RuntimeError, match="nats-py 未安装"):
-        asyncio.run(NATSBackend("gw.test").connect())
-
-    # 有 nats 模块时 connect 调用 nats.connect
-    fake_nats = types.SimpleNamespace(connect=lambda url: asyncio.sleep(0, result=c1))
-    monkeypatch.setitem(sys.modules, "nats", fake_nats)
-    b3 = NATSBackend("gw.test")
-    asyncio.run(b3.connect())
-    assert b3._client is c1
-
-
-def test_plugin_split_into_independent_process(tmp_path: Path) -> None:
-    """主 kernel 与独立 worker 通过 NATS 帧互通，auth 透传且越权仍被出口校验拒绝。"""
-    hub = FakeNATS()
-    main_conn, worker_conn = hub.connect(), hub.connect()
-    posts: list[tuple[str, str]] = []
-    (tmp_path / "gateway_tokens.json").write_text(
-        json.dumps(
-            {
-                "tokens": [
-                    {
-                        "name": "cp",
-                        "token_hash": hash_token(TOK),
-                        "allowed_targets": ["webhook:ok", "tg:123", "email:a@b.com"],
-                        "allowed_ops": [TOPIC_OUTBOUND_NOTIFY],
-                        "created_at": 0.0,
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    cfg = {
-        "state_dir": str(tmp_path),
-        "gateway": {
-            "nats_subject": "gw.p3",
-            "enforce_token": True,
-            "plugins": [
-                {
-                    "name": "gateway.webhook",
-                    "spec": "vxbot.gateway.channel_webhook:WebhookChannel",
-                    "options": {
-                        "endpoint": "https://direct.local/hook",
-                        "http_post": lambda url, body: posts.append((body["target"], body["text"])) or "ok",
-                    },
-                }
-            ],
-        },
-    }
-    from vxbot.gateway.contract import GatewayPlugin
-
-    class Requester(GatewayPlugin):
-        name = "gateway.requester"
-        role = "transducer"
-        listen = ("task.completed",)
-        allowed_publish = ("agent.delegate", "gateway.audit")
-
-    main_bus = MessageBus(NATSBackend("gw.p3", client=main_conn))
-    main_kernel = GatewayKernel(main_bus, tokens={TOK: _tok_spec()}, enforce_token=True)
-    main_kernel.register(Requester(main_bus))
-    worker = GatewayWorker(cfg, "WebhookChannel", backend=NATSBackend("gw.p3", client=worker_conn))
-
-    async def scenario() -> None:
-        await main_kernel.start()
-        await worker.start()
-        try:
-            # 主内核 → NATS → worker：网关扩展字段（auth/event_kind/meta）不丢，出站鉴权通过
-            await main_bus.publish(
-                GatewayEnvelope(
-                    topic=TOPIC_OUTBOUND_NOTIFY,
-                    payload={"target": "webhook:ok", "text": "cross-process"},
-                    source="gateway.acp_client",
-                    event_kind=TOPIC_OUTBOUND_NOTIFY,
-                    auth={"token": TOK},
-                    meta={"gateway": "acp_client", "delegate_depth": 1},
-                )
-            )
-            await worker.bus.drain()  # 等待远端 worker 的异步 listener 处理完
-            assert posts == [("webhook:ok", "cross-process")]
-
-            # token 缺失：worker 侧内核同样 fail-closed，不发送
-            await main_bus.publish(
-                GatewayEnvelope(
-                    topic=TOPIC_OUTBOUND_NOTIFY,
-                    payload={"target": "webhook:ok", "text": "forged"},
-                    source="gateway.acp_client",
-                    event_kind=TOPIC_OUTBOUND_NOTIFY,
-                )
-            )
-            await worker.bus.drain()
-            assert len(posts) == 1
-        finally:
-            await worker.stop()
-            await main_kernel.stop()
-
-    asyncio.run(scenario())
-
-    async def run_and_stop() -> None:
-        w2 = await run_worker(cfg, "gateway.webhook", backend=NATSBackend("gw.p3", client=worker_conn))
-        assert w2.plugin.name == "gateway.webhook"
-        await w2.stop()
-
-    asyncio.run(run_and_stop())
-    with pytest.raises(ValueError, match="未找到插件配置"):
-        GatewayWorker(cfg, "nonexistent", backend=NATSBackend("gw.p3", client=worker_conn))
-
-    cfg_path = tmp_path / "config.json"
-    cfg_json = {
-        "state_dir": cfg["state_dir"],
-        "gateway": {
-            "nats_subject": "gw.p3",
-            "enforce_token": True,
-            "plugins": [{"name": "gateway.webhook", "spec": "vxbot.gateway.channel_webhook:WebhookChannel"}],
-        },
-    }
-    cfg_path.write_text(json.dumps(cfg_json), encoding="utf-8")
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(
-        "vxbot.gateway.worker.GatewayWorker", lambda c, n: types.SimpleNamespace(start=lambda: asyncio.sleep(0))
-    )
-    assert worker_main(["--config", str(cfg_path), "--plugin", "gateway.webhook"]) == 0
-    monkeypatch.undo()
-
-
-# ---------------------------------------------------------------------------
-# 验收 3：ACP client 委托（基于 acpclient，深度限制 1 层）
+# 验收 2：ACP client 委托（基于 acpclient，深度限制 1 层）
 # ---------------------------------------------------------------------------
 
 
