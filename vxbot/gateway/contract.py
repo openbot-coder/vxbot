@@ -41,8 +41,7 @@ class GatewayEnvelope(EventEnvelope):
       tool.result / task.completed / task.error / outbound / session.* 等；
     - auth：入站/能力调用/出站三处 token 校验的凭据载体（决策 10）；
     - meta：跨插件传递的扩展元数据（脱敏由 eventsource 负责）。
-    trace_id / event_source 直接映射父类 correlation_id / source，落库与
-    NATS 序列化沿用 EventEnvelope 形态，无需适配。
+    trace_id / event_source 直接映射父类 correlation_id / source，落库沿用 EventEnvelope 形态。
     """
 
     event_kind: str = ""

@@ -1,13 +1,11 @@
-"""消息总线包：EventBus / EventEnvelope / 插件基类 / 事件存储 / 后端。
+"""消息总线包：EventBus / EventEnvelope / 插件基类 / 事件存储。
 
 - core.py：总线内核（EventBus、EventEnvelope、EventEmitter、BusPlugin）；
-- events.py：EventStore（events.db 事件 + schedules 持久化）；
-- backends/：InProcessBackend（默认）与 NATSBackend（可选）。
+- events.py：EventStore（events.db 事件 + schedules 持久化）。
 """
 
 from __future__ import annotations
 
-from .backends.inprocess import InProcessBackend
 from .core import (
     STREAM_TOPICS,
     TOPIC_AGENT_PROGRESS,
@@ -20,7 +18,6 @@ from .core import (
     TOPIC_TASK_STARTED,
     BusPlugin,
     Event,
-    EventBackend,
     EventBus,
     EventEnvelope,
     MessageBus,
@@ -39,10 +36,8 @@ __all__ = [
     "TOPIC_TASK_STARTED",
     "BusPlugin",
     "Event",
-    "EventBackend",
     "EventBus",
     "EventEnvelope",
-    "InProcessBackend",
     "MessageBus",
     "new_event_id",
 ]

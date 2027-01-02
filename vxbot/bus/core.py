@@ -2,7 +2,7 @@
 
 - 内核自研精简 EventEmitter（去 pyee 依赖）：on/once/off/emit/wait_for_complete/error；
 - EventEnvelope 统一事件元数据（source/topic/target/reply_to/correlation_id）；
-- EventBackend Protocol：进程内实现，未来可换 NATS/MQTT；
+- 事件分发仅在进程内完成（无跨进程总线后端）；
 - BusPlugin 基类：插件自描述订阅 topic，显式 register，支持配置驱动动态加载。
 
 事件分层（持久化策略见 events.py）：
@@ -18,7 +18,7 @@ import importlib
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
@@ -53,7 +53,7 @@ class EventEnvelope:
     correlation_id: str = field(default_factory=new_event_id)  # 贯穿一次任务
     scope: str = ""  # 会话 scope（审计/检索）
     event_id: str = field(default_factory=new_event_id)
-    # ts 统一为墙钟 epoch 秒（time.time()），与 events.db 落库/NATS 发布的语义一致；
+    # ts 统一为墙钟 epoch 秒（time.time()），与 events.db 落库语义一致；
     # 严禁使用 loop.time()（进程内单调时钟，落库后无法按真实时间查询，issue #31）。
     # 需要自定义时间（如回放/测试）时显式传入。
     ts: float = field(default_factory=time.time)
@@ -137,19 +137,6 @@ class _AsyncEmitter:
             await asyncio.gather(*list(self._pending), return_exceptions=True)
 
 
-@runtime_checkable
-class EventBackend(Protocol):
-    """事件后端协议：进程内 / NATS / MQTT 均可实现。可靠性语义由 backend 自己负责。"""
-
-    async def publish(self, envelope: EventEnvelope) -> bool: ...
-    def subscribe(self, topic: str, handler: Callable[..., Any]) -> None: ...
-    def unsubscribe(self, topic: str, handler: Callable[..., Any]) -> None: ...
-    async def drain(self) -> None: ...
-
-
-from .backends.inprocess import InProcessBackend  # noqa: E402 - 延迟布局：避免包初始化循环
-
-
 class BusPlugin:
     """插件基类：自描述订阅 topic，显式注册到 EventBus。"""
 
@@ -181,10 +168,9 @@ class BusPlugin:
 class EventBus:
     """统一事件总线：兼容旧 MessageBus API + 新 Envelope/Plugin 能力。"""
 
-    def __init__(self, backend: EventBackend | None = None) -> None:
+    def __init__(self) -> None:
         self._emitter = _AsyncEmitter()  # 兼容层：旧 emit(topic, payload) 直接投递 payload
         self._emitter.on("error", self._on_error)
-        self.backend = backend or InProcessBackend()
         self._plugins: dict[str, BusPlugin] = {}
         self._store: Any = None  # EventStore，由 register_store 注入
 
@@ -209,24 +195,15 @@ class EventBus:
 
     async def drain(self) -> None:
         await self._emitter.wait_for_complete()
-        await self.backend.drain()
 
     # -- 新 API：Envelope -------------------------------------------------
     async def publish(self, envelope: EventEnvelope) -> bool:
-        """发布信封：记录事实/状态层事件，再投递给订阅者。
-
-        兼容层：envelope 直接走 _emitter（与 on/emit 同一套 handlers），
-        同时经 backend.publish 供未来外部 backend 扩展。进程内 backend 的
-        handler 由 _emitter 覆盖，避免双投递。
-        """
+        """发布信封：记录事实/状态层事件，再经进程内 emitter 投递给订阅者。"""
         if self._store is not None and envelope.topic not in STREAM_TOPICS:
             await self._store.record(envelope) if asyncio.iscoroutinefunction(
                 self._store.record
             ) else self._store.record(envelope)
-        delivered = self._emitter.emit(envelope.topic, envelope)
-        if not isinstance(self.backend, InProcessBackend):
-            await self.backend.publish(envelope)
-        return delivered
+        return self._emitter.emit(envelope.topic, envelope)
 
     def register_store(self, store: Any) -> None:
         self._store = store

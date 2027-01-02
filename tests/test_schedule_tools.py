@@ -42,8 +42,6 @@ def make_cfg(tmp_path):
         web_allow_local=False,
         subagent_max_steps=20,
         plugins=[],
-        event_backend="inprocess",
-        nats_url="nats://x",
         wecom_bot_id="",
         wecom_secret="",
         wecom_admin_userid="admin1",

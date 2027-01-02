@@ -102,9 +102,6 @@ class Config(BaseModel):
     web_max_chars: int = Field(default=20000, ge=1)
     web_allow_local: bool = False
     subagent_max_steps: int = Field(default=20, ge=1)
-    # 消息总线 backend（inprocess | nats，nats 需可选依赖）
-    event_backend: str = "inprocess"
-    nats_url: str = "nats://127.0.0.1:4222"
 
     @field_validator("provider_name")
     @classmethod
@@ -336,8 +333,6 @@ def load_config() -> Config:
         web_max_chars=env_int("AGENT_WEB_MAX_CHARS", 20000),
         web_allow_local=(os.environ.get("AGENT_WEB_ALLOW_LOCAL") or "").strip().lower() in ("1", "true", "yes", "on"),
         subagent_max_steps=env_int("AGENT_SUBAGENT_MAX_STEPS", 20),
-        event_backend=(os.environ.get("AGENT_EVENT_BACKEND") or "inprocess").strip().lower(),
-        nats_url=(os.environ.get("AGENT_NATS_URL") or "nats://127.0.0.1:4222").strip(),
         providers=[ProviderSpec(**p) for p in provider_specs],
         active_provider=(os.environ.get("AGENT_ACTIVE_PROVIDER") or "").strip().lower(),
         active_model=(os.environ.get("AGENT_ACTIVE_MODEL") or "").strip(),
@@ -472,8 +467,4 @@ def config_from_config_json(data: dict, workspace: Path) -> Config:
         web_allow_local=agent.get("web_allow_local") is True
         or str(agent.get("web_allow_local") or "").strip().lower() in ("1", "true", "yes", "on"),
         subagent_max_steps=section_int(agent, "subagent_max_steps", "AGENT_SUBAGENT_MAX_STEPS", 20),
-        event_backend=str(agent.get("event_backend") or os.environ.get("AGENT_EVENT_BACKEND") or "inprocess")
-        .strip()
-        .lower(),
-        nats_url=str(agent.get("nats_url") or os.environ.get("AGENT_NATS_URL") or "nats://127.0.0.1:4222").strip(),
     )

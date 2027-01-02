@@ -24,7 +24,7 @@ def _full_config() -> dict:
         "active_provider": "main",
         "active_model": "gpt-test",
         "wecom": {"bot_id": "bot-abc", "secret": "sec-1234567890xyz", "allow_from": ["u1"]},
-        "agent": {"event_backend": "nats", "plugins": [{"type": "telegram"}], "context_window": 64000},
+        "agent": {"plugins": [{"type": "telegram"}], "context_window": 64000},
     }
 
 
@@ -50,14 +50,14 @@ class TestPureLogic:
     def test_show_config(self, tmp_path: Path, capsys):
         iw.show_config(_full_config(), tmp_path / "config.json")
         out = capsys.readouterr().out
-        assert "当前配置" in out and "nats" in out and "bot-abc" in out
+        assert "当前配置" in out and "bot-abc" in out and "64000" in out
         iw.show_config({}, tmp_path / "empty.json")
         out = capsys.readouterr().out
         assert "（未绑定）" in out and "（未设置）" in out
 
     def test_completion_summary_ready(self, tmp_path: Path):
         text = iw._completion_summary(_full_config(), tmp_path / "config.json")
-        assert "配置完整" in text and "main / gpt-test" in text and "bot-abc" in text and "nats" in text
+        assert "配置完整" in text and "main / gpt-test" in text and "bot-abc" in text
 
     def test_completion_summary_missing_both(self, tmp_path: Path):
         text = iw._completion_summary({}, tmp_path / "config.json")
