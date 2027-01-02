@@ -53,43 +53,21 @@ def build_plugins(cfg, bus) -> None:
       定时任务/一次性任务的 outbound 结果会被静默丢弃（issue #30 根因）；
     - `WeComBridge` 承担 SDK 长连接（serve 里 supervise）并作为 gateway 的
       sender / im_factory；
-    - `SchedulerPlugin` 承担 `schedule_job` 工具落地的定时任务（events.db）；
+    - 脚本定时任务由 gateway 插件 `gateway.script_scheduler` / `gateway.script_jobrunner`
+      承担（events.db schedules 表 + gateway.tick）；
     - `GatewayRuntime` 是唯一消息入口：AgentRunner 消费 `im.message`。
     """
     from .bus.events import EventStore
     from .gateway.bootstrap import build_gateway_runtime
     from .im.wecom.bridge import WeComBridge
     from .plugins import OutboundDispatcher
-    from .plugins.scheduler import SchedulerPlugin
 
     dispatcher = OutboundDispatcher(bus)
     bus.register(dispatcher)
 
-    from .agent.core import run_agent
-    from .bus import EventEnvelope as _Envelope
-    from .plugins.scheduler import resolve_target
-
-    workdir = Path(getattr(cfg, "workdir", ".") or ".")
     state_dir = Path(getattr(cfg, "state_dir", ".") or ".")
     event_store = EventStore(state_dir / "events.db")
     bus.register_store(event_store)  # 让 scheduled_job.executed 等审计事件真正落盘
-
-    async def _scheduled_prompt(prompt: str, job) -> None:
-        # steer 模式注入 target 指定的既有会话（就是创建任务时的聊天 scope），
-        # prompt 模式每任务独立 scheduler:<job.id> 会话，互不污染。
-        scope = job.target if job.mode == "steer" and job.target else f"scheduler:{job.id}"
-        result = await run_agent(prompt, cfg, scope=scope)
-        await bus.publish(
-            _Envelope(
-                topic="outbound",
-                payload=result,
-                source="scheduler",
-                target=resolve_target(bus, job.target),
-                scope=job.target,
-            )
-        )
-
-    bus.register(SchedulerPlugin(bus, workdir=workdir, store=event_store, on_prompt=_scheduled_prompt))
 
     bridge = None
     if getattr(cfg, "wecom_bot_id", "") and getattr(cfg, "wecom_secret", ""):
@@ -103,6 +81,7 @@ def build_plugins(cfg, bus) -> None:
         bus,
         sender=bridge.send_text if bridge is not None else None,
         im_factory=bridge.channel_for if bridge is not None else None,
+        event_store=event_store,
     )
     logger.info(
         f"启动形态：gateway + codemode（唯一运行形态）；出站渠道={sorted(getattr(dispatcher, '_channels', {}).keys())}"

@@ -29,6 +29,7 @@ from datetime import datetime
 from typing import Any
 
 from vxbot.gateway.contract import ROLE_EVENTSOURCE, GatewayEnvelope, GatewayPlugin
+from vxbot.gateway.script_schedule import cron_matches
 from vxbot.gateway.tasks import (
     KIND_CRON,
     KIND_INTERVAL,
@@ -38,7 +39,6 @@ from vxbot.gateway.tasks import (
     load_task,
     run_task_once,
 )
-from vxbot.plugins.scheduler import cron_matches
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +162,8 @@ class GatewayJobRunner(GatewayPlugin):
     async def handle(self, envelope: GatewayEnvelope) -> list[GatewayEnvelope]:  # noqa: A003
         name = ""
         payload = envelope.payload if isinstance(envelope.payload, dict) else {}
+        if payload.get("kind") == "script_job":
+            return []
         name = payload.get("task", "")
         trace = envelope.correlation_id
         if not name:

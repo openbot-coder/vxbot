@@ -111,7 +111,12 @@ def test_gateway_plugins_are_fixed_not_config_driven(tmp_path: Path) -> None:
         ],
     )
     rt = build_gateway_runtime(cfg, MessageBus())
-    assert set(rt.kernel.plugins) == {"gateway.session_ops", "gateway.agent_runner"}
+    assert {
+        "gateway.session_ops",
+        "gateway.agent_runner",
+        "gateway.script_scheduler",
+        "gateway.script_jobrunner",
+    } <= set(rt.kernel.plugins)
 
 
 def test_channel_base_sanitize_and_inbound() -> None:

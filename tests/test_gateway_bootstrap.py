@@ -50,7 +50,12 @@ def test_build_runtime_always_enabled(tmp_path):
     """issue #67：gateway 无开关，调用即返回运行时；内核固定两个插件。"""
     runtime = build_gateway_runtime(make_cfg(tmp_path), EventBus())
     assert isinstance(runtime, GatewayRuntime)
-    assert runtime.plugin_names == ("gateway.session_ops", "gateway.agent_runner")
+    assert runtime.plugin_names == (
+        "gateway.session_ops",
+        "gateway.agent_runner",
+        "gateway.script_scheduler",
+        "gateway.script_jobrunner",
+    )
     assert runtime.heartbeat.interval == TICK_INTERVAL
     assert runtime.kernel.enforce_token is True
 

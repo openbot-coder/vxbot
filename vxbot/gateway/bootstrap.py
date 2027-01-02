@@ -24,6 +24,10 @@ from ..config import Config
 from .channel_wecom import Sender, WeComChannel
 from .heartbeat import GatewayHeartbeat
 from .kernel import GatewayKernel
+from .script_schedule import (
+    ScheduleJobRegistry,
+    _bind_registry,
+)
 from .tokens import TokenRegistry
 
 ENV_GATEWAY_TOKEN = "VXBOT_GATEWAY_TOKEN"
@@ -34,6 +38,8 @@ TICK_INTERVAL = 1.0
 PLUGIN_SPECS: tuple[tuple[str, str], ...] = (
     ("vxbot.gateway.session_ops", "SessionOps"),
     ("vxbot.gateway.agent_runner", "AgentRunner"),
+    ("vxbot.gateway.script_schedule", "GatewayScriptJobScheduler"),
+    ("vxbot.gateway.script_schedule", "GatewayScriptJobRunner"),
 )
 
 
@@ -88,6 +94,7 @@ def build_gateway_runtime(
     *,
     sender: Sender | None = None,
     im_factory: Any = None,
+    event_store: Any = None,
 ) -> GatewayRuntime:
     """装配唯一形态的 gateway 运行时（无开关分支，调用即启用）。"""
     registry = TokenRegistry(Path(cfg.state_dir) / TOKEN_FILE)
@@ -99,7 +106,18 @@ def build_gateway_runtime(
         tokens={spec.token: spec for spec in registry.specs()},
         enforce_token=True,
     )
-    kernel.load_from_config([{"spec": f"{mod}:{cls}"} for mod, cls in PLUGIN_SPECS])
+    workdir = Path(getattr(cfg, "workdir", ".") or ".")
+    job_registry = ScheduleJobRegistry(workdir=workdir, store=event_store)
+    _bind_registry(job_registry)
+    bus.schedule_registry = job_registry  # type: ignore[attr-defined]
+    plugin_cfgs: list[dict[str, Any]] = [{"spec": f"{mod}:{cls}"} for mod, cls in PLUGIN_SPECS]
+    for item in plugin_cfgs:
+        spec = item["spec"]
+        if spec.endswith("GatewayScriptJobScheduler"):
+            item["options"] = {"registry": job_registry}
+        elif spec.endswith("GatewayScriptJobRunner"):
+            item["options"] = {"registry": job_registry, "runtime_token": runtime_token}
+    kernel.load_from_config(plugin_cfgs)
     # 向插件注入内核与会话状态
     plugin_map = {name: rec.plugin for name, rec in kernel.plugins.items()}
     for plugin in plugin_map.values():

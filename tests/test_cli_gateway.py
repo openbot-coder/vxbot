@@ -18,7 +18,12 @@ def test_build_plugins_always_attaches_gateway_runtime(tmp_path):
     assert isinstance(runtime, GatewayRuntime)
     assert runtime.heartbeat.interval == TICK_INTERVAL
     # 唯一形态固定插件清单：session_ops + agent_runner
-    assert {"gateway.session_ops", "gateway.agent_runner"} <= set(runtime.plugin_names)
+    assert {
+        "gateway.session_ops",
+        "gateway.agent_runner",
+        "gateway.script_scheduler",
+        "gateway.script_jobrunner",
+    } <= set(runtime.plugin_names)
 
 
 def test_config_ignores_gateway_section(tmp_path):

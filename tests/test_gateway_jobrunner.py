@@ -157,6 +157,11 @@ class TestGatewayJobRunner:
         assert env.correlation_id == "tr-1"  # trace 贯穿
         assert env.source == "gateway.jobrunner"
 
+    def test_skips_script_job_payload(self):
+        runner = GatewayJobRunner(EventBus())
+        env = _env(TOPIC_SCHEDULE_FIRED, {"kind": "script_job", "job": {"id": "x"}})
+        assert asyncio.run(runner.handle(env)) == []
+
     def test_success_none_result_is_silent(self):
         runner = GatewayJobRunner(EventBus())
         REGISTRY["echo_task"].result = None  # type: ignore[attr-defined]

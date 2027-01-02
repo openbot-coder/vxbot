@@ -12,7 +12,7 @@ from pydantic_ai.models.function import FunctionModel
 from tests._cm import tool_script_message
 from vxbot.bus import EventBus
 from vxbot.bus.events import EventStore
-from vxbot.plugins.scheduler import SchedulerPlugin, get_current_scheduler
+from vxbot.gateway.script_schedule import ScheduleJobRegistry, _bind_registry, get_schedule_registry
 
 
 def make_cfg(tmp_path):
@@ -81,7 +81,7 @@ def test_schedule_tool_creates_via_global(tmp_path):
     from vxbot.agent.pai import AgentDeps
 
     cfg = make_cfg(tmp_path)
-    plugin = SchedulerPlugin(EventBus(), workdir=tmp_path)
+    plugin = ScheduleJobRegistry(workdir=tmp_path)
     texts = run_tool(
         "schedule_job",
         {"type": "once", "name": "t1", "kwargs": {"at": time.time() + 100}},
@@ -97,18 +97,17 @@ def test_schedule_tool_errors(tmp_path):
     from vxbot.agent.pai import AgentDeps
 
     cfg = make_cfg(tmp_path)
-    plugin = SchedulerPlugin(EventBus(), workdir=tmp_path)
+    plugin = ScheduleJobRegistry(workdir=tmp_path)
 
-    # 无 scheduler（全局可能有残留，显式设 None 且 monkeypatch 全局）
-    import vxbot.plugins.scheduler as smod
+    import vxbot.gateway.script_schedule as smod
 
-    orig = smod._current_scheduler
+    orig = smod._current_registry
     try:
-        smod._current_scheduler = None
+        smod._current_registry = None
         texts = run_tool("schedule_job", {"type": "once", "name": "x"}, cfg, AgentDeps(cfg=cfg), tmp_path)
         assert "未启用" in texts
     finally:
-        smod._current_scheduler = orig
+        smod._current_registry = orig
 
     # create 返回错误
     texts = run_tool("schedule_job", {"type": "bad", "name": "x"}, cfg, AgentDeps(cfg=cfg, scheduler=plugin), tmp_path)
@@ -119,7 +118,7 @@ def test_cancel_and_list_tools(tmp_path):
     from vxbot.agent.pai import AgentDeps
 
     cfg = make_cfg(tmp_path)
-    plugin = SchedulerPlugin(EventBus(), workdir=tmp_path)
+    plugin = ScheduleJobRegistry(workdir=tmp_path)
     plugin.create("once", "j1", str(tmp_path / "job.py"), {"at": 12345}) if (tmp_path / "job.py").exists() else None
     (tmp_path / "job.py").write_text("print(1)", encoding="utf-8")
     plugin.create("once", "j1", str(tmp_path / "job.py"), {"at": 12345})
@@ -141,7 +140,7 @@ def test_list_empty(tmp_path):
     from vxbot.agent.pai import AgentDeps
 
     cfg = make_cfg(tmp_path)
-    plugin = SchedulerPlugin(EventBus(), workdir=tmp_path)
+    plugin = ScheduleJobRegistry(workdir=tmp_path)
     texts = run_tool("list_schedules", {}, cfg, AgentDeps(cfg=cfg, scheduler=plugin), tmp_path)
     assert "暂无" in texts
 
@@ -200,13 +199,14 @@ def test_events_save_load_delete(tmp_path):
         store.close()
 
 
-def test_get_current_scheduler(tmp_path):
-    """SchedulerPlugin 构造即登记为进程当前调度器（工具层经它访问），不依赖用例执行顺序。"""
-    import vxbot.plugins.scheduler as smod
+def test_get_schedule_registry(tmp_path):
+    """装配后登记 ScheduleJobRegistry，工具层经 get_schedule_registry 访问。"""
+    import vxbot.gateway.script_schedule as smod
 
-    orig = smod._current_scheduler
+    orig = smod._current_registry
     try:
-        plugin = SchedulerPlugin(EventBus(), workdir=tmp_path)
-        assert get_current_scheduler() is plugin
+        reg = ScheduleJobRegistry(workdir=tmp_path)
+        _bind_registry(reg)
+        assert get_schedule_registry() is reg
     finally:
-        smod._current_scheduler = orig
+        smod._current_registry = orig

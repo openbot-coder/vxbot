@@ -103,7 +103,7 @@ class AgentDeps(BaseModel):
     store: SkipValidation[Any] = None  # 会话存储 recall 时检索 FTS 历史
     im: Any = None  # 出站交互通道（IM 层绑定会话的 WeComChannel）；无 IM 时为 None
     scope: str = ""  # 当前会话 scope，recall 默认只搜本会话
-    scheduler: Any = None  # 定时任务插件（由 bus._plugins["scheduler"] 注入）
+    scheduler: Any = None  # ScheduleJobRegistry（工具层 create/cancel；也可走 get_schedule_registry）
     allow_subagent: bool = True  # 子代理置 False，防止无限递归
 
 
@@ -1098,15 +1098,15 @@ def build_agent(
         target: str = "",
     ) -> str:
         """创建定时任务：到点运行脚本，stdout 按 mode 分派（prompt=独立会话交给模型，steer=注入当前会话带上下文处理，notify=直接发用户）。"""
-        scheduler = ctx.deps.scheduler
-        if scheduler is None:
-            from ..plugins.scheduler import get_current_scheduler
+        registry = ctx.deps.scheduler
+        if registry is None:
+            from ..gateway.script_schedule import get_schedule_registry
 
-            scheduler = get_current_scheduler()
-        if scheduler is None:
-            return "错误：当前会话未启用定时任务插件"
+            registry = get_schedule_registry()
+        if registry is None:
+            return "错误：当前会话未启用定时任务（需 gateway serve）"
         dest = target or str(getattr(ctx.deps, "scope", "") or "")
-        job, err = scheduler.create(
+        job, err = registry.create(
             type,
             name,
             py_script_path,
@@ -1129,30 +1129,30 @@ def build_agent(
     @agent.tool
     async def cancel_schedule(ctx: RunContext[AgentDeps], id: str = "", name: str = "") -> str:
         """取消定时任务：按 id 或 name（二选一）。"""
-        scheduler = ctx.deps.scheduler
-        if scheduler is None:
-            from ..plugins.scheduler import get_current_scheduler
+        registry = ctx.deps.scheduler
+        if registry is None:
+            from ..gateway.script_schedule import get_schedule_registry
 
-            scheduler = get_current_scheduler()
-        if scheduler is None:
-            return "错误：当前会话未启用定时任务插件"
+            registry = get_schedule_registry()
+        if registry is None:
+            return "错误：当前会话未启用定时任务（需 gateway serve）"
         if not id and not name:
             return "错误：需提供 id 或 name"
-        if scheduler.cancel(id=id, name=name):
+        if registry.cancel(id=id, name=name):
             return f"已取消定时任务 {id or name}"
         return f"未找到定时任务 {id or name}"
 
     @agent.tool
     async def list_schedules(ctx: RunContext[AgentDeps]) -> str:
         """列出全部定时任务（id/name/type/mode/下次触发/备注）。"""
-        scheduler = ctx.deps.scheduler
-        if scheduler is None:
-            from ..plugins.scheduler import get_current_scheduler
+        registry = ctx.deps.scheduler
+        if registry is None:
+            from ..gateway.script_schedule import get_schedule_registry
 
-            scheduler = get_current_scheduler()
-        if scheduler is None:
-            return "错误：当前会话未启用定时任务插件"
-        jobs = scheduler.list_jobs()
+            registry = get_schedule_registry()
+        if registry is None:
+            return "错误：当前会话未启用定时任务（需 gateway serve）"
+        jobs = registry.list_jobs()
         if not jobs:
             return "（暂无定时任务）"
         lines = []
