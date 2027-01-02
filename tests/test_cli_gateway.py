@@ -17,7 +17,7 @@ def test_build_plugins_always_attaches_gateway_runtime(tmp_path):
     runtime = getattr(bus, "gateway", None)
     assert isinstance(runtime, GatewayRuntime)
     assert runtime.heartbeat.interval == TICK_INTERVAL
-    # 唯一形态固定插件清单：session_ops + agent_runner
+    # 唯一形态固定插件清单：session_ops + agent_runner + script_scheduler + script_jobrunner
     assert {
         "gateway.session_ops",
         "gateway.agent_runner",

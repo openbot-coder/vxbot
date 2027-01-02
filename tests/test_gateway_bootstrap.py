@@ -47,7 +47,7 @@ class DummyPlugin:
 
 
 def test_build_runtime_always_enabled(tmp_path):
-    """issue #67：gateway 无开关，调用即返回运行时；内核固定两个插件。"""
+    """issue #67：gateway 无开关，调用即返回运行时；内核固定装配含脚本调度插件。"""
     runtime = build_gateway_runtime(make_cfg(tmp_path), EventBus())
     assert isinstance(runtime, GatewayRuntime)
     assert runtime.plugin_names == (

@@ -3,7 +3,8 @@
 issue #67 起 gateway 是**唯一运行形态**（与 CodeMode 工具层绑定），不再有
 `gateway.enabled` 开关、不再从 `config.json` 读 `gateway` 段（存量字段一律忽略）：
 
-- 内核固定加载 `session_ops` + `agent_runner` 两个插件（IM/AgentRunner 唯一入口）；
+- 内核固定加载 `session_ops` + `agent_runner` + `script_scheduler` + `script_jobrunner`
+  （IM/AgentRunner 唯一入口；脚本定时任务由 gateway.tick 触发）；
 - 企微渠道（`gateway.wecom`）在注入 sender 时注册，负责入站映射与出站发送；
 - 心跳由 GatewayHeartbeat 周期发布 gateway.tick（默认 1.0s）；
 - token 登记表落 state_dir/gateway_tokens.json（mode 600，仅存摘要）；
@@ -34,7 +35,9 @@ ENV_GATEWAY_TOKEN = "VXBOT_GATEWAY_TOKEN"
 TOKEN_FILE = "gateway_tokens.json"
 TICK_INTERVAL = 1.0
 
-# 唯一形态固定的内核插件清单（spec 顺序：session_ops 先于 agent_runner）。
+# 唯一形态固定的内核插件清单。
+# session_ops 先于 agent_runner；script_scheduler 听 gateway.tick，
+# script_jobrunner 执行 schedule_job 落地的脚本任务。
 PLUGIN_SPECS: tuple[tuple[str, str], ...] = (
     ("vxbot.gateway.session_ops", "SessionOps"),
     ("vxbot.gateway.agent_runner", "AgentRunner"),

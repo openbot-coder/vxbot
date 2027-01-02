@@ -15,7 +15,7 @@
   取值都发升级告警（escalated=True，安全网优先于静默配置）；
 - P0 边界（明示）：interval/cron/once 的触发状态不持久化（进程重启即重置，
   interval 基准为内核启动时刻）；to_thread 超时后线程无法强杀（对齐 #26
-  口径，P1 评估进程池）；持久化恢复融合现有 SchedulerPlugin（schedules 表）。
+  口径，P1 评估进程池）；脚本任务持久化由 script_schedule 的 schedules 表负责。
 
 存量迁移口径：仅 vxbot 内部登记制任务迁入；框架级定时任务不纳入。
 """
