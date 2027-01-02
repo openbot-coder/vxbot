@@ -6,19 +6,15 @@ import asyncio
 import time
 from datetime import datetime
 
+from scheduler_harness import SchedulerHarness
+
 from vxbot.bus import EventBus
-from vxbot.plugins.scheduler import (
-    ScheduleJob,
-    SchedulerPlugin,
-    cron_matches,
-    new_job_id,
-    validate_kwargs,
-)
+from vxbot.gateway.script_schedule import ScheduleJob, cron_matches, new_job_id, validate_kwargs
 
 
 def make_plugin(bus=None, tmp_path=None, **kw):
     bus = bus or EventBus()
-    plugin = SchedulerPlugin(bus, tick=0.01, workdir=tmp_path, **kw)
+    plugin = SchedulerHarness(bus, tmp_path, tick=0.01, **kw)
     return bus, plugin
 
 
@@ -137,13 +133,9 @@ def test_store_delete_and_disabled_skip(tmp_path):
 # -- 执行 ----------------------------------------------------------------
 def test_execute_notify_direct_send(tmp_path):
     async def scenario():
-        from vxbot.plugins import OutboundDispatcher
-
         bus, plugin = make_plugin(tmp_path=tmp_path)
-        bus.register(OutboundDispatcher(bus))
-        dispatcher = bus._plugins["outbound_dispatcher"]
         sent = []
-        dispatcher.register_channel("wecom", lambda text, addr="": sent.append((text, addr)))
+        bus.on("outbound.notify", lambda e: sent.append((e.payload.get("text", ""), e.payload.get("target", ""))))
         script = make_script(tmp_path, content="print('direct-notify')")
         job, err = plugin.create("once", "n", script, {"at": time.time() + 3600}, mode="notify", target="wecom:u1")
         assert err == ""
@@ -171,12 +163,8 @@ def test_execute_empty_stdout_no_model(tmp_path):
 def test_execute_error_notify(tmp_path):
     async def scenario():
         bus, plugin = make_plugin(tmp_path=tmp_path)
-        from vxbot.plugins import OutboundDispatcher
-
-        bus.register(OutboundDispatcher(bus))
-        dispatcher = bus._plugins["outbound_dispatcher"]
         sent = []
-        dispatcher.register_channel("wecom", lambda text, addr="": sent.append(text))
+        bus.on("outbound.notify", lambda e: sent.append(str(getattr(e, "payload", e))))
         script = make_script(tmp_path, content="import sys; sys.exit(3)")
         job, _ = plugin.create("once", "f", script, {"at": time.time()}, on_error="notify", target="wecom:u1")
         await plugin.execute(job)
@@ -206,11 +194,11 @@ def test_load_jobs_roundtrip(tmp_path):
 
     store = EventStore(tmp_path / "e.db")
     try:
-        plugin = SchedulerPlugin(EventBus(), workdir=tmp_path, store=store)
+        plugin = SchedulerHarness(EventBus(), tmp_path, store=store)
         script = make_script(tmp_path)
         job, _ = plugin.create("once", "persist", script, {"at": 12345}, target="wecom:u1")
         # 模拟重启
-        plugin2 = SchedulerPlugin(EventBus(), workdir=tmp_path, store=store)
+        plugin2 = SchedulerHarness(EventBus(), tmp_path, store=store)
         plugin2.load_jobs(store.load_jobs())
         assert job.id in plugin2.jobs
         restored = plugin2.jobs[job.id]
@@ -297,7 +285,7 @@ def test_start_restores_jobs_and_drops_expired(tmp_path):
     store = EventStore(tmp_path / "e.db")
     try:
         bus = EventBus()
-        plugin = SchedulerPlugin(bus, workdir=tmp_path, store=store)
+        plugin = SchedulerHarness(bus, tmp_path, store=store)
         script = make_script(tmp_path)
         job, _ = plugin.create("once", "future", script, {"at": time.time() + 3600})
         stale = ScheduleJob(
@@ -311,7 +299,7 @@ def test_start_restores_jobs_and_drops_expired(tmp_path):
         store.save_job(stale.to_dict())
 
         # 模拟重启：全新实例、内存为空，只靠 store
-        plugin2 = SchedulerPlugin(EventBus(), tick=0.01, workdir=tmp_path, store=EventStore(tmp_path / "e.db"))
+        plugin2 = SchedulerHarness(EventBus(), tmp_path, tick=0.01, store=EventStore(tmp_path / "e.db"))
         try:
             asyncio.run(plugin2.start())
             assert job.id in plugin2.jobs
@@ -325,8 +313,8 @@ def test_start_restores_jobs_and_drops_expired(tmp_path):
 
 def test_resolve_target_routes_session_scope(tmp_path):
     """会话 scope / 空目标 → wecom 可路由地址；已注册渠道原样保留。"""
+    from vxbot.gateway.script_schedule import resolve_target
     from vxbot.plugins.dispatcher import OutboundDispatcher
-    from vxbot.plugins.scheduler import resolve_target
 
     bus = EventBus()
     disp = OutboundDispatcher(bus)

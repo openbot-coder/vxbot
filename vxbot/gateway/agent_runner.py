@@ -229,15 +229,21 @@ class AgentRunner(GatewayPlugin):
 
         if envelope.topic == TOPIC_SCHEDULE_FIRED:
             sched = payload.get("schedule") if isinstance(payload.get("schedule"), dict) else {}
-            if payload.get("kind") == "job" or sched.get("kind") == "job":
-                return None  # 登记制作业由 GatewayJobRunner 执行
+            if payload.get("kind") in ("job", "script_job") or sched.get("kind") in ("job", "script_job"):
+                return None  # 脚本/登记制任务由专用 JobRunner 执行
             mode = str(payload.get("mode") or sched.get("mode") or "")
             prompt = str(payload.get("prompt") or sched.get("prompt") or payload.get("task") or "").strip()
             if not prompt:
                 return None
             job_id = str(payload.get("job_id") or sched.get("job_id") or "")
             target = str(payload.get("target") or sched.get("target") or "")
-            scope = target or f"scheduler:{job_id}"
+            scope = str(
+                payload.get("scope")
+                or sched.get("scope")
+                or envelope.scope
+                or (target if mode == "steer" and target else "")
+                or f"scheduler:{job_id}"
+            )
             return AgentTask(
                 source=TOPIC_SCHEDULE_FIRED,
                 text=prompt,

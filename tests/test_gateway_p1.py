@@ -504,7 +504,7 @@ def test_effective_auth_fallback():
 
 
 def test_bootstrap_p1_binding():
-    """issue #67：内核插件固定 session_ops + agent_runner，bootstrap 负责绑内核与会话状态。"""
+    """issue #67：内核固定装配含脚本调度插件，bootstrap 负责绑内核与会话状态。"""
     cfg = SimpleNamespace(state_dir="/tmp/vxbot-p1-state", wecom_bot_id="bot-P")
     runtime = build_gateway_runtime(cfg, EventBus(), sender="SENDER")
     plugins = {name: rec.plugin for name, rec in runtime.kernel.plugins.items()}

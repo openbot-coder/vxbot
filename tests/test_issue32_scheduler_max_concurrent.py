@@ -10,8 +10,9 @@ from __future__ import annotations
 import asyncio
 import time
 
+from scheduler_harness import SchedulerHarness
+
 from vxbot.bus import EventBus
-from vxbot.plugins.scheduler import SchedulerPlugin
 
 
 def make_script(tmp_path, name="job.py"):
@@ -22,33 +23,34 @@ def make_script(tmp_path, name="job.py"):
 
 def make_plugin(tmp_path, max_concurrent=1, tick=0.01):
     bus = EventBus()
-    plugin = SchedulerPlugin(bus, tick=tick, workdir=tmp_path, max_concurrent=max_concurrent)
+    plugin = SchedulerHarness(bus, tmp_path, tick=tick, max_concurrent=max_concurrent)
     return bus, plugin
 
 
 async def _run_to_completion(plugin, n, poll_s=5.0):
-    """启动调度循环并等待 n 个任务执行完毕（以 run_count 计），返回峰值并发。"""
+    """启动调度循环并等待 n 个任务执行完毕，返回峰值并发。"""
     peak = 0
     cur = 0
+    finished = 0
 
     async def exec_probe(job):
-        nonlocal cur, peak
+        nonlocal cur, peak, finished
         cur += 1
         peak = max(peak, cur)
         await asyncio.sleep(0.05)  # 拉长执行窗口，放大并发差异
         cur -= 1
+        finished += 1
 
-    plugin.execute = exec_probe
+    plugin.runner.execute_job = exec_probe
     await plugin.start()
     deadline = time.monotonic() + poll_s
     while time.monotonic() < deadline:
-        if all(j.run_count >= 1 for j in plugin.jobs.values()) or not plugin.jobs:
-            await asyncio.sleep(0.02)  # 让派发任务真正进入执行窗口
+        await asyncio.sleep(0.02)
+        if finished >= n and not plugin._inflight:
             await plugin.stop()
             return peak
-        await asyncio.sleep(0.01)
     await plugin.stop()
-    raise AssertionError(f"任务未在 {poll_s}s 内全部执行完毕")
+    raise AssertionError(f"任务未在 {poll_s}s 内全部执行完毕（finished={finished}）")
 
 
 def test_max_concurrent_1_peaks_at_one(tmp_path):
@@ -92,7 +94,7 @@ def test_queued_task_is_cancellable(tmp_path):
             executed.append(job.id)
             await asyncio.sleep(0.3)
 
-        plugin.execute = slow_exec
+        plugin.runner.execute_job = slow_exec
         await plugin.start()
         for _ in range(100):
             if queued.run_count >= 1:
@@ -124,7 +126,7 @@ def test_once_dispatch_counts_immediately_no_redispatch(tmp_path):
             calls += 1
             await asyncio.sleep(0.2)
 
-        plugin.execute = slow_exec
+        plugin.runner.execute_job = slow_exec
         job, _ = plugin.create("once", "solo", make_script(tmp_path), {"at": time.time() - 1})
         await plugin.start()
         for _ in range(100):

@@ -1,7 +1,7 @@
 """ScheduleTaskBase：定时任务基类与显式登记制（issue #53 决策 6）。
 
 - 基类字段：name / schedule（ScheduleSpec：once/interval/cron 三形态，复用
-  现有 SchedulerPlugin 语义）/ timeout / on_error；
+  脚本定时任务语义）/ timeout / on_error；
 - 生命周期：setup() -> execute() -> teardown()；execute 返回 None = 静默跳过
   （不产出信封），返回非 None 由 JobRunner（P0 第三块）装信封分派；
 - **显式登记制**：任务必须用 @register_task 装饰器登记，不自动扫描模块；
@@ -36,7 +36,7 @@ REGISTRY: dict[str, type["ScheduleTaskBase"]] = {}
 
 @dataclass(frozen=True)
 class ScheduleSpec:
-    """调度规格：once / interval / cron 三选一（语义与 SchedulerPlugin 对齐）。"""
+    """调度规格：once / interval / cron 三选一（语义与脚本定时任务对齐）。"""
 
     kind: str
     at: int | None = None  # once：Unix 时间戳（正整数）
@@ -71,7 +71,7 @@ class ScheduleSpec:
         return cls(kind=KIND_CRON, expr=expr)
 
     def to_kwargs(self) -> dict[str, Any]:
-        """转 SchedulerPlugin 注册形态：{"kind": ..., "kwargs": {...}}。"""
+        """转脚本任务注册形态：{"kind": ..., "kwargs": {...}}。"""
         if self.kind == KIND_ONCE:
             return {"kind": KIND_ONCE, "kwargs": {"at": self.at}}
         if self.kind == KIND_INTERVAL:

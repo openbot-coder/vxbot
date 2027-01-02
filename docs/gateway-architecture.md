@@ -4,11 +4,12 @@
 > 本文只描述**当前实现现状**，不含未落地规划。
 >
 > **issue #67 起：gateway 是唯一运行形态**。`build_gateway_runtime()` 恒定装配并返回运行时，
-> 内核插件固定为 `gateway.wecom` + `gateway.session_ops` + `gateway.agent_runner`（外加心跳与
-> token 登记），不再读取 `config.gateway` 段、不再有 `enabled=false` 关闭分支，也没有遗留
+> 内核插件固定为 `gateway.session_ops` + `gateway.agent_runner` + `gateway.script_scheduler`
+> + `gateway.script_jobrunner`（有企微凭据时再注册 `gateway.wecom`；外加心跳与 token 登记），
+> 不再读取 `config.gateway` 段、不再有 `enabled=false` 关闭分支，也没有遗留
 > `WeComPlugin + TaskRunnerPlugin` 让位互锁。下文中凡涉及「config.gateway.plugins 动态装配渠道」
 > 「gateway.enabled 开关」「遗留插件互锁」的描述均属历史实现，仅第 4/6/9 节的内核契约、
-> 心跳/JobRunner 与 WeComChannel 出站仍为现状。
+> 心跳/脚本定时任务与 WeComChannel 出站仍为现状。
 
 ## 1. 定位与三条硬约束
 
@@ -16,7 +17,7 @@ Gateway 是 vxbot 之上的一层**插件化消息网关**：把来自企微、�
 
 | 约束 | 实现方式 |
 |---|---|
-| **唯一形态** | gateway 是唯一消息执行路径：`build_gateway_runtime()` 恒定装配 `gateway.wecom` + `gateway.session_ops` + `gateway.agent_runner`；配置里的 `gateway` / `plugins` / `tool_mode` 段一律忽略 |
+| **唯一形态** | gateway 是唯一消息执行路径：`build_gateway_runtime()` 恒定装配 `gateway.session_ops` + `gateway.agent_runner` + `gateway.script_scheduler` + `gateway.script_jobrunner`（有 sender 时再注册 `gateway.wecom`）；配置里的 `gateway` / `plugins` / `tool_mode` 段一律忽略 |
 | **fail-closed** | 插件加载、契约校验、出站鉴权、工具重名任何一项不确定即拒绝启动/拒绝出站，并把拒绝原因写成 `gateway.audit` 事件 |
 | **凭据不落库** | token 明文只在签发时返回一次；磁盘仅存 SHA-256 摘要（文件 mode 600）；审计与状态视图不含明文/摘要 |
 
@@ -34,7 +35,7 @@ flowchart TB
 
   subgraph BUS["总线层 EventBus"]
     B1["EventEnvelope 统一信封"]
-    B2["BusPlugin: SchedulerPlugin / OutboundDispatcher"]
+    B2["BusPlugin: OutboundDispatcher"]
   end
 
   subgraph GW["网关内核 GatewayKernel"]
@@ -45,9 +46,10 @@ flowchart TB
   end
 
   subgraph EX["网关业务插件"]
-    P1["GatewayScheduler 心跳转 schedule.fired"]
-    P2["GatewayJobRunner + ScheduleTaskBase 登记制任务"]
+    P1["GatewayScriptJobScheduler 心跳转 schedule.fired"]
+    P2["GatewayScriptJobRunner 脚本任务执行"]
     P3["AgentRunner 三源归一 + LLM 并发委托"]
+    P6["GatewayScheduler / JobRunner 登记制任务（默认不装配）"]
     P4["SessionOps steer / queue / compact"]
     P5["McpGateway MCP over stdio 工具网关"]
   end
@@ -140,19 +142,23 @@ flowchart TB
 
 - `runtime.plugin_names` 暴露内核已加载插件名，供旧加载器跳过重复挂载。
 - **无互锁、无双链路**（issue #67）：`im.message` 只有 `gateway.agent_runner` 一条消费者，`TaskRunnerPlugin` 与 `WeComPlugin` 已物理删除；启动日志直接打印「启动形态：gateway + codemode（唯一运行形态）」。
-- `SchedulerPlugin` 保留（定时任务来源为 `events.db` 的 `schedules` 表 + 工具层 `get_current_scheduler`），与 JobRunner 的执行/出站链路共用总线和 `OutboundDispatcher`。
+- 脚本定时任务由 `bootstrap.PLUGIN_SPECS` 固定装配：`gateway.script_scheduler` 听 `gateway.tick`，从 `events.db` 的 `schedules` 表恢复任务；`gateway.script_jobrunner` 执行脚本。工具层经 `ScheduleJobRegistry` / `get_schedule_registry()` 做 create/cancel/list。
+- 登记制 `GatewayScheduler` / `GatewayJobRunner` 仍保留在 `jobrunner.py`，默认 bootstrap **不**装配。
 - 内核插件由 `bootstrap.PLUGIN_SPECS` 固定装配，`config.gateway` / `config.plugins` 段不再被读取（带着也不报错）。
 
-## 6. 心跳、定时任务与 JobRunner（`heartbeat.py` / `tasks.py` / `jobrunner.py`）
+## 6. 心跳、脚本定时任务与登记制 JobRunner
 
 - **`GatewayHeartbeat`**：每 `tick_interval` 发一条 `gateway.tick`（带 `seq`），`stop()` 或取消立即退出。
-- **任务登记制（`tasks.py`）**：`ScheduleTaskBase` 子类实现 `execute()`，用 `@register_task` 显式登记。
+- **脚本任务（`script_schedule.py`，默认装配）**：`schedule_job` 工具写入 `ScheduleJobRegistry` + `events.db` 的 `schedules` 表。
+  - **`GatewayScriptJobScheduler`**（`gateway.script_scheduler`，eventsource，listen `gateway.tick`）：到期后产出 `schedule.fired`（`kind=script_job`）。
+  - **`GatewayScriptJobRunner`**（`gateway.script_jobrunner`，transducer，listen `schedule.fired`）：跑 workspace 内 `.py` 脚本；`notify` 产 `outbound.notify`，`prompt`/`steer` 再发 `schedule.fired` 交 `AgentRunner`；每次执行写 `scheduled_job.executed`。
+- **任务登记制（`tasks.py` / `jobrunner.py`，默认不装配）**：`ScheduleTaskBase` 子类实现 `execute()`，用 `@register_task` 显式登记。
   - 生命周期：`setup()` → `execute()` → `teardown()`（无论成败都执行 `teardown`）；`execute()` 返回 `None` 表示静默跳过。
-  - `ScheduleSpec`：`once(at)` / `interval(seconds)` / `cron(expr)` 三选一，`validate()` 返回拒绝原因；`to_kwargs()` 与存量 `SchedulerPlugin` 注册形态同构。
+  - `ScheduleSpec`：`once(at)` / `interval(seconds)` / `cron(expr)` 三选一，`validate()` 返回拒绝原因；`to_kwargs()` 与脚本任务的 once/interval/cron 形态同构。
   - 失败策略 `on_error = notify | silent`。
   - **拒载**：未登记、未继承基类、静态校验失败一律拒绝（`validate_task_class` / `load_task`）；重名拒绝。
-- **`GatewayScheduler`**（eventsource，priority 10，listen `gateway.tick`）：`tick()` 检查到期任务 → 产出 `schedule.fired`；出口白名单 = `schedule.fired` + `gateway.audit`。
-- **`GatewayJobRunner`**（transducer，priority 100，listen `schedule.fired`）：按登记名加载任务 + 超时执行；成功产 `task.completed`，失败产 `task.error` + `gateway.audit`，连续失败按 `ESCALATE_THRESHOLD = 3` 升级；出口白名单 = `task.completed` / `task.error` / `outbound.notify` / `gateway.audit`。
+- **`GatewayScheduler`**（eventsource，priority 10，listen `gateway.tick`）：`tick()` 检查到期登记任务 → 产出 `schedule.fired`；出口白名单 = `schedule.fired` + `gateway.audit`。
+- **`GatewayJobRunner`**（transducer，priority 100，listen `schedule.fired`）：按登记名加载任务 + 超时执行；成功产 `task.completed`，失败产 `task.error` + `gateway.audit`，连续失败按 `ESCALATE_THRESHOLD = 3` 升级；出口白名单 = `task.completed` / `task.error` / `outbound.notify` / `gateway.audit`。遇到 `kind=script_job` 时跳过，避免和脚本任务抢同一 topic。
 
 ## 7. AgentRunner 三源归一 + SessionOps
 
@@ -200,34 +206,32 @@ flowchart TB
 
 ## 12. 典型事件流
 
-### 12.1 定时任务（心跳驱动）
+### 12.1 脚本定时任务（心跳驱动，默认装配）
 
 ```mermaid
 sequenceDiagram
   participant HB as GatewayHeartbeat
   participant BUS as EventBus
-  participant SCH as GatewayScheduler
-  participant JR as GatewayJobRunner
-  participant T as ScheduleTaskBase 实例
+  participant SCH as GatewayScriptJobScheduler
+  participant JR as GatewayScriptJobRunner
+  participant AR as AgentRunner
   participant ES as EventStore
-  participant CH as WeComChannel / OutboundDispatcher
+  participant CH as WeComChannel
 
   HB->>BUS: gateway.tick 带 seq
   BUS->>SCH: listen 分发
-  SCH->>SCH: tick 检查到期任务
-  SCH->>BUS: schedule.fired trace_id 贯穿
+  SCH->>SCH: 检查 schedules 表到期任务
+  SCH->>BUS: schedule.fired kind=script_job
   BUS->>JR: listen 分发
-  JR->>JR: load_task 登记制加载 + 超时控制
-  JR->>T: setup → execute → teardown
-  alt 成功
-    JR->>BUS: task.completed
-    opt 需通知
-      JR->>BUS: outbound.notify 带 token
-    end
-  else 失败
-    JR->>BUS: task.error + gateway.audit
-    Note over JR: 连续失败 3 次升级处理
+  JR->>JR: 运行 workspace 内 .py 脚本
+  alt mode=notify
+    JR->>BUS: outbound.notify 带 token
+  else mode=prompt 或 steer
+    JR->>BUS: schedule.fired 带 prompt
+    BUS->>AR: listen 分发 → run_agent
+    AR->>BUS: outbound.notify
   end
+  JR->>BUS: scheduled_job.executed
   BUS->>ES: 状态层异步落库
   BUS->>CH: outbound.notify → 发送 → 回执
 ```
@@ -293,10 +297,10 @@ sequenceDiagram
     "wecom_channel": true,
     "token_file": "gateway_tokens.json",
     "plugins": [
-      {"spec": "vxbot.gateway.jobrunner:GatewayScheduler", "enabled": true},
-      {"spec": "vxbot.gateway.jobrunner:GatewayJobRunner", "enabled": true},
       {"spec": "vxbot.gateway.session_ops:SessionOps", "enabled": true},
       {"spec": "vxbot.gateway.agent_runner:AgentRunner", "enabled": true},
+      {"spec": "vxbot.gateway.script_schedule:GatewayScriptJobScheduler", "enabled": true},
+      {"spec": "vxbot.gateway.script_schedule:GatewayScriptJobRunner", "enabled": true},
       {"spec": "vxbot.gateway.mcpgateway:McpGateway", "enabled": true, "options": {"command": ["..."]}},
       {"spec": "vxbot.gateway.acp_client:AcpClientDelegate", "enabled": false}
     ]
@@ -308,9 +312,11 @@ sequenceDiagram
 |---|---|---|---|---|
 | `WeComChannel` | `gateway.wecom` | eventsource | 10 | `outbound.notify`, `im.message` |
 | `BaseChannel` 子类 | `channel.<name>` | eventsource | 10 | `channel.<name>.inbound`, `outbound.notify` |
+| `GatewayScriptJobScheduler` | `gateway.script_scheduler` | eventsource | 10 | `gateway.tick` |
 | `GatewayScheduler` | `gateway.scheduler` | eventsource | 10 | `gateway.tick` |
 | `AcpClientDelegate` | `gateway.acp_client` | transducer | 35 | `agent.delegate`, `agent.request` |
 | `SessionOps` | `gateway.session_ops` | transducer | 50 | `session.steer`, `session.queue`, `session.compact` |
+| `GatewayScriptJobRunner` | `gateway.script_jobrunner` | transducer | 100 | `schedule.fired` |
 | `GatewayJobRunner` | `gateway.jobrunner` | transducer | 100 | `schedule.fired` |
 | `AgentRunner` | `gateway.agent_runner` | transducer | 100 | `im.message`, `schedule.fired`, `agent.request` |
 | `McpGateway` | `gateway.mcp_gateway` | transducer | 100 | `tool.search`, `tool.describe`, `tool.call` |

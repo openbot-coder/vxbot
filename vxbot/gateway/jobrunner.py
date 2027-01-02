@@ -15,7 +15,7 @@
   取值都发升级告警（escalated=True，安全网优先于静默配置）；
 - P0 边界（明示）：interval/cron/once 的触发状态不持久化（进程重启即重置，
   interval 基准为内核启动时刻）；to_thread 超时后线程无法强杀（对齐 #26
-  口径，P1 评估进程池）；持久化恢复融合现有 SchedulerPlugin（schedules 表）。
+  口径，P1 评估进程池）；脚本任务持久化由 script_schedule 的 schedules 表负责。
 
 存量迁移口径：仅 vxbot 内部登记制任务迁入；框架级定时任务不纳入。
 """
@@ -29,6 +29,7 @@ from datetime import datetime
 from typing import Any
 
 from vxbot.gateway.contract import ROLE_EVENTSOURCE, GatewayEnvelope, GatewayPlugin
+from vxbot.gateway.script_schedule import cron_matches
 from vxbot.gateway.tasks import (
     KIND_CRON,
     KIND_INTERVAL,
@@ -38,7 +39,6 @@ from vxbot.gateway.tasks import (
     load_task,
     run_task_once,
 )
-from vxbot.plugins.scheduler import cron_matches
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +162,8 @@ class GatewayJobRunner(GatewayPlugin):
     async def handle(self, envelope: GatewayEnvelope) -> list[GatewayEnvelope]:  # noqa: A003
         name = ""
         payload = envelope.payload if isinstance(envelope.payload, dict) else {}
+        if payload.get("kind") == "script_job":
+            return []
         name = payload.get("task", "")
         trace = envelope.correlation_id
         if not name:

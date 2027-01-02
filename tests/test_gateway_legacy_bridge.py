@@ -236,7 +236,13 @@ def test_bootstrap_injects_im_factory_and_scope_prefix(tmp_path):
     # 未注入 sender 时不注册企微渠道（无 SDK 长连接时不挂出站入口）
     no_channel = build_gateway_runtime(cfg, EventBus())
     assert "gateway.wecom" not in no_channel.plugin_names
-    assert set(runtime.plugin_names) == {"gateway.session_ops", "gateway.agent_runner", "gateway.wecom"}
+    assert set(runtime.plugin_names) == {
+        "gateway.session_ops",
+        "gateway.agent_runner",
+        "gateway.script_scheduler",
+        "gateway.script_jobrunner",
+        "gateway.wecom",
+    }
 
 
 @asyncio_case
