@@ -281,7 +281,7 @@ class EventStore:
             self._conn.commit()
 
     def load_jobs(self) -> list[dict[str, Any]]:
-        """加载全部定时任务（含禁用），供 SchedulerPlugin 启动时恢复。"""
+        """加载全部定时任务（含禁用），供脚本调度插件启动时恢复。"""
         with self._lock:
             rows = self._conn.execute("SELECT * FROM schedules ORDER BY created_at").fetchall()
         jobs = []

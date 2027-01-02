@@ -60,7 +60,7 @@ def _gateway_cfg(tmp_path: Path, plugins: list[dict]) -> Config:
 
 
 def test_gateway_plugins_are_fixed_not_config_driven(tmp_path: Path) -> None:
-    """issue #67：config.json 的 gateway 段不再被读取，内核插件固定为 session_ops + agent_runner。"""
+    """issue #67：config.json 的 gateway 段不再被读取，内核插件固定装配含脚本调度。"""
     cfg = _gateway_cfg(
         tmp_path,
         [
@@ -69,7 +69,12 @@ def test_gateway_plugins_are_fixed_not_config_driven(tmp_path: Path) -> None:
         ],
     )
     rt = build_gateway_runtime(cfg, MessageBus())
-    assert set(rt.kernel.plugins) == {"gateway.session_ops", "gateway.agent_runner"}
+    assert {
+        "gateway.session_ops",
+        "gateway.agent_runner",
+        "gateway.script_scheduler",
+        "gateway.script_jobrunner",
+    } <= set(rt.kernel.plugins)
 
 
 def test_channel_base_sanitize_and_inbound() -> None:

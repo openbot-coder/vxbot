@@ -10,13 +10,13 @@ from types import SimpleNamespace
 import pytest
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.function import FunctionModel
+from scheduler_harness import SchedulerHarness
 
 from vxbot.agent import core, pai
 from vxbot.bus import EventBus
 from vxbot.capabilities.reply_guard._capability import ReplyGuard
+from vxbot.gateway import script_schedule as scheduler
 from vxbot.im.wecom.bridge import StreamSession, WeComBridge
-from vxbot.plugins import scheduler
-from vxbot.plugins.scheduler import SchedulerPlugin
 
 
 class TestCore:
@@ -134,7 +134,7 @@ class TestSchedulerLoopEdges:
 
         async def scenario():
             bus = EventBus()
-            plugin = SchedulerPlugin(bus, workdir=tmp_path)
+            plugin = SchedulerHarness(bus, tmp_path)
             saved: list[dict] = []
             deleted: list[str] = []
             published: list[object] = []
@@ -142,7 +142,7 @@ class TestSchedulerLoopEdges:
                 save_job=lambda d: saved.append(d),
                 delete_job=lambda jid: deleted.append(jid),
             )
-            plugin.store = store
+            plugin.registry.store = store
 
             async def _publish(env):
                 published.append(env)
@@ -171,10 +171,27 @@ class TestSchedulerLoopEdges:
             async def boom(_job):
                 raise RuntimeError("boom")
 
-            plugin.execute = boom
-            await plugin._run_one(j_once, time.time())
-            await plugin._run_one(j_cron, time.time())
-            assert len(published) == 2
+            from vxbot.gateway.contract import GatewayEnvelope
+            from vxbot.gateway.script_schedule import KIND_SCRIPT_JOB, TOPIC_SCHEDULE_FIRED
+
+            plugin.runner.execute_job = boom
+            plugin.registry.jobs[j_once.id] = j_once
+            plugin.registry.jobs[j_cron.id] = j_cron
+
+            async def fire(job):
+                plugin.registry.mark_dispatched(job, time.time())
+                env = GatewayEnvelope(
+                    topic=TOPIC_SCHEDULE_FIRED,
+                    payload={"kind": KIND_SCRIPT_JOB, "job": job.to_dict()},
+                    source="test",
+                    correlation_id=job.id,
+                )
+                for out in await plugin.runner.handle(env):
+                    await bus.publish(out)
+
+            await fire(j_once)
+            await fire(j_cron)
+            assert len(published) == 4  # 每任务：outbound.notify + scheduled_job.executed
             assert deleted == ["j1"]
             assert len(saved) == 1
 

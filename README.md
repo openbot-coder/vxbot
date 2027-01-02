@@ -17,20 +17,20 @@ vxbot/
 ├── config.py               # config.json 与环境变量 → 统一 Config
 ├── util.py                 # 日志、截断、脱敏
 ├── init_wizard.py          # init 向导
-├── gateway/                # 网关内核：唯一运行形态（内核插件固定 session_ops + agent_runner）
+├── gateway/                # 网关内核：唯一运行形态（固定 session_ops / agent_runner / script_*）
 │   ├── kernel.py           #   GatewayKernel：插件订阅/出站白名单/鉴权与审计
 │   ├── bootstrap.py        #   build_gateway_runtime：内核装配与 token 登记
 │   ├── channel_wecom.py    #   WeComChannel：企微入站映射 + 出站发送（复用 bridge）
 │   ├── session_ops.py      #   SessionOps：按 scope 串行、跨 scope 并行、steer 合并
 │   ├── agent_runner.py     #   AgentRunner：im.message → run_agent → 进度/结果回总线
-│   ├── jobrunner.py        #   JobRunner：定时任务执行与 outbound.notify 出站
+│   ├── script_schedule.py  #   脚本定时任务：gateway.tick → 跑脚本 → notify / AgentRunner
+│   ├── jobrunner.py        #   登记制 JobRunner：ScheduleTaskBase 任务执行
 │   └── heartbeat.py        #   内核心跳（gateway.tick）
 ├── im/                     # 接入层：企微长连接与消息模型
 │   ├── base.py             #   IMAdapter 抽象 + InboundMessage + QuestionBoard
 │   └── wecom/              #   企微子包：bridge（长连接/流式）· outbound（主动发送）· token
 ├── plugins/                # 总线插件（非渠道）
-│   ├── dispatcher.py       #   OutboundDispatcher：按 target 路由出站
-│   └── scheduler.py        #   SchedulerPlugin：定时任务（once/interval/cron）
+│   └── dispatcher.py       #   OutboundDispatcher：按 target 路由出站
 ├── capabilities/           # harness 风格能力（AbstractCapability 子类，挂进 pydantic-ai 钩子）
 │   ├── steer/              #   before_model_request：steer 补充并入
 │   ├── progress/           #   before_model_request：阶段进度上报（含 answer_delta 流式）
@@ -61,7 +61,7 @@ flowchart LR
     RUN -->|agent.result| BUS
     BUS -->|outbound| DISP[OutboundDispatcher<br/>plugins/dispatcher]
     DISP -->|按 target 路由| IM
-    BUS -.->|定时触发| SCH[SchedulerPlugin + JobRunner<br/>plugins/scheduler · gateway/jobrunner]
+    BUS -.->|gateway.tick| SCH[script_scheduler + script_jobrunner<br/>gateway/script_schedule]
 ```
 
 模块依赖（单向，无环）：
@@ -329,9 +329,9 @@ system prompt 与工具描述会随所选 shell 切换命令语法说明。Windo
 - **EventEnvelope**：每条事件带 `source`、`topic`、`target`、`reply_to`（可选）、`correlation_id`（贯穿一次任务）与 `scope`。
 - **事件分层**：事实层（`im.message`/`agent.result`）同步写 `events.db` 并进 FTS5 检索；状态层（`task.*`/`context.compacted`）异步批量写；流式层（`agent.progress`）只走内存、不落库。
 - **events.db**：`<state_dir>/events.db`，统一存事件，写入前脱敏；对话历史与审计共用同一库，不再有单独 worklog 文件。
-- **插件**：`BusPlugin` 自描述 `topics`，显式 `bus.register(plugin)`。gateway 内核插件（`gateway/`）由 `bootstrap.PLUGIN_SPECS` 固定装配（`gateway.wecom` / `gateway.session_ops` / `gateway.agent_runner`），不从配置读取——配置里的 `plugins` 段已下线并被忽略。
-- **内置插件**：`SchedulerPlugin`（定时任务，cron 精确到秒，见下）与 `OutboundDispatcher`（按 `target` 前缀路由出站）；消息执行侧固定在 `gateway/` 内核：`gateway.wecom`（企微入站/出站）、`gateway.session_ops`（会话串并行）、`gateway.agent_runner`（im.message → run_agent）。
-- **定时任务**：`SchedulerPlugin` 运行 Python 脚本 → stdout 按 `mode` 分派（`notify` 直发出站 / `prompt` 独立会话交模型 / `steer` 注入既有会话带上下文处理）→ `OutboundDispatcher` 推到渠道（出站 sender 由企微桥提供）；任务持久化在 `events.db` 的 `schedules` 表，重启恢复；每次执行写 `scheduled_job.executed` 审计事件。脚本可用环境变量 `VXBOT_JOB_ID` / `VXBOT_JOB_NAME` / `VXBOT_JOB_TARGET` 感知上下文。并发上限默认 2、脚本超时 120s。
+- **插件**：`BusPlugin` 自描述 `topics`，显式 `bus.register(plugin)`。gateway 内核插件（`gateway/`）由 `bootstrap.PLUGIN_SPECS` 固定装配（`gateway.session_ops` / `gateway.agent_runner` / `gateway.script_scheduler` / `gateway.script_jobrunner`），有企微凭据时再注册 `gateway.wecom`；不从配置读取——配置里的 `plugins` 段已下线并被忽略。
+- **内置插件**：`OutboundDispatcher`（按 `target` 前缀路由遗留 `outbound`）；消息执行侧固定在 `gateway/` 内核：`gateway.wecom`（企微入站/出站）、`gateway.session_ops`（会话串并行）、`gateway.agent_runner`（im.message → run_agent）、`gateway.script_scheduler` / `gateway.script_jobrunner`（`schedule_job` 脚本任务）。
+- **定时任务**：`schedule_job` 写入 `events.db` 的 `schedules` 表；`gateway.script_scheduler` 听 `gateway.tick` 到期后发 `schedule.fired`，`gateway.script_jobrunner` 运行 Python 脚本，stdout 按 `mode` 分派（`notify` → `outbound.notify` 直发用户 / `prompt` 独立会话交模型 / `steer` 注入既有会话带上下文处理）。重启从 `schedules` 表恢复；每次执行写 `scheduled_job.executed` 审计事件。脚本可用环境变量 `VXBOT_JOB_ID` / `VXBOT_JOB_NAME` / `VXBOT_JOB_TARGET` 感知上下文。并发上限默认 2、脚本超时 120s。
 - **总线后端**：仅进程内 `EventBus`（`on/emit/publish` + `drain` 等待在途 handler），无 NATS/跨进程扩展。存量 `config.json` 里的 `event_backend` / `nats_url` 字段忽略。
 
 > 注：`agent.progress` 是流式展示信号，不是事实记录，不落入 events.db。审计关注的事实/状态/终态都在库里。

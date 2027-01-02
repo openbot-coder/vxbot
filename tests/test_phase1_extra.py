@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from scheduler_harness import SchedulerHarness
 
 from vxbot.bus import EventBus, EventEnvelope
 from vxbot.bus.events import EventStore
-from vxbot.plugins.scheduler import SchedulerPlugin
 
 
 def test_bus_register_store_and_publish(tmp_path):
@@ -30,16 +30,13 @@ def test_cron_fires_outbound(tmp_path):
     """新版：定时触发 → notify 直接 outbound（用 interval 避免秒边界偶发）。"""
 
     async def scenario():
-        from vxbot.plugins import OutboundDispatcher
-
         bus = EventBus()
-        bus.register(OutboundDispatcher(bus))
         sent = []
-        bus._plugins["outbound_dispatcher"].register_channel("wecom", lambda text, addr="": sent.append(text))
+        bus.on("outbound.notify", lambda e: sent.append(str(getattr(e, "payload", e).get("text", ""))))
 
         script = tmp_path / "job.py"
         script.write_text("print('定时消息')", encoding="utf-8")
-        scheduler = SchedulerPlugin(bus, tick=0.05, workdir=tmp_path)
+        scheduler = SchedulerHarness(bus, tmp_path, tick=0.05)
         job, err = scheduler.create("interval", "c", str(script), {"seconds": 0.1}, mode="notify", target="wecom:chat1")
         assert err == "" and job is not None
         await scheduler.start()

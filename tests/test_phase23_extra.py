@@ -50,10 +50,17 @@ def test_build_plugins_wires_gateway_only(tmp_path):
     bus = EventBus()
     build_plugins(_wecom_cfg(tmp_path), bus)
     # 遗留总线插件（task_runner / wecom 插件）已物理删除，只剩出站 dispatcher 与 scheduler
-    assert set(bus._plugins) == {"outbound_dispatcher", "scheduler"}
+    assert set(bus._plugins) == {"outbound_dispatcher"}
+    assert getattr(bus, "schedule_registry", None) is not None
     assert bus.wecom_bridge is not None
     runtime = bus.gateway
-    assert {"gateway.session_ops", "gateway.agent_runner", "gateway.wecom"} <= set(runtime.plugin_names)
+    assert {
+        "gateway.session_ops",
+        "gateway.agent_runner",
+        "gateway.script_scheduler",
+        "gateway.script_jobrunner",
+        "gateway.wecom",
+    } <= set(runtime.plugin_names)
 
 
 def test_build_plugins_without_wecom_credentials(tmp_path):
