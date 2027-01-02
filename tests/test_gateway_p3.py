@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
-import json
 import sys
 import types
 from email.message import EmailMessage
@@ -13,7 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from vxbot.bus.core import EventEnvelope, MessageBus
+from vxbot.bus.core import MessageBus
 from vxbot.config import Config
 from vxbot.gateway.acp_client import (
     MAX_DELEGATE_DEPTH,
